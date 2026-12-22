@@ -47,18 +47,24 @@ def main():
         files = sorted(f for f in (ROOT / "tests").glob("test_*.py") if "browser" not in f.name)
         files.sort(key=lambda f: -f.stat().st_size)
         with tempfile.TemporaryDirectory() as tmp, cf.ThreadPoolExecutor(int(os.environ.get("SLURM_CPUS_PER_TASK", 2))) as ex:
-            rows = list(ex.map(lambda j: one(*j, tmp), [(f, m) for f in files[shard::of] for m in ("plain", "lazy")]))
-        dest.mkdir(parents=True, exist_ok=True)
-        (dest / ("shard%d.json" % shard)).write_text(json.dumps(rows))
-        print("shard %d: %d files" % (shard, len(files[shard::of])))
+            dest.mkdir(parents=True, exist_ok=True)
+            have = {(r["file"], r["mode"]) for p in dest.glob("shard*.jsonl") for r in map(json.loads, p.read_text().splitlines())}
+            jobs = [(f, m) for f in files[shard::of] for m in ("plain", "lazy") if (f.name, m) not in have]
+            with open(dest / ("shard%d.jsonl" % shard), "a") as out:         # a row as it lands: a job cut short is run again for
+                for r in cf.as_completed([ex.submit(one, f, m, tmp) for f, m in jobs]):   # the rest
+                    out.write(json.dumps(r.result()) + "\n"); out.flush()
+        print("shard %d: %d runs, %d were there" % (shard, len(jobs), 2 * len(files[shard::of]) - len(jobs)))
         return
-    rows = [r for p in sorted(Path(sys.argv[2]).glob("shard*.json")) for r in json.loads(p.read_text())]
+    rows = [r for p in sorted(Path(sys.argv[2]).glob("shard*.jsonl")) for r in map(json.loads, p.read_text().splitlines())]
     by = collections.defaultdict(dict)
     for r in rows:
         by[r["file"]][r["mode"]] = r
     tot = {m: collections.Counter(v for r in rows if r["mode"] == m for v in r["tests"].values()) for m in ("plain", "lazy")}
     print("%d files; plain %s; lazy %s" % (len(by), dict(tot["plain"]), dict(tot["lazy"])))
+    print("files without both modes: %s" % (sorted(f for f, ms in by.items() if len(ms) < 2) or "none"))
     for f, ms in sorted(by.items()):
+        if len(ms) < 2:
+            continue
         a, b = ms["plain"]["tests"], ms["lazy"]["tests"]
         for k in sorted(set(a) | set(b)):
             if a.get(k) != b.get(k):
