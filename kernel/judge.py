@@ -20084,6 +20084,44 @@ def courier_llm(message_text, menu_text, declared=""):
 
 
 _postal_from_memo = {"key": None, "map": {}}   # messages.jsonl (mtime,size) -> {mid: (from, from_host, tracked)}
+_postal_read_memo = {"key": None, "map": {}}   # messages.jsonl (mtime,size) -> {mid: t of its standing read}
+
+
+def _postal_read_at(mid):
+    """When the recipient READ the message `mid`: the t of its latest 'exec' row, or 0 when it was never read or its
+    latest read was given back. postal_service.read_box(consume=True) writes 'exec' as it claims the file from the box
+    (the event that also queues a cross-host sender's read receipt); restore() moves a claimed file back to new/ and
+    writes 'unexec', so an 'unexec' at or after the latest 'exec' leaves the message unread. Memoized on the log's
+    (mtime, size), as _postal_row is (2026-12-03, the untracked-handoff ending in run_propagate)."""
+    if not mid:
+        return 0
+    try:
+        st = os.stat(MESSAGES)
+        key = (st.st_mtime, st.st_size)
+    except OSError:
+        return 0
+    if _postal_read_memo["key"] != key:
+        read, back = {}, {}
+        try:
+            for line in MESSAGES.read_text(errors="replace").splitlines():
+                try:
+                    r = json.loads(line)
+                except Exception:
+                    continue
+                if not isinstance(r, dict) or not r.get("id"):
+                    continue
+                ev, t = r.get("ev"), r.get("t")
+                if not isinstance(t, (int, float)) or isinstance(t, bool):
+                    continue
+                if ev == "exec":
+                    read[str(r["id"])] = max(read.get(str(r["id"]), 0), int(t))
+                elif ev == "unexec":
+                    back[str(r["id"])] = max(back.get(str(r["id"]), 0), int(t))
+        except OSError:
+            pass
+        _postal_read_memo["key"] = key
+        _postal_read_memo["map"] = {m: t for m, t in read.items() if back.get(m, -1) < t}
+    return _postal_read_memo["map"].get(str(mid), 0)
 
 
 def _postal_row(mid):
@@ -21080,6 +21118,7 @@ def run_propagate(now=None, sessions_cap=PLAN_SESSIONS, concurrency=None, verbos
                 if not (isinstance(rg, dict) and rg.get("cleared") and not rg.get("nodeComplete")):
                     continue
                 dismissed = True
+            handed = 0                                   # the read time an untracked handoff ends at (below)
             if ":" not in pk:
                 # a LOCAL QUIET handoff (chain-rooted minting, the user 2026-08-25): no recipient
                 # goal exists BY DESIGN, so the origin back-link can never fire — the recipient's
@@ -21087,6 +21126,19 @@ def run_propagate(now=None, sessions_cap=PLAN_SESSIONS, concurrency=None, verbos
                 # cross-host rule. Same coarseness, same honesty: completing on the reply, never on
                 # delivery. (The dismissed-linked shape above ends the same way.)
                 reply = last_any.get((pk, fsid), 0)
+                # An UNTRACKED quiet handoff ends when the recipient READS it (the user 2026-12-03, via
+                # a session's bug report: a plain handoff's card sat "Awaiting <peer>" for a week after
+                # the peer had done the work, because the peer never wrote back). A plain delegate
+                # hands the work over outright; the bus has always told the sender so ("they own it
+                # now; you are NOT recorded as waiting", the 2026-08-15 rule), so a reply it never asked
+                # for cannot be its ending. The read is the recipient's claim of the message from its
+                # box, the same event that sends a cross-host sender its read receipt
+                # (_postal_read_at). A TRACKED report-back delegation keeps the reply as its ending.
+                if (reply < (nd.get("t") or 0) and h.get("quiet") and not dismissed and not h.get("tracked")
+                        and not _postal_row(h.get("msgId"))[2]):
+                    handed = _postal_read_at(h.get("msgId"))
+                    if handed:
+                        reply = max(handed, nd.get("t") or 0)
             else:
                 keys = {"peer:" + pk}
                 if h.get("toSid"):
@@ -21099,7 +21151,9 @@ def run_propagate(now=None, sessions_cap=PLAN_SESSIONS, concurrency=None, verbos
             if reply and reply >= (nd.get("t") or 0):
                 why = (("reported back by %s (delegated; the recipient's card was dismissed)" % pk[:8])
                        if dismissed else
-                       ("reported back by %s (delegated, quiet-filed)" % pk[:8] if ":" not in pk
+                       ("handed off to %s (an untracked delegation: the recipient owns it once read)" % pk[:8]
+                        if ":" not in pk and handed else
+                        "reported back by %s (delegated, quiet-filed)" % pk[:8] if ":" not in pk
                         else "reported back by %s (delegated cross-host)" % pk))
                 # Each reply is linked back ONCE, and only when its done lands (2026-10-27): the two guards
                 # the back-link above has carried since 2026-10-23. A ruling filed on the tracker after the

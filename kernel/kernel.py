@@ -59427,6 +59427,21 @@ def _spend_guard_clear(s, rate, ceiling, now, be, clients):
                      ceilingUsdPerHour=float(ceiling), windowS=SPEND_GUARD_WINDOW_S)
 
 
+def _spend_guard_clear_codex(s, now, be, clients):
+    """A Codex session's standing latch, dropped because the ceiling does not count Codex (_spend_guard_tick, 2026-11-27):
+    said where the crossing was said, and filed as a clearing that names why, so the error center does not keep
+    reading the false crossing as standing."""
+    _jobs_gate_note("spendRow")                       # (the jobs pass's gate, shadow: an act)
+    sid, name = s["sid"], s.get("name") or s["sid"][:8]
+    if be is None:
+        be = Sessions.backend_for(sid)
+    text = ("%s is a Codex session: its calls bill its own plan, not Claude's prices, so the spend ceiling no longer "
+            "counts it (its earlier reading priced them at Claude's dearest rates)." % name)
+    _spend_guard_toast(text, clients, sid=sid, name=name, phase="under", usdPerHour=0.0, t=int(now))
+    _spend_guard_row("spend.ceiling.cleared", text, sid, name, be, t=int(now), usdPerHour=0.0, codex=True,
+                     ceilingUsdPerHour=float(_spend_ceiling()), windowS=SPEND_GUARD_WINDOW_S)
+
+
 def _spend_thread_rows(threads):
     """The guard's rows for the running comment threads `threads` (Sessions.thread_live's map). The live map leaves every
     thread out on purpose (no tab, lane or card of its own), yet a thread is a full session that can fan out agents at any
@@ -59493,6 +59508,17 @@ def _spend_guard_tick(now, live_map, sessions=None, be=None, clients=None, price
             continue
         live.add(sid)
         live_paths.add(str(path))
+        if _session_backend(sid, states.get(sid)) == "codex":
+            # A Codex session is outside the ceiling (2026-11-27). Its calls bill the account's ChatGPT plan, not
+            # Anthropic, and no table here prices them. The guard nonetheless read its transcript like a Claude one, and
+            # each call fell to the dearest Claude row (a gpt model has no row and no Claude family). One Codex session
+            # read about $3,900 an hour while the Claude sessions spent about $14, and the guard stopped it mid-research.
+            # A latch such a reading left standing (this life's or seeded from the ledger) is cleared once and filed.
+            st = _SPEND_GUARD.get(sid)
+            if st and st.get("over"):
+                _SPEND_GUARD[sid] = {"over": False, "t": now, "rate": 0.0}
+                _spend_guard_clear_codex(s, now, be, clients)
+            continue
         can = _spend_can_spend(states.get(sid))                       # rule 1: statted while the session can spend, or on the edge
         dirty = getattr(_live_scope, "files_dirty", None)             #  after it stopped, or when the nudge prelude's observers marked
         stat = can or _SPEND_CAN_PREV.get(sid, True) or bool(dirty and (dirty[1] or sid in dirty[0]))   #  its files (a transcript
@@ -61411,7 +61437,9 @@ SUMMARY_ANCHOR_MEMO_BYTES = _summary_anchor_memo_bound()
 _SUMMARY_ANCHOR_MEMO = collections.OrderedDict()   # key -> ((uuid, quote), size): the order is age, a hit moves to the end
 _SUMMARY_ANCHOR_STATS = {"hit": 0, "miss": 0, "evict": 0, "fault": 0, "entries": 0, "bytes": 0, "bound": SUMMARY_ANCHOR_MEMO_BYTES}
 #                          fault: a candidate atom whose body could not be read (a LazyBodyRead, a rotated file): skipped, counted
-#                          the key: (fsid, nid, seg key, the line's hash, the turn's end): one text read per brief per segment
+#                          the key: (fsid, nid, seg key, the line's hash, the turn's end, stub_ok, the segment's and the
+#                          turn's atom uuids, hashed): one text read per brief per segment (the atoms since 2026-11-26: see
+#                          _summary_text_anchor)
 
 
 def _summary_anchor_memo_get(key):
@@ -61442,6 +61470,16 @@ def _summary_anchor_memo_report():
     """The memo's counters with its occupancy and bound: GET /perf memos.summaryAnchor (entries, bytes, bound, hit,
     miss, evict)."""
     return dict(_SUMMARY_ANCHOR_STATS, entries=len(_SUMMARY_ANCHOR_MEMO), bound=SUMMARY_ANCHOR_MEMO_BYTES)
+
+
+def _atom_uuids(atoms):
+    """The uuids of `atoms` in order, as a tuple, building no atom: a restored turn's em.LazyAtoms (and a segment's view
+    of one) answers from its index (LazyAtoms.uuids: one row decode each at the list's first ask, the tuple kept on the
+    list after, a view slicing its parent's), a plain list from its atoms. The summary anchor memo's key reads it
+    (2026-11-26)."""
+    if isinstance(atoms, em.LazyAtoms):
+        return tuple(atoms.uuids())
+    return tuple(a.get("uuid") for a in atoms or ())
 
 
 def _text_atoms(atoms):
@@ -61519,7 +61557,19 @@ def _summary_text_anchor(turn_seg, line, memo_key=None, stub_ok=False):
     turn, seg_atoms = turn_seg
     key = None
     if memo_key is not None:
-        key = tuple(memo_key) + (hash(str(line or "")), (turn or {}).get("end") or (turn or {}).get("t"), bool(stub_ok))
+        # The key names the atoms the search reads, the segment's and the turn's, by uuid in order (2026-11-26, found in
+        # review and reproduced on these functions). It used to stop at the segment's key and the turn's end, and a seam
+        # that splits the turn changes neither (the head keeps its key, the turn its end) while it moves the tail's text
+        # atoms out of the segment's candidates into the rest of the turn's: the build after a seam was served the
+        # unsplit segment's landing (its newest atom carrying the sentence, now in the tail) where a fresh search lands
+        # in the head. With both uuid sequences in the key a hit is a search over the same atoms, whatever moved them
+        # (a seam, a placed echo, a rewritten transcript); a body is the same text for the same uuid (the memo's
+        # standing premise), so a hit still saves every body read and quote locate. The uuids are read without building
+        # an atom (_atom_uuids), so a hit on a restored turn materializes nothing, as before; it does decode each row of
+        # the turn once for its uuid, at the turn's first ask, and the list keeps the tuple after (LazyAtoms.uuids; before
+        # it kept it, a restored hit decoded every row of the turn and the segment each time: 9 to 14 ms on 2,002 atoms).
+        key = tuple(memo_key) + (hash(str(line or "")), (turn or {}).get("end") or (turn or {}).get("t"), bool(stub_ok),
+                                 hash(_atom_uuids(seg_atoms)), hash(_atom_uuids((turn or {}).get("atoms"))))
         hit = _summary_anchor_memo_get(key)
         if hit is not None:
             return hit
@@ -63526,8 +63576,9 @@ def _price_for(model, prices):
                     _price_unknown(model, "priced as %s (%s)" % (k, _price_rates_text(v)))
                     return v
     if m and not m.startswith("<"):
-        _price_unknown(model, "and no model of its family is: the spend guard prices its calls at the dearest row's "
-                              "rates and the cost view counts them at $0")
+        _price_unknown(model, "and no model of its family is: the spend guard prices a Claude session's calls of it at "
+                              "the dearest row's rates (it leaves Codex sessions out: Codex bills its own plan) and the "
+                              "cost view counts them at $0")
     return None
 
 

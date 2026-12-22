@@ -174,6 +174,75 @@ class DismissedRecipient(World):
                         "the dismissal shape resolves through the archive too")
 
 
+class UntrackedQuietHandoff(World):
+    """(6) A PLAIN HANDOFF ENDS WHEN IT IS READ (2026-12-03) — a quiet tracker (no recipient goal by design) ended only
+    on the recipient's reply, so a plain delegate, which hands the work over outright and asks for no reply, left the
+    sender's card "Awaiting <peer>" for a week after the peer had done the work. An untracked one now ends at the
+    recipient's read (the 'exec' row its claim from the box writes); a tracked report-back one still waits for the reply."""
+
+    def _quiet_tracker(self):
+        st = {"rompUuid": SENDER, "seq": 1, "nodes":
+              {SENDER + ":t1": _node(SENDER + ":t1", "↪ delegated to api: switch the clone", None,
+                                     handoff={"peer": RECIP, "msgId": MID, "quiet": True})},
+              "placements": {}, "status": {}}
+        jd.save_goals(SENDER, st)
+
+    def _log(self, *rows, tracked=False):
+        sent = {"t": T + 10, "ev": "sent", "id": MID, "from_id": SENDER, "to_id": RECIP, "kind": "delegate",
+                "body": "switch the clone"}
+        if tracked:
+            sent["tracked"] = True
+        jd.MESSAGES.write_text("".join(json.dumps(r) + "\n" for r in (sent,) + rows))
+
+    def test_an_untracked_handoff_ends_when_the_recipient_reads_it(self):
+        self._quiet_tracker()
+        self._log({"t": T + 20, "ev": "exec", "id": MID})
+        jd.run_propagate(now=T + 900)
+        nd = self._tracker()
+        self.assertTrue(nd.get("nodeComplete"), "read: the recipient owns the work, the sender is waiting on nothing")
+        self.assertIn("handed off to", nd.get("doneWhy") or "")
+        self.assertIn("untracked delegation", nd.get("doneWhy") or "")
+        dones = [e for e in nd.get("log") or [] if e.get("src") == "courier" and e.get("kind") == "done"]
+        self.assertEqual([e.get("ev_t") for e in dones], [T + 20], "the done carries the read's time, once")
+        jd.run_propagate(now=T + 950)
+        self.assertEqual(len([e for e in self._tracker().get("log") or [] if e.get("kind") == "done"]), 1,
+                         "a second pass files nothing more")
+
+    def test_an_unread_untracked_handoff_stays_open(self):
+        self._quiet_tracker()
+        self._log()
+        jd.run_propagate(now=T + 900)
+        self.assertFalse(self._tracker().get("nodeComplete"), "delivered to the box but never taken: still with the sender")
+
+    def test_a_read_given_back_stays_open(self):
+        self._quiet_tracker()
+        self._log({"t": T + 20, "ev": "exec", "id": MID}, {"t": T + 30, "ev": "unexec", "id": MID})
+        jd.run_propagate(now=T + 900)
+        self.assertFalse(self._tracker().get("nodeComplete"), "restore() put the message back unread")
+
+    def test_a_tracked_handoff_still_waits_for_the_reply(self):
+        self._quiet_tracker()
+        self._log({"t": T + 20, "ev": "exec", "id": MID}, tracked=True)
+        jd.run_propagate(now=T + 900)
+        self.assertFalse(self._tracker().get("nodeComplete"), "a report-back delegation ends on its report, not its read")
+        self._log({"t": T + 20, "ev": "exec", "id": MID},
+                  {"t": T + 500, "ev": "sent", "id": "r1", "from_id": RECIP, "to_id": SENDER, "kind": "coordinate",
+                   "body": "switched; committed"}, tracked=True)
+        jd.run_propagate(now=T + 900)
+        nd = self._tracker()
+        self.assertTrue(nd.get("nodeComplete"))
+        self.assertIn("reported back by", nd.get("doneWhy") or "")
+
+    def test_a_reply_still_ends_an_untracked_handoff_as_a_report(self):
+        self._quiet_tracker()
+        self._log({"t": T + 500, "ev": "sent", "id": "r1", "from_id": RECIP, "to_id": SENDER, "kind": "coordinate",
+                   "body": "switched; committed"})
+        jd.run_propagate(now=T + 900)
+        nd = self._tracker()
+        self.assertTrue(nd.get("nodeComplete"))
+        self.assertIn("reported back by", nd.get("doneWhy") or "", "the reply is the stronger event when there is one")
+
+
 WEB = "a21e0001-1111-4222-8333-000000000003"    # two more private sids: this class journals the user's
 PEER = "a21e0001-1111-4222-8333-000000000004"   # follow-up, and every later load of the sid replays it
 CARD = WEB + ":g1"

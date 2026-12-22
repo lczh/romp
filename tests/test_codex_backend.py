@@ -1355,6 +1355,9 @@ class Lifecycle(unittest.TestCase):
         self.assertEqual(resume_params["permissions"], "romp_workspace")
         self.assertEqual(resume_params["runtimeWorkspaceRoots"], ["/TESTDIR"])
         self.assertNotIn("sandbox", resume_params)
+        # the reply is discarded, so the resume asks for the thread's metadata only, never its history
+        # (2026-11-25)
+        self.assertIs(resume_params.get("excludeTurns"), True)
         self.assertTrue(until(lambda: not be.busy(sid) and not be.pending_queued(sid)))
 
     def test_turn_start_failure_keeps_the_unacknowledged_batch_for_retry(self):
@@ -1690,6 +1693,49 @@ class Lifecycle(unittest.TestCase):
         joined = "\n".join(lines)
         self.assertNotIn("SYNTHETIC-ITEM-INPUT-NEVER-LOGGED", joined)
         self.assertNotIn("3 validation errors for ThreadResumeResponse", joined)
+
+    def test_resume_asks_for_no_history_so_the_reply_parses(self):
+        # The case above is the safety net; this is the reason it should not fire. The backend never reads
+        # the resume reply, yet thread/resume answered with the thread's whole history by default (megabytes
+        # on a long thread), which the pinned SDK validated on every kernel restart and, when an item kind
+        # its models predate was in there, logged as an unreadable reply. The runtime takes a stable
+        # excludeTurns flag that leaves the turns out (2026-11-25). The fake plays a server that sends the
+        # history only when not told otherwise: without the flag its reply fails the SDK's models as
+        # the client would, with the flag it parses.
+        class ValidationError(ValueError):
+            """The SDK's reply validation failure, by shape (the case above has the full annotation)."""
+            def __init__(self):
+                super().__init__("1 validation error for ThreadResumeResponse")
+
+            def errors(self):
+                return [{"type": "enum", "input": "completed",
+                         "loc": ("thread", "turns", 0, "items", 0, "SubAgentActivityThreadItem", "kind"),
+                         "msg": "Input should be 'started', 'interacted' or 'interrupted'"}]
+
+            def error_count(self):
+                return 1
+
+        class HistoryOnRequestClient(FakeClient):
+            def thread_resume(self, tid, params=None):
+                reply = super().thread_resume(tid, params)   # recorded: the server was reached
+                if (params or {}).get("excludeTurns") is not True:
+                    raise ValidationError()                  # the history came back and failed the models
+                return reply
+
+        fake = HistoryOnRequestClient()
+        lines = []
+        be, _, _ = build(factory=lambda: fake, log=lines.append)
+        sid = be.spawn("web", "/TESTDIR")
+        self.assertTrue(be.resume("web", sid))       # loaded is off again: the next turn resumes first
+        self.assertTrue(be.send(sid, "hello after the restart"))
+        self.assertTrue(until(lambda: len(fake.called("turn_start")) == 1))
+        self.assertTrue(until(lambda: not be.busy(sid) and not be.pending_queued(sid)))
+        self.assertEqual(len(fake.called("turn_start")), 1)
+        self.assertIsNone(be.launch_error(sid))
+        self.assertEqual([l for l in lines if "thread/resume" in l], [], lines)
+        self.assertEqual(len(fake.called("thread_resume")), 1)
+        self.assertIs(fake.called("thread_resume")[0][2]["excludeTurns"], True)
+        be.kill(sid)
 
     def test_a_resume_failure_under_another_name_still_fails_the_turn(self):
         # The tolerance is for the SDK's reply validation class alone. A failure that merely carries an
@@ -5856,6 +5902,118 @@ class TurnEndsPredicate(unittest.TestCase):
         for stop in ("end_turn", "stop_sequence", None):
             self.assertEqual(ev.ends_turn({"type": "assistant", "message": {"stop_reason": stop}}),
                              stop in em.END_STOPS, "mirrors the parser's END_STOPS")
+
+
+def _models_cache(home, rows, name="models_cache.json"):
+    """A synthetic Codex model cache: rows of (slug, context_window, max_context_window), in the shape Codex writes."""
+    Path(home).mkdir(parents=True, exist_ok=True)
+    models = [{"slug": s, "context_window": c, "max_context_window": m} for s, c, m in rows]
+    (Path(home) / name).write_text(json.dumps({"fetched_at": "2026-01-01T00:00:00Z", "models": models}))
+
+
+class ContextWindowCeiling(unittest.TestCase):
+    """Every Codex thread opens at the largest context window Codex allows (2026-11-27): the ceiling from Codex's own
+    model caches rides every thread/start and thread/resume as config.model_context_window."""
+
+    def test_the_largest_ceiling_across_models_and_files(self):
+        home = tempfile.mkdtemp()
+        _models_cache(home, [("gpt-5-test", 272000, 872000), ("gpt-5-other", 500000, 600000)])
+        _models_cache(home, [("gpt-5-third", 272000, 900000)], name="models_cache.desktop.json")
+        self.assertEqual(cb._max_context_window(home), 900000)
+
+    def test_no_readable_ceiling_is_none(self):
+        self.assertIsNone(cb._max_context_window(tempfile.mkdtemp()), "no cache at all")
+        bad = tempfile.mkdtemp()
+        (Path(bad) / "models_cache.json").write_text("{synthetic malformed json")
+        self.assertIsNone(cb._max_context_window(bad), "an unreadable cache")
+        odd = tempfile.mkdtemp()
+        (Path(odd) / "models_cache.json").write_text(json.dumps({"models": [
+            {"slug": "a", "context_window": 272000}, {"slug": "b", "max_context_window": True},
+            {"slug": "c", "max_context_window": "872000"}, {"slug": "d", "max_context_window": -1}, "not a row"]}))
+        self.assertIsNone(cb._max_context_window(odd), "no positive integer ceiling: no field, a bool, a string, -1")
+
+    def test_a_changed_cache_is_read_again(self):
+        home = tempfile.mkdtemp()
+        _models_cache(home, [("gpt-5-test", 272000, 872000)])
+        self.assertEqual(cb._max_context_window(home), 872000)
+        _models_cache(home, [("gpt-5-test", 272000, 1000000), ("gpt-5-more", 272000, 1000000)])
+        self.assertEqual(cb._max_context_window(home), 1000000)
+
+    def test_every_thread_start_and_resume_carries_the_ceiling(self):
+        home = tempfile.mkdtemp()
+        _models_cache(home, [("gpt-5-test", 272000, 872000)])
+        want = {"model_context_window": 872000}
+        be, fake, tmp = build()
+        be.codex_home = home
+        sid = be.spawn("web", "/TESTDIR")
+        self.assertEqual(fake.called("thread_start")[0][1].get("config"), want, "the spawn's thread/start")
+        self.assertTrue(be.send(sid, "first synthetic turn"))
+        self.assertTrue(_lock_free(be, sid))
+        self.assertEqual(be.clear(sid), "")
+        self.assertEqual(fake.called("thread_start")[-1][1].get("sessionStartSource"), "clear")
+        self.assertEqual(fake.called("thread_start")[-1][1].get("config"), want, "the clear's thread/start")
+        restored = cb.CodexBackend(tmp, client_factory=lambda: fake)
+        restored.codex_home = home
+        try:
+            self.assertTrue(restored.send(sid, "second synthetic turn"))
+            self.assertTrue(until(lambda: not restored.busy(sid)))
+            resumes = fake.called("thread_resume")
+            self.assertTrue(resumes, "a restored session resumes its thread")
+            self.assertEqual(resumes[-1][2].get("config"), want, "the resume")
+        finally:
+            restored.kill(sid)
+
+    def test_a_placeholder_recovery_creates_its_thread_at_the_ceiling(self):
+        home = tempfile.mkdtemp()
+        _models_cache(home, [("gpt-5-test", 272000, 872000)])
+
+        def unavailable():
+            raise RuntimeError("synthetic unavailable client")
+        be, _, tmp = build(factory=unavailable)
+        sid = be.spawn("web", "/TESTDIR")
+        fake = FakeClient()
+        restored = cb.CodexBackend(tmp, client_factory=lambda: fake)
+        restored.codex_home = home
+        try:
+            self.assertTrue(restored.send(sid, "synthetic recovery"))
+            self.assertTrue(until(lambda: not restored.busy(sid)))
+            self.assertEqual(fake.called("thread_start")[-1][1].get("config"), {"model_context_window": 872000})
+        finally:
+            restored.kill(sid)
+
+    def test_a_model_switch_runs_on_the_threads_ceiling(self):
+        # the override is thread-level (turn/start carries no config), and the pinned runtime keeps it across a model
+        # switch; a switch therefore starts no new thread and the next turn names the new model
+        home = tempfile.mkdtemp()
+        _models_cache(home, [("gpt-5-test", 272000, 872000)])
+        be, fake, _ = build()
+        be.codex_home = home
+        sid = be.spawn("web", "/TESTDIR")
+        try:
+            self.assertTrue(be.set_model(sid, "gpt-5-other"))
+            self.assertTrue(be.send(sid, "synthetic turn on the new model"))
+            self.assertTrue(until(lambda: not be.busy(sid)))
+            self.assertEqual(fake.called("turn_start")[-1][3].get("model"), "gpt-5-other")
+            self.assertEqual(len(fake.called("thread_start")), 1, "the switch starts no new thread")
+            self.assertEqual(fake.called("thread_start")[0][1].get("config"), {"model_context_window": 872000})
+        finally:
+            be.kill(sid)
+
+    def test_no_ceiling_sends_no_config_and_says_so_once(self):
+        logs = []
+        be, fake, _ = build(log=logs.append)
+        be.codex_home = tempfile.mkdtemp()
+        a = be.spawn("web", "/TESTDIR")
+        b = be.spawn("api", "/TESTDIR")
+        try:
+            for call in fake.called("thread_start"):
+                self.assertNotIn("config", call[1], "no ceiling: Codex keeps its default window")
+            said = [m for m in logs if "no context-window ceiling" in m]
+            self.assertEqual(len(said), 1, "said once, at the first thread: %r" % said)
+            self.assertIn("models_cache*.json", said[0])
+        finally:
+            be.kill(a)
+            be.kill(b)
 
 
 if __name__ == "__main__":
