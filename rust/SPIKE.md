@@ -3574,7 +3574,8 @@ A saving on whole parses needs `by_uuid` to hold positions, which is the event m
   34 assert what lists weigh, how a read is counted, or that a caller got the reader's own row objects; none is a wrong
   answer. The run found one defect, in both modes: the loader caught `BaseException`, which the event model's census forbids
   (a refused whole-file read must not be swallowed). It is fixed, and the plain failures left on the Mac are `main`'s own two.
-  The compared run predates that fix; the reader suites and the census ran again after it, on the Mac.
+  The compared run predates that fix; the reader suites and the census ran again after it, on the Mac. `test_reap_owned_only.py` ran
+  out of its 400 seconds in both modes, so it was not compared.
 - *A real kernel.* `tools/rust-spike/lab_records.py` runs two lab kernels over one synthetic world, off and lazy, restarts them
   and appends: 0 differences over 559 KB of feed and chat. Two false alarms came first, and both were the lab's. Off against off
   gave the same 241 differences when the two restarted from unequal documents, and the synthetic sessions shared uuids, which a
