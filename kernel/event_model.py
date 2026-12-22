@@ -30,6 +30,22 @@ import array, bisect, collections, copy, functools, gzip, json, os, re, sys, tim
 from datetime import datetime
 from pathlib import Path
 
+
+def _load_record_store():
+    """kernel/record_store.py, one module a process however many copies of this one are loaded (the tests load several), so
+    a list one copy made lazy is a Records to the others."""
+    mod = sys.modules.get("romp_record_store")
+    if mod is None:
+        import importlib.util
+        spec = importlib.util.spec_from_file_location("romp_record_store", Path(__file__).resolve().parent / "record_store.py")
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        sys.modules["romp_record_store"] = mod                   # after it ran: a module that failed to load is not left behind
+    return mod
+
+
+_rs = _load_record_store()        # lazy transcript records, off unless STATE/record-store says otherwise (2026-12-21)
+
 HOME     = Path.home()
 STATE    = Path(os.environ.get("ROMP_STATE_DIR")   # per-kernel state root override (plans/multi-kernel.md)
                 or Path(os.environ.get("XDG_STATE_HOME") or str(HOME / ".local/state")) / "romp")
@@ -1005,16 +1021,17 @@ def _entry_weight(ent) -> int:
     FIRST held record sits at, offs[0], and nothing while it holds no record (a checkpoint's bare cut before its
     first read, a tail of blank lines); a tail that holds records but carries no offsets to say where they start
     (a shape no current writer produces) is weighed as the whole file, over rather than under, because a bound
-    that under-counts is no bound. The first version subtracted ent[2], which is the CONSUMED END offset, not
+    that under-counts is no bound. The part of a lazy list that is on file and not in memory (record_store, 2026-12-21) weighs
+    nothing. The first version subtracted ent[2], which is the CONSUMED END offset, not
     the tail's start: after every newline-terminated read it stands at the file's size, so every tail entry
     weighed 0, the budget never saw the bytes a restored session's tail held nor their growth on append, and
     recordCache.bytes under-read the cache by exactly those tails (review find, 2026-09-15: a 1 MiB tail read
     through the reader reported weight 0 and cache bytes 0). A pure function of the tuple, so an insert and its
     pop subtract what they added."""
     try:
-        size, base = int(ent[1]), int(ent[5])
+        size, base = int(ent[1]) - _rs.frozen_bytes(ent), int(ent[5])
         if base <= 0:
-            return size
+            return max(0, size)
         offs = ent[7] if len(ent) > 7 else None
         if offs:
             return max(0, size - int(offs[0]))
@@ -1104,7 +1121,8 @@ def record_cache_stats() -> dict:
         out["wholeReadsByStage"] = {k: dict(v) for k, v in bys.items()} if isinstance(bys, dict) else {}
     with _SWALLOWED_LOCK:
         out["swallowed"] = dict(_SWALLOWED)
-    return out
+    out["lazy"] = _rs.counters()                          # the record store's scans, freezes and decodes from the file (2026-12-21);
+    return out                                            #  what its lists hold is record_cache_resident's `lazy`
 
 
 _SWALLOWED = {}                   # "site:ExceptionType" -> raises a handler kept from its caller (note_swallowed)
@@ -1175,7 +1193,8 @@ def record_cache_resident(logs_root=None, transcript_roots=()) -> dict:
     for row in classes.values():
         row["bytes"] = int(round(row["fileBytes"] * m))
     return {"multiple": m, "entries": len(rows), "fileBytes": sum(r["fileBytes"] for r in classes.values()),
-            "bytes": sum(r["bytes"] for r in classes.values()), "classes": classes}
+            "bytes": sum(r["bytes"] for r in classes.values()), "classes": classes,
+            "lazy": _rs.held_stats(e for _, e in held)}
 
 
 _JSONL_TAIL_GUARD = 64            # bytes of pre-offset content re-verified before an incremental read
@@ -2057,7 +2076,7 @@ def _asm_held_bytes(e, key, ent):
         row = (e.get("recs") or {}).get(key)
         i0 = None
         for c in (0, int(row[1]) - base if row and len(row) == 3 else -1):
-            if 0 <= c < len(recs) and src[0] is recs[c]:
+            if 0 <= c < len(recs) and _rs.same_record(src, 0, recs, c):   # (lazy lists: the same place in the file)
                 i0 = c
                 break
         if i0 is None:
@@ -2426,7 +2445,7 @@ def checkpoint_write(path, force=False):
         except OSError:
             guard_cut = None
         if guard_cut is not None:
-            moved = (off_cut, guard_cut, records[cut - base - 1] if cut > base else None, cut)
+            moved = (off_cut, guard_cut, _rs.peek(records, cut - base - 1) if cut > base else None, cut)
     left_out = False
     if moved is not None:
         offset, tail, last, count = moved
@@ -2436,7 +2455,7 @@ def checkpoint_write(path, force=False):
             left_out = True                               #  write (a settle, the exit drain) tries them again (review, low 3)
             if not folds and not force:
                 return False
-        last = records[-1] if records else None
+        last = _rs.peek(records, len(records) - 1) if records else None   # None too when a rewrite took a lazy list's record
     with _CKPT_LOCK:
         seq = _CKPT_SEQ.get(key, 0) + 1
     doc = {"v": _CKPT_V, "path": os.path.realpath(key), "size": int(size), "mtime": float(mtime), "offset": int(offset),
@@ -2868,6 +2887,31 @@ def _scan_jsonl_stream(fh, base_offset, offsets=None, limit=None, crc=None):
     return records, base_offset + consumed, seen
 
 
+def _lazy_mode(path):
+    """record_store.mode for the file at `path`: always off for romp's own logs (under STATE: the states, the captions, the postal
+    log), whose readers walk them every pass and share the row objects the reader decoded; the Codex transcripts, which live
+    under STATE/codex, are transcripts."""
+    p, root = str(path), str(STATE) + os.sep
+    if p.startswith(root) and not p.startswith(root + "codex" + os.sep):
+        return ""
+    return _rs.mode(STATE)
+
+
+def _scan_whole(fh, path, size):
+    """(records, offsets, consumed, bytes read, crc) for the whole file under `fh`, to `size`: a list (_scan_jsonl_stream), or,
+    for a large file while the record store is on, record_store's lazy stand-in for it, whose offsets, consumed offset, bytes
+    read and checksum are the same values."""
+    if size >= _rs.MIN_BYTES:
+        which = _lazy_mode(path)
+        got = _rs.scan_whole(fh, path, size, which, _count_read) if which else None
+        if got is not None:
+            return got
+    fh.seek(0)
+    offs, crc = array.array("q"), [0]
+    records, consumed, nread = _scan_jsonl_stream(fh, 0, offs, limit=size, crc=crc)
+    return records, offs, consumed, nread, crc[0]
+
+
 def _entry_offsets_gen(path):
     """(record offsets from record 0, generation) of the reader's entry for `path` from ONE entry tuple under one lock
     acquisition, or (None, None) with no entry or a tail entry: what the assembly writer compares its adapter's source
@@ -3061,6 +3105,9 @@ def _read_jsonl_entry(path, on_fail=None, tail_ok=False, tail_from=None):
         return None
     with _JSONL_CACHE_LOCK:
         hit = _JSONL_CACHE.get(path)
+        if hit is not None and _rs.is_stale(hit[4]):      # a walk found the file rewritten under a lazy list: read it whole
+            _cache_pop_locked(path)
+            hit = None
         if hit is not None and hit[0] == st.st_mtime and hit[1] == st.st_size and (tail_ok or hit[5] == 0) \
                 and (tail_from is None or hit[5] <= tail_from[1]):
             _JSONL_CACHE.pop(path, None)  # reinsert at the LRU tail: a served entry is a USED entry
@@ -3097,6 +3144,9 @@ def _read_jsonl_entry_unlocked(path, on_fail=None, tail_ok=False, tail_from=None
         return None
     with _JSONL_CACHE_LOCK:
         hit = _JSONL_CACHE.get(path)
+        if hit is not None and _rs.is_stale(hit[4]):      # a walk found the file rewritten under a lazy list: read it whole
+            _cache_pop_locked(path)
+            hit = None
         if hit is not None and hit[0] == st.st_mtime and hit[1] == st.st_size and (tail_ok or hit[5] == 0) \
                 and (tail_from is None or hit[5] <= tail_from[1]):
             _JSONL_CACHE.pop(path, None)  # reinsert at the LRU tail: a served entry is a USED entry
@@ -3145,15 +3195,17 @@ def _read_jsonl_entry_unlocked(path, on_fail=None, tail_ok=False, tail_from=None
                                                                 crc=crc if crc_start is not None else None)              #  lines, one at a time
                         _count_read(path, nread)
                         records = (records + new) if records else new   # a NEW list — never extend the served one in place
+                        lazy = isinstance(records, _rs.Records)
+                        if lazy or (offs and offset - offs[0] >= _rs.MIN_BYTES):   # large: its older records may leave memory
+                            records = _rs.after_append(records, fh, path, offs, offset, "" if lazy else _lazy_mode(path),
+                                                       _count_read)
                         base, gen, done = base0, gen0, True
                         kind = "restore" if restored is not None else ("touched" if touched else "grown")
                         if restored is not None and tail_from is None:
                             with _CKPT_LOCK:
                                 _CKPT_STATS["restored"] += 1
                     else:                                 # a whole reader over a tail entry: the whole file, same gen
-                        fh.seek(0)
-                        offs = array.array("q")
-                        records, offset, nread = _scan_jsonl_stream(fh, 0, offs, limit=st.st_size, crc=crc)
+                        records, offs, offset, nread, crc[0] = _scan_whole(fh, path, st.st_size)
                         _count_read(path, nread)
                         base, gen, done, kind = 0, gen0, True, "upgrade"
                 else:
@@ -3168,10 +3220,8 @@ def _read_jsonl_entry_unlocked(path, on_fail=None, tail_ok=False, tail_from=None
                 if restored is not None and tail_from is None:
                     _ckpt_fallback(path, kind)
             if not done:
-                fh.seek(0)
-                offs = array.array("q")
-                crc_start, crc[0] = 0, 0
-                records, offset, nread = _scan_jsonl_stream(fh, 0, offs, limit=st.st_size, crc=crc)   # line by line, to the size the stat saw
+                crc_start = 0
+                records, offs, offset, nread, crc[0] = _scan_whole(fh, path, st.st_size)   # line by line, to the size the stat saw
                 _count_read(path, nread)
                 base, gen = 0, _next_gen()                # a from-zero read: a generation no cursor of this path can hold
             tail_from = max(0, offset - _JSONL_TAIL_GUARD)
@@ -4135,7 +4185,7 @@ class FileAdapter:
             self._src_keys[str(fp)] = (ent[6], ent[5], ent[5] + len(recs)) if ent is not None else (None, 0, 0)
             if ent is not None:
                 self._src_stat[str(fp)] = (ent[1], ent[0])    # the reader's (size, mtime) for this very read
-                self._src_bytes[str(fp)] = (_entry_weight(ent), len(recs))
+                self._src_bytes[str(fp)] = (_entry_weight(ent) + _rs.frozen_bytes(ent), len(recs))   # all of it: the maps below hold them
             if cut is not None and ent is not None and ent[5] < cut[1]:
                 recs = recs[cut[1] - ent[5]:]            # the entry holds records before the cut (a whole reader came
             #                                              first): the seed stands for those, ingest from the cut on
@@ -7106,6 +7156,30 @@ def evict_document(leaf_path):
     return len(popped), dropped
 
 
+def _lazy_rows(ad, fp, recs, sq, out):
+    """asm_checkpoint's walk of one file's records when the list is lazy (record_store.Records): append (seq, record) to `out`
+    for every record that has a uuid, and return the seq before the file's first. The writer asks `ad.by_uuid[u] is record` to
+    know the last copy of a uuid from a shadowed one, and a lazy list decodes a new object at every read; so a row whose seq is
+    the one the adapter indexed carries the ADAPTER'S object, and only a shadowed copy its own.
+    The seq before the first record is read off the newest record the adapter indexed from this file (from the end, the first
+    one met is the file's last copy of its uuid); with none, `sq`, the cumulative count."""
+    stem, base = Path(fp).stem, None
+    for k in range(len(recs) - 1, -1, -1) if stem in ad.fsid_of.values() else ():   # else every record was copied into a later file
+        r = recs[k]
+        u = r.get("uuid") if isinstance(r, dict) else None
+        if u and u in ad.seq_of and ad.fsid_of.get(u) == stem and ad.by_uuid.get(u) == r:
+            base = ad.seq_of[u] - k - 1
+            break
+    if base is None:
+        base = sq
+    for k, r in enumerate(recs):
+        u = r.get("uuid") if isinstance(r, dict) else None
+        if u:
+            seq = base + k + 1
+            out.append((seq, ad.by_uuid[u] if ad.seq_of.get(u) == seq and u in ad.by_uuid else r))
+    return base
+
+
 def _records_shared(held, recs):
     """Whether the reader's held list `held` holds the records of `recs` (a list an adapter took from the reader): the same
     list, or the same first and last record objects at the list's start. Only an append shares records, and it stores
@@ -7115,7 +7189,7 @@ def _records_shared(held, recs):
     if held is recs:
         return True
     n = len(recs)
-    return 0 < n <= len(held) and held[0] is recs[0] and held[n - 1] is recs[-1]
+    return 0 < n <= len(held) and _rs.same_record(held, 0, recs, 0) and _rs.same_record(held, n - 1, recs, n - 1)
 
 
 def _list_file_bytes(size, n):
@@ -7156,6 +7230,9 @@ def asm_pinned_records() -> dict:
         for p, recs in list((getattr(ad, "_src", None) or {}).items()):
             k = keys.get(p)
             if not recs or not (isinstance(k, tuple) and len(k) == 3):   # an empty list, a ("private",) or ("skip",) row
+                continue
+            if isinstance(recs, _rs.Records):             # the adapter's maps hold what it ingested from a lazy list, decoded, and
+                pin((p, id(recs)), len(recs), _list_file_bytes(sizes.get(p), len(recs)))   # the record cache does not, ever
                 continue
             cands.append((p, recs, sizes.get(p)))
         for p, gone in list((getattr(ad, "_src_superseded", None) or {}).items()):
@@ -7640,7 +7717,7 @@ def _asm_reseat_src(ad, path, recs):
         with _JSONL_CACHE_LOCK:
             ent = _JSONL_CACHE.get(path)
             if ent is not None and ent[4] is recs:
-                sizes[path] = (_entry_weight(ent), len(recs))
+                sizes[path] = (_entry_weight(ent) + _rs.frozen_bytes(ent), len(recs))
 
 
 # ═══════════════════════ THE ASSEMBLY CHECKPOINT (T323 stage 4, 2026-09-11) ═══════════════════════
@@ -9579,6 +9656,10 @@ def asm_checkpoint_write(leaf_path, rompuuid, sdk_human=False, tree=None, reason
         # record whose parent resolves (last-wins) past the cut blocks it (`closure`)
         all_recs, _sq = [], 0
         for _fp, _recs in ad._src.items():
+            if isinstance(_recs, _rs.Records):            # lazy records are new objects at every walk: the same rows by number
+                _base = _lazy_rows(ad, _fp, _recs, _sq, all_recs)
+                _sq = _base + len(_recs)
+                continue
             _base = None                                  # the adapter's own numbering: a SEEDED adapter (a restore's) numbers its tail
             for _k, _r in enumerate(_recs):               #  from the document's cut, so the file's base is read off any record the
                 _u = _r.get("uuid") if isinstance(_r, dict) else None   #  adapter indexed (its last-wins copy), never assumed to be one
