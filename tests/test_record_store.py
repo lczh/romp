@@ -137,6 +137,65 @@ class LazyReads(Base):
         self.assertIsNone(rs.peek(r, 0))
         self.check(em._read_jsonl_entry(self.p))
 
+    def test_an_edit_the_guard_cannot_see_heals_at_the_next_read(self):
+        lines = [b'{"n":%05d}\n' % (10000 + i) for i in range(1000)]
+        self.write(b"".join(lines))
+        ent = em._read_jsonl_entry(self.p)
+        lines[5] = b'{"n":99999}\n'                       # the same length, deep in the frozen part, then an append: the reader's
+        self.write(b"".join(lines) + b'{"n":1}\n')        #  test of the 64 bytes before its offset passes
+        grown = em._read_jsonl_entry(self.p)
+        self.assertEqual(grown[6], ent[6])
+        with self.assertRaises(rs.StaleRecord):
+            list(grown[4])
+        healed = em._read_jsonl_entry(self.p)
+        self.assertNotEqual(healed[6], ent[6], "a new generation: every fold steps the file again")
+        self.assertEqual(self.check(healed)[5], {"n": 99999})
+
+    def test_a_record_that_differs_from_the_file_is_not_dropped_from_memory(self):
+        lines = [b'{"n":%05d}\n' % (10000 + i) for i in range(150)]
+        self.write(b"".join(lines))                       # under the bound: a list
+        self.assertIsInstance(em._read_jsonl_entry(self.p)[4], list)
+        lines[5] = b'{"n":99999}\n'
+        self.write(b"".join(lines) + b'{"n":1}\n' * 200)
+        got = em._read_jsonl_entry(self.p)[4]
+        self.assertIsInstance(got, list, "what is in memory and what is on file differ: nothing is frozen")
+        self.assertEqual(got[5], {"n": 10005}, "as the list reader answers it")
+
+    def test_a_file_cut_short_during_the_scan_is_read_as_a_list(self):
+        self.write(b'{"a":1}\n' * 2000)
+        for name in ("native_index", "python_index"):
+            real = getattr(rs, name)
+
+            def cut(*a, **k):
+                got = real(*a, **k)
+                if got is not None:
+                    os.truncate(self.p, 8 * 100)
+                return got
+            em._JSONL_CACHE.clear()
+            self.write(b'{"a":1}\n' * 2000)
+            with mock.patch.object(rs, name, cut):
+                ent = em._read_jsonl_entry(self.p)
+            if ent is not None and type(ent[4]) is list:
+                self.assertEqual(len(ent[4]), 100)
+            else:
+                self.assertIsNone({"native_index": None if self.MODE == "lazy-python" else 1, "python_index": 1 if self.MODE == "lazy-python" else None}[name])
+
+    def test_no_descriptor_to_spare_reads_a_list(self):
+        self.write(b'{"a":1}\n' * 2000)
+        with mock.patch.object(rs.os, "dup", side_effect=OSError(24, "Too many open files")):
+            self.assertIs(type(em._read_jsonl_entry(self.p)[4]), list)
+
+    def test_a_count_inside_a_count_does_not_wait_for_itself(self):
+        with rs._LOCK:
+            rs._count(walked=0)
+
+    def test_reads_from_the_file_are_booked_like_the_readers_own(self):
+        self.write(b'{"a":1}\n' * 2000)
+        r = em._read_jsonl_entry(self.p)[4]
+        n = em._READ_BYTES.get(self.p, 0)
+        list(r)
+        self.assertEqual(em._READ_BYTES.get(self.p, 0) - n, r.frozen_bytes())
+
     def test_a_fold_steps_a_lazy_file_as_it_steps_a_list(self):
         self.write(body(random.Random(3), 200))
         step = lambda s, r: s + [r.get("uuid")]
@@ -218,7 +277,8 @@ class Switch(Base):
         got = em.record_cache_resident()
         self.assertEqual(got["lazy"]["entries"], 1)
         self.assertEqual(got["lazy"]["frozenRecords"] + got["lazy"]["tailRecords"], 1000)
-        self.assertLess(got["bytes"], 0.05 * got["fileBytes"] * got["multiple"])
+        self.assertLess(got["fileBytes"], 0.05 * os.path.getsize(self.p), "the records on file weigh nothing")
+        self.assertEqual(em._entry_weight(ent) + rs.frozen_bytes(ent), os.path.getsize(self.p))
         self.assertIn("pythonScans", em.record_cache_stats()["lazy"])
 
 

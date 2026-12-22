@@ -3,11 +3,15 @@
 
     measure_records.py FILE… [--rounds N] [--modes off,lazy-python,lazy]
 
-Every (mode, round) is a fresh process, the modes interleaved, that does what a kernel does with a leaf: read it whole
-through the reader, step every record once (a fold), then sit. It reports the memory the process gained and keeps, the CPU
-and wall time of each half, the longest the interpreter lock was held from another thread (a 1 ms ticker's worst gap), and
-a digest of every record stepped, which must be one value across the modes. Read-only; prints counts and sizes, never
-content or paths."""
+Every (mode, round) is a fresh process, the modes interleaved, that does with a leaf what a kernel whose TREES CAME FROM THEIR
+DOCUMENTS does: read it whole through the reader, run seven folds over it (a kernel's leaf folds), then sit. It does NOT parse
+a session tree: a tree parsed whole keeps every record in its own maps, and there lazy records save nothing (rust/SPIKE.md,
+M1). The collector runs at the kernel's thresholds with the start-up heap frozen. It reports the memory the process gained and
+keeps, the CPU and wall time of the read and of the seven folds, the longest another thread waited for the interpreter lock (a
+1 ms ticker's worst gap), and a digest of every record's whole content, one value across the modes or the run fails. The files
+are in the page cache in every mode (each is read once before the clock), and the page cache is not counted as memory: a lazy
+record costs a read of it, or of the disk when the system has let it go. Read-only; prints counts and sizes, never content or
+paths."""
 import argparse
 import hashlib
 import json
@@ -50,7 +54,11 @@ def child(files):
     sys.setswitchinterval(0.005)
     threading.Thread(target=tick, daemon=True).start()
     out = {"bytes": sum(os.path.getsize(f) for f in files), "records": 0}
-    gc.collect()
+    for f in files:                                       # into the page cache, for every mode alike
+        with open(f, "rb") as fh:
+            while fh.read(1 << 22):
+                pass
+    gc.collect(); gc.freeze(); gc.set_threshold(2000, 10, 100)
     m0 = footprint()
 
     def phase(name, fn):
@@ -60,15 +68,17 @@ def child(files):
         out[name] = {"cpu": time.process_time() - c, "wall": time.perf_counter() - w, "gap": gap[0]}
     phase("read", lambda: [em._read_jsonl_entry(f) for f in files])
     out["readMem"] = footprint() - m0
-    dig = hashlib.sha256()
-
-    def step(n, r):
-        dig.update(str(r.get("uuid")).encode()); dig.update(str(len(r)).encode())
-        return n + 1
-    phase("fold", lambda: out.__setitem__("records", sum(em.fold_records({}, f, int, step) for f in files)))
+    step = lambda n, r: n + (r.get("type") == "user")
+    phase("fold", lambda: [em.fold_records({}, f, int, step) for _ in range(7) for f in files])
     gc.collect()
     out["heldMem"] = footprint() - m0
     stop.set()
+    dig = hashlib.sha256()                                # after the figures: it is the check, not the work
+
+    def whole(n, r):
+        dig.update(json.dumps(r, sort_keys=True).encode())
+        return n + 1
+    out["records"] = sum(em.fold_records({}, f, int, whole) for f in files)
     out["digest"] = dig.hexdigest()[:16]
     out["lazy"] = em._rs.held_stats(em._JSONL_CACHE.values())
     print(json.dumps(out))
@@ -98,7 +108,7 @@ def main():
           % (len(a.files), one["bytes"] / 1e6, one["records"], a.rounds, same))
     med = lambda m, f: statistics.median(f(x) for x in runs[m])
     print("%-12s %9s %9s %9s | %8s %8s %8s | %8s %8s %8s" % ("mode", "after rd", "held MB", "per byte", "read cpu", "wall", "gap ms",
-                                                              "fold cpu", "wall", "gap ms"))
+                                                              "7 folds", "wall", "gap ms"))
     for m in modes:
         print("%-12s %9.1f %9.1f %9.3f | %8.2f %8.2f %8.0f | %8.2f %8.2f %8.0f" % (
             m, med(m, lambda x: x["readMem"]) / 1e6, med(m, lambda x: x["heldMem"]) / 1e6, med(m, lambda x: x["heldMem"] / x["bytes"]),

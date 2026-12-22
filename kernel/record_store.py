@@ -7,6 +7,10 @@ need, and the lists stood so that an append is cheap. Records is a list's stand-
 reader's entry already carries, a CRC-32 per record, and the newest records decoded; an older record is read from the file
 and decoded when a caller indexes or walks to it.
 
+What it does NOT save: a session tree parsed WHOLE keeps every record in its own maps (FileAdapter.by_uuid), so for such a leaf
+the lists cost nothing extra and dropping them frees nothing. The saving is on leaves whose tree was restored from its document
+(it holds the records past the cut) or that no tree is over, which is what a kernel that has restarted holds.
+
 Two scanners fill the index of a file read whole, and they answer alike (tests/test_record_store.py):
   native  rust/crates/romp-ext through ctypes: no record is decoded and the interpreter lock is free for the scan;
   python  json.loads line by line, each record dropped once it is known to parse. Used when the library is not built.
@@ -35,11 +39,12 @@ ABI = 1                               # crates/romp-ext's ABI; a library of anot
 SETTING = "record-store"
 MIN_BYTES = 8 << 20                   # a file under this stays a list: the logs every pass walks (states, the postal log) are
 #                                       small and hot, and holding them decoded is what their readers want
-TAIL_KEEP = 1 << 20                   # file bytes of the newest records kept decoded after a freeze
-TAIL_MAX = 4 << 20                    # and how many may gather by appends before the older ones are frozen
+TAIL_KEEP = 2 << 20                   # file bytes of the newest records kept decoded after a freeze
+TAIL_MAX = 6 << 20                    # and how many may gather by appends before the older ones are frozen
 _BLOCK = 1 << 20                      # a walk reads this many bytes at a time
 
-_LOCK = threading.Lock()
+_LOCK = threading.RLock()             # reentrant: a collection inside _count can finish a dropped walk, whose own count then
+#                                       runs on the same thread (review, 2026-12-21: a plain lock hung the kernel there)
 STATS = {"nativeScans": 0, "pythonScans": 0, "scanMs": 0.0, "scanBytes": 0, "freezes": 0, "declined": 0,
          "singles": 0, "singleBytes": 0, "walked": 0, "walkedBytes": 0, "stale": 0}
 
@@ -51,8 +56,9 @@ def _count(**kw):
 
 
 class StaleRecord(RuntimeError):
-    """The file no longer holds the bytes a record was indexed from: rewritten in place under a held list. The reader's next
-    call sees the rewrite and reads the file again; the walk that met it stops here rather than answer another record."""
+    """The file no longer holds the bytes a record was indexed from: rewritten in place under a held list. The walk that met it
+    stops here rather than answer another record, and marks the source, so the reader's next call reads the file again whole
+    even when its own test (the 64 bytes before the offset) would have taken the rewrite for an append."""
 
 
 # ── the switch ───────────────────────────────────────────────────────────────────────────────────────────────────────
@@ -168,10 +174,10 @@ def _loads(piece):
 class _Source:
     """The file the frozen records are read from, held open: a path replaced by another file cannot change what a held list
     says. Closed when the last list over it goes."""
-    __slots__ = ("fd", "ident", "path")
+    __slots__ = ("fd", "ident", "path", "stale", "on_read")
 
-    def __init__(self, fh, path=""):
-        self.fd = -1
+    def __init__(self, fh, path="", on_read=None):
+        self.fd, self.stale, self.on_read = -1, False, on_read   # on_read(path, bytes): the reader's own byte counters
         self.fd = os.dup(fh.fileno())
         st = os.fstat(self.fd)
         self.ident, self.path = (st.st_dev, st.st_ino), str(path)
@@ -183,6 +189,8 @@ class _Source:
             if not more:
                 break
             out += more
+        if self.on_read is not None:
+            self.on_read(self.path, len(out))
         return out
 
     def __del__(self):
@@ -216,6 +224,7 @@ class Records(collections.abc.Sequence):
 
     def _decode(self, i, raw):
         if zlib.crc32(raw) != self._crcs[i]:
+            self._src.stale = True
             _count(stale=1)
             raise StaleRecord("record %d of %s at byte %d is not what was indexed: the file was rewritten in place"
                               % (i, self._src.path, self._offs[2 * i]))
@@ -301,10 +310,10 @@ def _tail_start(offs, end):
     return lo
 
 
-def scan_whole(fh, path, limit, which):
-    """The whole file, read lazily: (records, offs, consumed, seen, crc), or None when it stays a list (small, or nothing in it
-    falls outside the decoded tail). `which` is mode()'s answer. An OSError reading the file is the caller's to take, as a
-    list read's is."""
+def scan_whole(fh, path, limit, which, on_read=None):
+    """The whole file, read lazily: (records, offs, consumed, seen, crc), or None when the caller should read it into a list: it
+    is small, nothing in it falls outside the decoded tail, it changed while it was scanned, or no descriptor is left to hold.
+    `which` is mode()'s answer. An OSError reading the file is the caller's to take, as a list read's is."""
     if limit < MIN_BYTES:
         return None
     t = time.perf_counter()
@@ -317,17 +326,22 @@ def scan_whole(fh, path, limit, which):
     if cut == 0:
         _count(declined=1)
         return None
-    src = _Source(fh, path)
-    tail = list(Records(src, offs, crcs, cut, len(crcs), [])._walk(cut, len(crcs)))
+    try:
+        src = _Source(fh, path, on_read)
+        tail = list(Records(src, offs, crcs, cut, len(crcs), [])._walk(cut, len(crcs)))
+    except (OSError, StaleRecord):
+        _count(declined=1)
+        return None
     _count(scanMs=(time.perf_counter() - t) * 1000.0, scanBytes=seen, **{"nativeScans" if native else "pythonScans": 1})
     return Records(src, offs, crcs[:cut], 0, cut, tail), offs, consumed, seen, crc
 
 
-def after_append(records, fh, path, offs, size, which):
+def after_append(records, fh, path, offs, size, which, on_read=None):
     """`records` after an append (the old ones plus the new), its older part frozen when enough has gathered; `offs` is its flat
     offsets array. A list becomes a Records here once it weighs enough (a tail a checkpoint restored, grown past the bound)
-    and only while the switch is on; a Records freezes whatever the switch says now. Returned unchanged when there is nothing
-    to do or the file under `fh` is not the one the frozen part came from."""
+    and only while the switch is on; a Records freezes whatever the switch says now. Each record is compared with what the file
+    holds before it leaves memory. Returned unchanged when there is nothing to do, when a record and the file differ, or when
+    the file under `fh` is not the one the frozen part came from."""
     lazy = isinstance(records, Records)
     n = len(records)
     if n == 0 or len(offs) != 2 * n or (lazy and records._a != 0):
@@ -338,29 +352,41 @@ def after_append(records, fh, path, offs, size, which):
     cut = _tail_start(offs, size)
     if cut <= frozen:
         return _rebased(records, offs) if lazy else records
-    src = records._src if lazy else _Source(fh, path)
-    if lazy:
+    crcs = array.array("I", records._crcs) if lazy else array.array("I")
+    old = records.tail if lazy else records
+    try:
+        src = records._src if lazy else _Source(fh, path, on_read)
         st = os.fstat(fh.fileno())
         if (st.st_dev, st.st_ino) != src.ident:
             return records
-    crcs = array.array("I", records._crcs) if lazy else array.array("I")
-    i = frozen
-    while i < cut:
-        start, j = offs[2 * i], i + 1
-        while j < cut and offs[2 * j] + offs[2 * j + 1] - start <= _BLOCK:
-            j += 1
-        block = src.read(start, offs[2 * j - 2] + offs[2 * j - 1] - start)
-        for k in range(i, j):
-            at = offs[2 * k] - start
-            crcs.append(zlib.crc32(block[at:at + offs[2 * k + 1]]))
-        i = j
+        i = frozen
+        while i < cut:
+            start, j = offs[2 * i], i + 1
+            while j < cut and offs[2 * j] + offs[2 * j + 1] - start <= _BLOCK:
+                j += 1
+            block = src.read(start, offs[2 * j - 2] + offs[2 * j - 1] - start)
+            for k in range(i, j):
+                at = offs[2 * k] - start
+                raw = block[at:at + offs[2 * k + 1]]
+                if _loads(raw) != old[k - frozen]:
+                    raise ValueError("not the record in memory")
+                crcs.append(zlib.crc32(raw))
+            i = j
+    except (OSError, ValueError, RecursionError):         # no descriptor, or a rewrite the reader has not seen: keep what is held
+        _count(declined=1)
+        return records
     _count(freezes=1)
-    return Records(src, offs, crcs, 0, cut, (records.tail if lazy else records)[cut - frozen:])
+    return Records(src, offs, crcs, 0, cut, old[cut - frozen:])
 
 
 def _rebased(records, offs):
     """The same records over the entry's new offsets array, so the superseded copy goes with the superseded entry."""
     return Records(records._src, offs, records._crcs, 0, records.frozen, records.tail)
+
+
+def is_stale(records):
+    """Whether a walk of `records` met a rewrite of the file under it: the reader drops such an entry and reads again."""
+    return isinstance(records, Records) and records._src.stale
 
 
 def same_record(x, i, y, j):
