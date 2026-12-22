@@ -184,6 +184,19 @@ class Switch(Base):
         self.write(b'{"a":1}\n' * 1000, "ab")
         self.assertIs(type(em._read_jsonl_entry(self.p)[4]), list)
 
+    def test_romps_own_logs_stay_lists_and_codex_transcripts_do_not(self):
+        root = os.path.join(os.path.dirname(self.p), "state")
+        with mock.patch.object(em, "STATE", Path(root)):
+            for rel, want in (("captions/s.jsonl", list), ("timeline/messages.jsonl", list),
+                              ("codex/projects/x/s.jsonl", rs.Records)):
+                p = os.path.join(root, rel)
+                os.makedirs(os.path.dirname(p), exist_ok=True)
+                Path(p).write_bytes(b'{"a":1}\n' * 1000)
+                self.assertIs(type(em._read_jsonl_entry(p)[4]), want, rel)
+                with open(p, "ab") as f:
+                    f.write(b'{"a":2}\n' * 1000)
+                self.assertIs(type(em._read_jsonl_entry(p)[4]), want, rel)
+
     def test_a_missing_or_foreign_library_falls_back_to_python_and_says_so_once(self):
         os.environ["ROMP_RECORD_STORE"] = "lazy"
         self.write(b'{"a":1}\n' * 1000)

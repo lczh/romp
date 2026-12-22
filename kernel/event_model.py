@@ -2889,12 +2889,22 @@ def _scan_jsonl_stream(fh, base_offset, offsets=None, limit=None, crc=None):
     return records, base_offset + consumed, seen
 
 
+def _lazy_mode(path):
+    """record_store.mode for the file at `path`: always off for romp's own logs (under STATE: the states, the captions, the postal
+    log), whose readers walk them every pass and share the row objects the reader decoded; the Codex transcripts, which live
+    under STATE/codex, are transcripts."""
+    p, root = str(path), str(STATE) + os.sep
+    if p.startswith(root) and not p.startswith(root + "codex" + os.sep):
+        return ""
+    return _rs.mode(STATE)
+
+
 def _scan_whole(fh, path, size):
     """(records, offsets, consumed, bytes read, crc) for the whole file under `fh`, to `size`: a list (_scan_jsonl_stream), or,
     for a large file while the record store is on, record_store's lazy stand-in for it, whose offsets, consumed offset, bytes
     read and checksum are the same values."""
     if size >= _rs.MIN_BYTES:
-        which = _rs.mode(STATE)
+        which = _lazy_mode(path)
         got = _rs.scan_whole(fh, path, size, which) if which else None
         if got is not None:
             return got
@@ -3183,7 +3193,7 @@ def _read_jsonl_entry_unlocked(path, on_fail=None, tail_ok=False, tail_from=None
                         records = (records + new) if records else new   # a NEW list — never extend the served one in place
                         lazy = isinstance(records, _rs.Records)
                         if lazy or (offs and offset - offs[0] >= _rs.MIN_BYTES):   # large: its older records may leave memory
-                            records = _rs.after_append(records, fh, path, offs, offset, "" if lazy else _rs.mode(STATE))
+                            records = _rs.after_append(records, fh, path, offs, offset, "" if lazy else _lazy_mode(path))
                         base, gen, done = base0, gen0, True
                         kind = "restore" if restored is not None else ("touched" if touched else "grown")
                         if restored is not None and tail_from is None:
