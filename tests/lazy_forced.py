@@ -15,6 +15,8 @@ _rs = importlib.util.module_from_spec(_spec)
 sys.modules["romp_record_store"] = _rs
 _spec.loader.exec_module(_rs)
 _rs.MIN_BYTES = _rs.TAIL_KEEP = _rs.TAIL_MAX = 0
+_rs.BOOK_READS = False                 # the plugin asks one question, whether the ANSWERS are the same; what a lazy entry weighs
+_rs.frozen_bytes = lambda ent: 0       # and which reads are booked are tests/test_record_store.py's
 
 
 def pytest_terminal_summary(terminalreporter):

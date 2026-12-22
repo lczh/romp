@@ -41,6 +41,7 @@ MIN_BYTES = 8 << 20                   # a file under this stays a list: the logs
 #                                       small and hot, and holding them decoded is what their readers want
 TAIL_KEEP = 2 << 20                   # file bytes of the newest records kept decoded after a freeze
 TAIL_MAX = 6 << 20                    # and how many may gather by appends before the older ones are frozen
+BOOK_READS = True                     # tests/lazy_forced.py turns this off: suites that count bytes were written for lists
 _BLOCK = 1 << 20                      # a walk reads this many bytes at a time
 
 _LOCK = threading.RLock()             # reentrant: a collection inside _count can finish a dropped walk, whose own count then
@@ -189,7 +190,7 @@ class _Source:
             if not more:
                 break
             out += more
-        if self.on_read is not None:
+        if self.on_read is not None and BOOK_READS:
             self.on_read(self.path, len(out))
         return out
 
