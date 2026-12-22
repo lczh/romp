@@ -3594,6 +3594,8 @@ and refreshing undoes it). Then either `by_uuid` over positions, or stop here.
 
 ## Log
 
+- 2026-12-22: the raw runs `rust/notes/s6-runs.json` and `rust/notes/s61-mac-runs.json` (10 MB) are kept on the branch
+  `romp_fix` (commit 42ee9166d) and not on `main`; wherever this file or `measure.sbatch` names them, they are there.
 - 2026-12-21: lczh resumed the work for about two hours; M1, lazy transcript records behind a switch that is off (see "M1").
 - 2026-11-26: the Mac gate run (lczh's go-ahead): deciding row 6.26 (pass), production blend 4.91; spike paused by lczh;
   `romp_fix` pushed to GitHub.

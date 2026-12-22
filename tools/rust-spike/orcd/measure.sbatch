@@ -4,7 +4,7 @@
 # out, with --mem from their MaxRSS: setup.sh's header): measure_drive.py alternates
 # measure.py (the held rows as in S6, plus --memo: the real key over the recorded facts) and `romp-spike measure --memo`
 # (the tuned build: FxHash, LTO, one codegen unit; the held rows plus the memo rows), 8 runs on the large, large4 and
-# small worlds, with the production window of S6's own run (rust/notes/s6-runs.json's two /perf snapshots: 7.7% misses,
+# small worlds, with the production window of S6's own run (rust/notes/s6-runs.json, on branch romp_fix: its two /perf snapshots: 7.7% misses,
 # 0.46 a build) for the blend. ORCD's CPUs are not the Mac's (x86_64 Linux, not Apple M4 Max), so every ratio here is
 # indicative; the gate's numbers stay the Mac's (arm64 CPython 3.13.18), and the driver's gate verdict reads
 # "insufficient" for this interpreter by design. Not preemptable: a measurement cut in the middle is wasted.
