@@ -12,6 +12,7 @@
 pub mod canon;
 pub mod crc32;
 pub mod decode;
+pub mod index;
 pub mod scan;
 pub mod store;
 

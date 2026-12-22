@@ -61,6 +61,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "romp-ext"
+version = "0.0.0"
+dependencies = [
+ "romp-transcript",
+]
+
+[[package]]
 name = "romp-json"
 version = "0.0.0"
 

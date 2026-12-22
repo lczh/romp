@@ -5,7 +5,7 @@
 # 14% of fractional times below 2e9 came back one ULP off (rust/SPIKE.md, S4.1).
 [workspace]
 resolver = "3"
-members = ["crates/romp-json", "crates/romp-transcript", "crates/romp-views", "crates/romp-spike"]
+members = ["crates/romp-json", "crates/romp-transcript", "crates/romp-views", "crates/romp-spike", "crates/romp-ext"]
 
 [workspace.package]
 edition = "2024"
@@ -35,4 +35,11 @@ panic = "abort"
 inherits = "release"
 lto = false
 codegen-units = 16
+debug = 0
+
+# The library the Python kernel loads (crates/romp-ext, step M1): the release profile, except that a panic UNWINDS, so the
+# C boundary can catch it and answer an error; with "abort" a panic there would end the kernel.
+[profile.ext]
+inherits = "release"
+panic = "unwind"
 debug = 0
