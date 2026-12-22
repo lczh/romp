@@ -122,10 +122,10 @@ class LazyReads(Base):
         self.write(b"".join(b'{"old":%d}\n' % i for i in range(300)))
         r = em._read_jsonl_entry(self.p)[4]
         with open(self.p + ".new", "wb") as f:
-            f.write(b"".join(b'{"new":%d}\n' % i for i in range(300)))
-        os.replace(self.p + ".new", self.p)
+            f.write(b"".join(b'{"newer":%d}\n' % i for i in range(300)))   # another size: one clock tick can stamp both files,
+        os.replace(self.p + ".new", self.p)                             # and the reader knows a file by its stamp and size
         self.assertEqual(r[0], {"old": 0})
-        self.assertEqual(em._read_jsonl_entry(self.p)[4][0], {"new": 0})
+        self.assertEqual(em._read_jsonl_entry(self.p)[4][0], {"newer": 0})
 
     def test_a_rewrite_in_place_raises_and_never_answers_other_bytes(self):
         self.write(b"".join(b'{"old":%d}\n' % i for i in range(300)))
