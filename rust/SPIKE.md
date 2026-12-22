@@ -146,7 +146,9 @@ the small world, a short fuzz seed. Every agent brief for this spike must say so
     (romp-json matches `json.dumps` on 3,264 golden cases and 499,869 random floats).
 - S2 mapping: `rust/notes/s2-design.md`, the raw maps in `rust/notes/s2-maps.json`, the probes in
   `rust/notes/probes/`. The design changed the plan; see "Revisions from the S2 map" below.
-- Next action: none. The spike is PAUSED by lczh (2026-11-26, after the A Fellows access ended): "don't resume rust
+- Now: M1, lazy transcript records, on `romp_fix-store` (see "M1: lazy transcript records"), waiting on lczh to push it and to
+  turn it on. The spike itself (S7) stays where the next line left it.
+- Next action at the pause (kept as the record): none. The spike is PAUSED by lczh (2026-11-26, after the A Fellows access ended): "don't resume rust
   work, you can run the deciding speed measurement, and the local rust commits go to github". The Mac run is done ("The
   Mac gate run" at the end of "S6.1 results (cluster)"). By the decision rule fixed before S6, the CPU gate passes
   clearly on the gate's platform: 6.26 (6.07 to 7.60, n=8), up from S6's 5.24 before the tuning. With the memo on both
@@ -3518,8 +3520,80 @@ stakes: Python's memoized build is about 3.2 ms here, and the feed's build work 
 production's window. The memory gate failed on real transcripts (0.476 against one third). So the CPU case for porting
 the feed still rests on a fraction of a percent of one core.
 
+## M1: lazy transcript records (2026-12-21)
+
+lczh resumed the work ("make some efforts to do the rust migration, you should run for maybe 2 hours"). This is the first piece
+that a running kernel could use: the plan's staged path ("The fallback: a staged path"), its transcript store, behind the
+Python kernel and behind a switch that is off. Branch `romp_fix-store`, on `main` as of PR #14.
+
+**The problem.** On a kernel ten days up, six whole transcripts, 331 MB of file, were held as Python objects: about 790 MB by
+the measurement below, of the 2.2 GB the kernel held. Its CPU averaged 6.5% of one core, so memory, not speed, is what a
+transcript store can give this machine. Almost nothing used those objects. Every fold had stepped them and the session trees
+keep what they need; the lists stood so that an append is cheap.
+
+**What it is.** `kernel/record_store.py`: a sequence that stands in for the list of a file of 8 MB and up. It keeps where each
+record sits (the reader's own offsets), a CRC-32 per record, and the newest 2 to 6 MB decoded. An older record is read from the
+file and decoded when something asks for it, and its bytes must match their CRC. The file is held open, so replacing the path
+cannot change a held list; an edit in place is met as an error at the next walk and healed by a whole read after it. romp's own
+logs stay lists. The index comes from one of two scanners that answer alike:
+- `rust/crates/romp-ext`, a C-interface library loaded with `ctypes`: no added crate, no Python headers, one build for every
+  CPython of its architecture. `scripts/build-rust-ext.sh` builds it; it is `romp-transcript`'s scanner without the text.
+- Python's `json.loads`, line by line, when the library is not built.
+
+`STATE/record-store` turns it on: `lazy` (Rust, else Python) or `lazy-python`. `/perf` reports it (`recordCache.lazy`, and
+`heap.recordCacheResident.lazy`).
+
+**The result in one sentence.** On the six largest real transcripts it holds 48 to 71 MB where lists hold 790, and that saving
+comes from the design, not from Rust: the Python scanner gets all of it.
+
+Six files, 330.3 MB, 79,840 records, arm64 CPython 3.13.18, medians of 3 interleaved rounds, a fresh process each
+(`tools/rust-spike/measure_records.py`; a frozen clone of the files, deleted after, numbers only):
+
+| | memory held | read, CPU | seven folds, CPU |
+|---|---|---|---|
+| lists, as today | 790 MB | 0.79 s | 0.08 s |
+| lazy, Python scanner | 48 MB | 0.76 s | 3.86 s |
+| lazy, Rust scanner | 71 MB | 0.63 s | 3.88 s |
+
+Memory is the process's own footprint, the page cache aside; the held figures of all nine runs sit within 4 MB of their
+medians. Rust makes the read 20% cheaper and nothing else. The folds' 3.9 s is each record decoded again per fold; it is paid
+once a process, by a fold that has no checkpoint, and the live kernel's whole reads came to under 1 GB in ten days.
+
+**The exception, and it is large.** A session tree parsed WHOLE keeps every record in its own maps (`FileAdapter.by_uuid`), so
+there lazy lists save nothing: 108 MB against 113 for a 36 MB file (the review's measurement), and the same in the lab. The
+saving is for trees restored from their document. The live kernel was in that state: 11 trees held 7,396 records between them.
+A saving on whole parses needs `by_uuid` to hold positions, which is the event model's port, not the store's.
+
+**Why believe the answers are the same.**
+- *Every record made lazy.* `tests/lazy_forced.py` runs a suite with no size floor and no decoded tail. The reader, event-model,
+  assembly and checkpoint suites: 767 of 774 pass. Of the 7, one fails on `main` too when the files run together; two stub or
+  count the list scanner; two assert what lists weigh or the peak of a read; two are gauges of memory lists share.
+- *The whole suite, both ways, on the cluster:* 991 files (the browser suites aside), 19,905 tests, every record forced lazy
+  against plain (`tools/rust-spike/orcd/suite_both.py`). 43 tests failed only lazy and 8 only plain. 9 of the 43, and all
+  8, are timing on nodes with a coarse clock: their files answer alike in both modes three times over on the Mac. The other
+  34 assert what lists weigh, how a read is counted, or that a caller got the reader's own row objects; none is a wrong
+  answer. The run found one defect, in both modes: the loader caught `BaseException`, which the event model's census forbids
+  (a refused whole-file read must not be swallowed). It is fixed, and the plain failures left on the Mac are `main`'s own two.
+  The compared run predates that fix; the reader suites and the census ran again after it, on the Mac.
+- *A real kernel.* `tools/rust-spike/lab_records.py` runs two lab kernels over one synthetic world, off and lazy, restarts them
+  and appends: 0 differences over 559 KB of feed and chat. Two false alarms came first, and both were the lab's. Off against off
+  gave the same 241 differences when the two restarted from unequal documents, and the synthetic sessions shared uuids, which a
+  kernel's memos key on; with unique ids the difference is 0 from unequal documents too.
+- *A fresh-context review* found three bugs in lazy mode, each now with a test: an edit deep in the file followed by an append
+  left the session failing until a restart; a file cut short during a scan raised out of the reader; a garbage collection inside
+  a counter could deadlock the kernel. With the switch off it found no change.
+
+**What this says about the migration.** The largest thing a staged step could give this kernel was this memory, and it needs no
+Rust. The CPU is polling: most of the 6.5% is passes that find nothing changed (`jobs.sessionsListing`, `push.chat`'s checks),
+which an event-driven design removes in either language. With the spike's own result (the feed's CPU at most 0.15% of a core),
+the case for the full port rests on what the plan lists beside speed, not on this Mac's load.
+
+**Next:** lczh decides whether to turn it on (`echo lazy > ~/.local/state/romp/record-store`, then a refresh; removing the file
+and refreshing undoes it). Then either `by_uuid` over positions, or stop here.
+
 ## Log
 
+- 2026-12-21: lczh resumed the work for about two hours; M1, lazy transcript records behind a switch that is off (see "M1").
 - 2026-11-26: the Mac gate run (lczh's go-ahead): deciding row 6.26 (pass), production blend 4.91; spike paused by lczh;
   `romp_fix` pushed to GitHub.
 - 2026-11-25: spike started (lczh: "when we are on the A Fellows org, start working on the rust migration, pace

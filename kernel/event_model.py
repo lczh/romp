@@ -39,12 +39,8 @@ def _load_record_store():
         import importlib.util
         spec = importlib.util.spec_from_file_location("romp_record_store", Path(__file__).resolve().parent / "record_store.py")
         mod = importlib.util.module_from_spec(spec)
-        sys.modules["romp_record_store"] = mod
-        try:
-            spec.loader.exec_module(mod)
-        except BaseException:
-            sys.modules.pop("romp_record_store", None)
-            raise
+        spec.loader.exec_module(mod)
+        sys.modules["romp_record_store"] = mod                   # after it ran: a module that failed to load is not left behind
     return mod
 
 
