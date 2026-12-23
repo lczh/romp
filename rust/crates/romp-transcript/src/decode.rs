@@ -11,6 +11,7 @@
 //! marked with what it held (a deep one is skipped by an iterative pass that still checks its syntax), the marks
 //! follow the last-value rule up the tree, and only a mark that survives to the root refuses the record.
 
+use crate::{bytes, scan};
 use romp_json::Value;
 use std::collections::HashMap;
 
@@ -231,7 +232,7 @@ impl D<'_> {
             self.ws();
             match self.s.get(self.i) {
                 Some(&c @ (b'{' | b'[')) => {
-                    if depth + open.len() >= crate::scan::MAX_DEPTH {
+                    if depth + open.len() >= scan::MAX_DEPTH {
                         return self.err();
                     }
                     self.i += 1;
@@ -286,27 +287,70 @@ impl D<'_> {
     /// A string, and SURROGATE when it holds a lone surrogate (then the string is a placeholder, U+FFFD for each).
     fn string(&mut self) -> Result<(String, Taint), DecodeError> {
         let start = self.i + 1;
+        let mut i = bytes::string_stop(self.s, start);
+        if self.s.get(i) == Some(&b'"') {
+            self.i = i + 1;
+            return Ok((String::from_utf8_lossy(&self.s[start..i]).into_owned(), CLEAN)); // no escape
+        }
+        let mut out = String::with_capacity(2 * (i - start) + 16);
+        let mut run = start; // where the bytes not yet copied begin
+        loop {
+            out.push_str(&String::from_utf8_lossy(&self.s[run..i]));
+            match self.s.get(i) {
+                Some(b'"') => {
+                    self.i = i + 1;
+                    return Ok((out, CLEAN));
+                }
+                Some(b'\\') => {}
+                _ => return self.err(), // the end, or a control character
+            }
+            let c = match self.s.get(i + 1) {
+                Some(b'n') => '\n',
+                Some(b't') => '\t',
+                Some(b'r') => '\r',
+                Some(b'b') => '\u{8}',
+                Some(b'f') => '\u{c}',
+                Some(b'u') => {
+                    let unit = |at: usize| {
+                        self.s.get(at..at + 4).filter(|h| h.iter().all(u8::is_ascii_hexdigit)).map(|h| scan::hex4(h) as u32)
+                    };
+                    let Some(hi) = unit(i + 2) else { return self.err() };
+                    let pair = (0xd800..0xdc00).contains(&hi) && self.s.get(i + 6..i + 8) == Some(b"\\u");
+                    let c = match unit(i + 8).filter(|lo| pair && (0xdc00..0xe000).contains(lo)) {
+                        Some(lo) => {
+                            i += 6;
+                            char::from_u32(0x10000 + ((hi - 0xd800) << 10) + (lo - 0xdc00))
+                        }
+                        None => char::from_u32(hi),
+                    };
+                    let Some(c) = c else { return self.lone_surrogate(start) };
+                    i += 4;
+                    c
+                }
+                Some(&c @ (b'"' | b'\\' | b'/')) => c as char,
+                _ => return self.err(),
+            };
+            out.push(c);
+            run = i + 2;
+            i = bytes::string_stop(self.s, run);
+        }
+    }
+
+    /// The string whose content begins at `start` and holds a lone surrogate: stepped over, its placeholder returned.
+    fn lone_surrogate(&mut self, start: usize) -> Result<(String, Taint), DecodeError> {
         let mut i = start;
         loop {
+            i = bytes::string_stop(self.s, i);
             match self.s.get(i) {
-                None => return self.err(),
                 Some(b'"') => break,
                 Some(b'\\') => i += if self.s.get(i + 1) == Some(&b'u') { 6 } else { 2 },
-                Some(&c) if c < 0x20 => return self.err(),
-                Some(_) => i += 1,
+                _ => return self.err(),
             }
         }
-        let raw = &self.s[start..i.min(self.s.len())];
         self.i = i + 1;
-        if !raw.contains(&b'\\') {
-            return Ok((String::from_utf8_lossy(raw).into_owned(), CLEAN));
-        }
-        let mut units = Vec::with_capacity(raw.len());
-        crate::scan::decode_units(raw, &mut units);
-        Ok(match String::from_utf16(&units) {
-            Ok(s) => (s, CLEAN),
-            Err(_) => (String::from_utf16_lossy(&units), SURROGATE),
-        })
+        let mut units = Vec::new();
+        scan::decode_units(&self.s[start..i], &mut units);
+        Ok((String::from_utf16_lossy(&units), SURROGATE))
     }
 
     fn number(&mut self) -> Result<Value, DecodeError> {
@@ -352,7 +396,7 @@ impl D<'_> {
             // Rust's parser is correctly rounded, as CPython's float() is; overflow gives inf, as float() does.
             return text.parse::<f64>().map(Value::Float).or_else(|_| self.err());
         }
-        if text.len() - usize::from(text.starts_with('-')) > crate::scan::INT_MAX_DIGITS {
+        if text.len() - usize::from(text.starts_with('-')) > scan::INT_MAX_DIGITS {
             return self.err();
         }
         Ok(match text.parse::<i64>() {
@@ -476,9 +520,9 @@ mod tests {
         let bad_key = format!(r#"{{"a": {}{{1: 2}}{}, "a": 1}}"#, "[".repeat(600), "]".repeat(600));
         assert!(matches!(decode(bad_key.as_bytes()), Err(DecodeError::Syntax(_))));
         // Python reads 9,997 levels and refuses 9,998 (scan.rs); the skip counts the same.
-        assert_eq!(decode(deep_list(crate::scan::MAX_DEPTH).as_bytes()), Err(DecodeError::TooDeep));
-        assert!(matches!(decode(deep_list(crate::scan::MAX_DEPTH + 1).as_bytes()), Err(DecodeError::Syntax(_))));
-        let over = format!(r#"{{"a": {}, "a": 1}}"#, deep_list(crate::scan::MAX_DEPTH));
+        assert_eq!(decode(deep_list(scan::MAX_DEPTH).as_bytes()), Err(DecodeError::TooDeep));
+        assert!(matches!(decode(deep_list(scan::MAX_DEPTH + 1).as_bytes()), Err(DecodeError::Syntax(_))));
+        let over = format!(r#"{{"a": {}, "a": 1}}"#, deep_list(scan::MAX_DEPTH));
         assert!(matches!(decode(over.as_bytes()), Err(DecodeError::Syntax(_))), "9,998 levels counting the object");
         // The decoder's own limit: 512 levels decode, 513 do not.
         assert!(decode(deep_list(DECODE_MAX_DEPTH).as_bytes()).is_ok());

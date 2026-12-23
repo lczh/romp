@@ -146,8 +146,7 @@ the small world, a short fuzz seed. Every agent brief for this spike must say so
     (romp-json matches `json.dumps` on 3,264 golden cases and 499,869 random floats).
 - S2 mapping: `rust/notes/s2-design.md`, the raw maps in `rust/notes/s2-maps.json`, the probes in
   `rust/notes/probes/`. The design changed the plan; see "Revisions from the S2 map" below.
-- Now: M1, lazy transcript records, on `romp_fix-store` (see "M1: lazy transcript records"), waiting on lczh to push it and to
-  turn it on. The spike itself (S7) stays where the next line left it.
+- Now: M2, the event model, on `romp_fix-em` (see "M2: the event model"); next is M2.2. M1 is merged (PR #15) and on. The spike itself (S7) stays where the next line left it.
 - Next action at the pause (kept as the record): none. The spike is PAUSED by lczh (2026-11-26, after the A Fellows access ended): "don't resume rust
   work, you can run the deciding speed measurement, and the local rust commits go to github". The Mac run is done ("The
   Mac gate run" at the end of "S6.1 results (cluster)"). By the decision rule fixed before S6, the CPU gate passes
@@ -3592,8 +3591,50 @@ the case for the full port rests on what the plan lists beside speed, not on thi
 **Next:** lczh decides whether to turn it on (`echo lazy > ~/.local/state/romp/record-store`, then a refresh; removing the file
 and refreshing undoes it). Then either `by_uuid` over positions, or stop here.
 
+## M2: the event model (from 2026-12-22)
+
+lczh, 2026-12-22: "you can keep working on rust migration since we have 2x usage until Jan 3". The spike's port builds the whole
+feed, but from session trees Python had parsed. What is missing between a transcript and a frame is
+`kernel/event_model.py`'s `parse_session`, about 2,300 of its 13,146 lines; the rest is the reader (S3), checkpoints and caches.
+It is also what the plan's staged path ships first. Crate `rust/crates/romp-events`, branch `romp_fix-em`.
+
+**The contract.** The port gives Python's answer or refuses with a reason, and then Python is asked. Where Python raises, the port
+refuses. So a rare shape costs time, never a wrong tree.
+
+| Step | What | State |
+|---|---|---|
+| M2.1 | the graph: `FileAdapter.__init__`, `_ingest`, the three repair passes, `chain_verdicts`, `_select_eclipsed_chains` | done |
+| M2.2 | authorship and the atoms: `author_of`, `_prepass`, `_emit_fold`, `_absorbed` | next |
+| M2.3 | turns and the tree: `segment_turns`, `_finalize_turn`, the idle and orphan spans, `_assemble`'s cold parse | |
+| M2.4 | the append fold, then the kernel asking the library for a parse, behind a switch | |
+
+**What it will and will not give this Mac.** Measured on the live kernel nine hours up: 11.4% of one core, and 73% of the pusher's
+CPU goes to cycles that send nothing. That is polling; no port of the parse changes it.
+
+### M2.1 the graph
+
+`romp-spike graph DIR` against `tools/rust-spike/dump_graph.py`, which records Python's `FileAdapter`: every uuid's file, order,
+stamp, parent after the repairs and verdict, the active set, the adopted compactions, the splices and the gate facts.
+
+- *Graphs romp's own tests build*, captured as 76 test files ran: 3,847 of 3,847 equal, none refused.
+- *Real transcripts* (150 on this Mac, 537 MB, frozen clones, counts only): 150 equal, none refused. They exercise little: 55,948
+  of 55,953 records are active.
+- *Random graphs*, damaged on purpose (rewinds, tool batches, retry storms, compactions, resume forks, repeated uuids, cycles, odd
+  types): 40,000 cases on seeds s2 to s5, 0 different, 2,942 refused.
+- *Would it have caught a mistake?* Four planted ones are caught in 156 to 1,197 of 3,000 cases. The random graphs also caught a
+  real one: a queued message whose uuid is `{}` made Python raise where the port answered. It refuses now.
+
+**Speed, and what it took.** The first version was slower than Python: 1.53 s against 1.43 s for those 537 MB, reading included
+(CPython 3.13.18; Python spends 1.26 s of it in the reader, whose JSON decoder is C). The store read every byte alone. Its scans now
+take eight bytes at a time, escaped strings decode in place, and the checksum uses ARM's CRC instructions: 0.77 s, 1.9 times
+faster than Python. The library the kernel loads (M1) gains more, since it only indexes: 0.30 s against 0.86 s for 510 MB,
+identical output. `check_store.py --fuzz 4` (120,000 mutated lines, 800 lockstep steps): 0 mismatches.
+
+Not wired into the kernel: the graph alone replaces nothing there. `chain_membership` reads the parse's own entry.
+
 ## Log
 
+- 2026-12-22: M2 started, the event model; M2.1 (the graph) done on `romp_fix-em`, and the store's scans made 2.9 times faster.
 - 2026-12-22: the raw runs `rust/notes/s6-runs.json` and `rust/notes/s61-mac-runs.json` (10 MB) are kept on the branch
   `romp_fix` (commit 42ee9166d) and not on `main`; wherever this file or `measure.sbatch` names them, they are there.
 - 2026-12-21: lczh resumed the work for about two hours; M1, lazy transcript records behind a switch that is off (see "M1").

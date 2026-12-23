@@ -23,7 +23,7 @@
 //! - Duplicate keys: the last value wins. The summary capture follows that.
 //! - A leading UTF-8 BOM is refused (it is not JSON whitespace).
 
-use crate::Plant;
+use crate::{Plant, bytes};
 
 /// Python 3.12.11's `json.loads` nesting limit, measured (see the module docs).
 pub const MAX_DEPTH: usize = 9997;
@@ -238,7 +238,7 @@ pub(crate) fn decode_units(raw: &[u8], out: &mut Vec<u16>) {
     }
 }
 
-fn hex4(h: &[u8]) -> u16 {
+pub(crate) fn hex4(h: &[u8]) -> u16 {
     h.iter().fold(0u16, |acc, &c| {
         let d = match c {
             b'0'..=b'9' => c - b'0',
@@ -268,8 +268,8 @@ impl<'a> P<'a> {
         let start = self.i + 1;
         let mut i = start;
         loop {
-            let c = *s.get(i)?;
-            match c {
+            i = bytes::string_stop(s, i);
+            match *s.get(i)? {
                 b'"' => {
                     self.i = i + 1;
                     return Some(Span { start: start as u32, end: i as u32 });
@@ -285,8 +285,7 @@ impl<'a> P<'a> {
                     }
                     _ => return None,
                 },
-                0..=0x1f => return None, // strict: no raw control character inside a string
-                _ => i += 1,
+                _ => return None, // strict: no raw control character inside a string
             }
         }
     }
@@ -626,20 +625,23 @@ pub(crate) fn scan_chunk(
         }
         Ok(())
     };
-    while i < body.len() {
+    loop {
+        i = bytes::line_stop(body, i);
+        if i == body.len() {
+            break;
+        }
         match body[i] {
             b'\n' => {
                 piece(start, i + 1, sc)?;
                 i += 1;
                 start = i;
             }
-            b'\r' => {
+            _ => {
                 let end = if body.get(i + 1) == Some(&b'\n') { i + 2 } else { i + 1 };
                 piece(start, end, sc)?;
                 i = end;
                 start = i;
             }
-            _ => i += 1,
         }
     }
     Ok(consumed)

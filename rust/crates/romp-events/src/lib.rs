@@ -1,0 +1,20 @@
+//! The event model, from transcript files to the session tree (rust/SPIKE.md, step M2): kernel/event_model.py's
+//! `parse_session` as a cold parse. Layers, each checked against Python before the next is built:
+//! - `graph` (M2.1): `FileAdapter.__init__` and `_ingest`, the three repair passes, `chain_verdicts` with
+//!   `_select_eclipsed_chains`, and what `chain_membership` answers from them.
+//!
+//! The contract: an answer is Python's, or there is none. Input whose Python behavior is not ported (an odd JSON type
+//! where a string is expected, a record that is not an object, a lone surrogate, a timestamp in a rare spelling) is
+//! `Refused` with the reason, and the caller asks Python; a refusal is never a guess and never silent. Where Python would
+//! raise, this refuses too, so Python gets to raise.
+//!
+//! Not ported: the assembly checkpoint's seed (a restored tail's pre-cut facts) and the append fold, which stay Python's
+//! until the cold parse is whole.
+
+pub mod graph;
+pub mod pytime;
+pub mod rec;
+
+/// Input this port does not answer for: ask Python.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Refused(pub &'static str);
