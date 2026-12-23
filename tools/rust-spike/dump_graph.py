@@ -408,8 +408,9 @@ class World:
             rows.append({"t": rng.choice([at(), at(), at(), 0, None]), "orphanReply": rng.choice([{"text": t}, {"text": t, "uuid": rng.choice(["o1", "o2", self.some()])}, None])})
         rng.shuffle(rows)
         rows += [{"t": self.t, "resumeFork": {"from": b, "to": a}} for a, b in links.items()]
-        if rng.random() < .03:
-            rows.append(rng.choice([{"t": "soon", "state": "idle"}, {"t": at(), "state": 3}, {"resumeFork": {"from": 1, "to": "s0"}}, {"t": at(), "orphanReply": {"text": 4}}]))
+        if rng.random() < .06:
+            rows.append(rng.choice([{"t": "soon", "state": "idle"}, {"t": at(), "state": 3}, {"resumeFork": {"from": 1, "to": "s0"}}, {"resumeFork": {"from": "a/b", "to": "s0"}},
+                                    {"resumeFork": {"from": "x" * 300, "to": "s0"}}, {"t": 1e20, "orphanReply": {"text": "lost"}}, {"t": 2**62, "state": "idle"}, {"t": at(), "orphanReply": {"text": 4}}]))
         return {"alone": rng.random() < .1, "rompuuid": rng.choice([None, "sess"]), "name": rng.choice([None, "n", ""]), "dir": "/w", "states": rows,
                 "postal": [{"id": "m-%d" % i, "from_id": rng.choice(["p%d" % i, ""])} for i in range(12) for _ in range(2) if rng.random() < .4],
                 "now": rng.choice([None, self.t + 30, t0 + 5, self.t + 0.25]), "sdk": rng.random() < .5}
@@ -434,7 +435,8 @@ class World:
             elif k == 5:
                 r.pop(rng.choice(sorted(r)), None)
             elif k == 6:
-                r[rng.choice(["uuid", "parentUuid", "promptId", "message", "logicalParentUuid", "isMeta", "isCompactSummary", "type"])] = \
+                r[rng.choice(["uuid", "parentUuid", "promptId", "message", "logicalParentUuid", "isMeta", "isCompactSummary", "type", "sourceToolUseID",
+                              "origin", "toolUseResult", "promptSource", "attachment", "isApiErrorMessage"])] = \
                     rng.choice([0, 1, True, False, [], {}, ["x"], {"a": 1}, None, 1.5])
             elif k == 7:
                 self.recs.remove(r)
@@ -477,7 +479,9 @@ def fuzz(em, out, seed, count):
                     if rng.random() < .8:
                         links["s%d" % j] = "s%d" % rng.choice([j - 1, j - 1, 9])
                 f = d / ("s%d.jsonl" % j)
-                f.write_text("".join(json.dumps(r) + "\n" for r in p))
+                odd = rng.choice(['{"k":"\\ud800\\uZZZZ","k":1,"uuid":"zz","timestamp":"2026-09-01T09:00:00Z"}\n', '{"k":"\\ud800\\x","k":1,"uuid":"zz"}\n',
+                                  "[" * 9998 + "]" * 9998 + "\n", "[1]\n", "torn {\n"]) if rng.random() < .04 else ""
+                f.write_text(odd + "".join(json.dumps(r) + "\n" for r in p))
                 files.append(str(f))
             leaf = files[-1] if rng.random() < .9 else rng.choice(files)
             rng.shuffle(files)

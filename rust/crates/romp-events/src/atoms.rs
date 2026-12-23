@@ -1,5 +1,6 @@
 //! M2.2: the atoms of a cold parse, `FileAdapter.atoms`: `_prepass`, `_emit_fold` and `_absorbed` over the kept records in
-//! (stamp, read order). One pass from an empty carry; the append fold, which carries it on, is a later step. Each kept record
+//! (stamp, read order). What the pre-pass asks of a record is read once (`Facts`), so it can run again over everything kept, and
+//! an atom names what it depends on (`Key`), so `live` makes it again only when that changed. Here, a cold parse: each kept record
 //! is decoded once, by `Graph::read`, and its content moves into its atom.
 //!
 //! Atoms are `Value`s with their keys in Python's insertion order, `_seq` included, as `atoms()` returns them.
@@ -9,9 +10,10 @@ use crate::graph::{Graph, Id, Splice, Type, Verdict};
 use crate::rec::{Blocks, Rec, get, is, truthy};
 use crate::{Refused, text};
 use romp_json::Value;
-use romp_views::fxhash::{FxMap, FxSet};
+use romp_views::fxhash::{FxHasher, FxMap, FxSet};
 use romp_views::pystr::{is_space, strip};
 use romp_views::sha1;
+use std::hash::{Hash, Hasher};
 
 const SUMMARY_CAP: usize = 8000;
 const SKILL_MD_CAP: usize = 16000;
@@ -52,37 +54,125 @@ pub struct Ask<'a> {
 }
 
 /// `_th(text)`: the first 16 hex digits of the text's SHA-1.
-type Th = [u8; 8];
+pub type Th = [u8; 8];
 
 fn th(s: &str) -> Th {
     sha1::digest(s.as_bytes())[..8].try_into().expect("eight bytes")
 }
 
-/// `_emit_state()`, as a cold parse leaves it.
+/// `_emit_state()`, as a parse of everything kept leaves it.
 #[derive(Default)]
 pub struct Carry {
     replay: FxSet<Id>,
-    seen_exact: FxSet<(i64, Th)>,
-    seen_text: FxSet<Th>,
-    compacted: bool,
-    restoring: bool,
     last_boundary: Option<Id>,
-    summaries: FxMap<Id, String>,
-    skill_ids: FxSet<String>,
-    cmd_names: FxMap<String, Vec<String>>,
+    /// A boundary's summary record: the last one walked that owns it and has text.
+    summaries: FxMap<Id, Id>,
+    skill_ids: FxSet<Box<str>>,
+    /// By prompt id, the slash commands it names.
+    cmd_names: FxMap<Id, Vec<Box<str>>>,
     /// In the order they were met, as Python's dict.
-    skill_loads: Vec<(Id, String)>,
-    absorbed: FxSet<(i64, Th)>,
+    skill_loads: Vec<(Id, Box<str>)>,
     miss_rec: FxSet<Id>,
     miss_att: Vec<(i64, Th)>,
     max_ppt: i64,
 }
 
-struct Emit<'a> {
+/// What `_prepass` and the choice of an atom ask of a user, assistant or boundary record, read once when it is taken in.
+#[derive(Default)]
+pub struct Facts {
+    /// A user prompt's text (not isMeta, not a summary, not empty), hashed; whether it is the CLI's stop record.
+    said: Option<Th>,
+    stop: bool,
+    /// `isCompactSummary is True`, and its text, capped, when it has any.
+    is_summary: bool,
+    summary: Option<Box<str>>,
+    /// The harness's own skill load.
+    load: Option<Box<str>>,
+    /// A slash command's wrapper: its prompt id and name.
+    command: Option<(Id, Box<str>)>,
+    /// The text names a message id, so the author hangs on the postal log.
+    mail: bool,
+    /// A user record's prompt id and `sourceToolUseID`; an assistant record's Skill calls.
+    prompt: Option<Id>,
+    link: Option<Box<str>>,
+    skills: Box<[Box<str>]>,
+}
+
+impl Facts {
+    pub fn of(g: &Graph, u: Id, r: &Rec) -> Result<Facts, Refused> {
+        let mut f = Facts::default();
+        match g.kind(u) {
+            Some(Type::Assistant) => {
+                let mut l = Vec::new();
+                for b in Blocks::of(get(r, "message")).typed("tool_use").filter(|b| is(get(b, "name"), "Skill")) {
+                    if let Some(Value::Str(i)) = get(b, "id").filter(|i| truthy(Some(i))) {
+                        l.push(i.as_str().into());
+                    }
+                }
+                f.skills = l.into();
+            }
+            Some(Type::User) => {
+                let t = Blocks::of(get(r, "message")).text()?;
+                f.prompt = g.prompt(u);
+                if matches!(get(r, "sourceToolUseID"), Some(Value::Array(_) | Value::Object(_))) {
+                    return Err(Refused("a sourceToolUseID is not a string")); // even an empty one: Python cannot hash it
+                }
+                f.is_summary = get(r, "isCompactSummary") == Some(&Value::Bool(true));
+                if t.is_empty() {
+                    return Ok(f); // no text: no replay, no command, no mail, and a skill's link needs one
+                }
+                if f.is_summary {
+                    f.summary = Some(text::capped_with(&t, SUMMARY_CAP, "\n\n\u{2026}(summary truncated)").into());
+                } else if !truthy(get(r, "isMeta")) {
+                    f.said = Some(th(&t));
+                    f.stop = t.starts_with("[Request interrupted by user");
+                }
+                if text::skill_load_wrapper(&t) {
+                    let name = text::command_name_any(&t).map_or("", strip);
+                    f.load = Some(if name.is_empty() { "skill" } else { name }.into());
+                } else if let Some(pid) = f.prompt {
+                    f.command = text::command_name(&t).map(|n| (pid, text::slashed(n).into()));
+                }
+                f.mail = t.contains("romp-msg-");
+                if let Some(Value::Str(l)) = get(r, "sourceToolUseID") {
+                    f.link = Some(l.as_str().into());
+                }
+            }
+            _ => {}
+        }
+        Ok(f)
+    }
+}
+
+/// Everything an atom depends on beside its own record: while it stands, so does the atom.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Key {
+    replay: bool,
+    linked: bool,
+    /// A hash of the commands its prompt id names.
+    names: u64,
+    /// The postal log's version, for a text that names a message.
+    postal: u64,
+    /// A boundary's or a refusal's repaired parent; a boundary's splice and its summary record.
+    parent: Option<Id>,
+    splice: Option<Id>,
+    summary: Option<Id>,
+}
+
+/// An atom as it was made: under `key`, with whether its author is final. None: the record makes none.
+pub struct Made<A> {
+    pub key: Key,
+    pub atom: Option<A>,
+    pub done: bool,
+}
+
+pub struct Emit<'a> {
     g: &'a Graph,
     ask: &'a Ask<'a>,
+    /// By `Id`.
+    facts: &'a [Facts],
     plant: Option<Plant>,
-    st: Carry,
+    pub st: Carry,
 }
 
 fn s(v: &str) -> Value {
@@ -133,56 +223,67 @@ fn norm_message(r: &mut Rec) -> Value {
     Value::Object(out)
 }
 
-/// The atoms and the carry they leave, from the graph and the records `Graph::read` kept.
-pub fn atoms(g: &Graph, mut records: Vec<Rec>, ask: &Ask, plant: Option<Plant>) -> Result<(Vec<Value>, Carry), Refused> {
+/// The uuids whose records make atoms, in the order `_chrono` walks them.
+pub fn kept_order(g: &Graph) -> (Vec<Id>, Vec<bool>) {
     let chain = g.chain_verdicts();
-    let mut kept = vec![false; g.names()];
-    for (i, &a) in chain.active.iter().enumerate() {
-        kept[i] = a;
-    }
+    let mut kept = chain.active;
     for &(u, v) in &chain.verdicts {
         kept[u as usize] |= matches!(v, Verdict::Active | Verdict::Broken | Verdict::Eclipsed);
     }
     let mut order: Vec<Id> = g.order().iter().copied().filter(|&u| kept[u as usize]).collect();
     order.sort_unstable_by_key(|&u| g.place(u));
+    (order, kept)
+}
+
+/// The atoms and the carry they leave, from the graph and the records `Graph::read` kept.
+pub fn atoms(g: &Graph, mut records: Vec<Rec>, ask: &Ask, plant: Option<Plant>) -> Result<(Vec<Value>, Carry), Refused> {
+    let (order, kept) = kept_order(g);
     records.resize_with(g.names(), Vec::new);
-    let mut e = Emit { g, ask, plant, st: Carry::default() };
-    e.prepass(&order, &records)?;
+    let facts = (0..g.names() as Id).map(|u| Facts::of(g, u, &records[u as usize])).collect::<Result<Vec<_>, _>>()?;
+    let mut e = Emit::new(g, ask, &facts, plant);
+    e.prepass(&order);
     let mut out = Vec::with_capacity(order.len());
     for &u in &order {
-        if let Some(a) = e.emit(u, &mut records[u as usize])? {
-            out.push(a);
+        let (atom, done) = e.emit(u, &mut records[u as usize])?;
+        out.extend(atom);
+        if !done {
+            e.st.miss_rec.insert(u);
         }
     }
-    for q in &g.splices {
-        if let Some(t) = q.ts {
-            let key = (t, th(&q.text.split(is_space).filter(|w| !w.is_empty()).collect::<Vec<_>>().join(" ")));
-            if e.st.absorbed.contains(&key) || q.uuid.is_some_and(|u| !kept[u as usize]) {
-                continue;
-            }
-            e.st.absorbed.insert(key);
-            // its record's parent and origin, which no emit moves out
-            let (atom, done) = e.absorbed(q, t, q.uuid.map_or(&[], |u| records[u as usize].as_slice()));
-            if !done {
-                e.st.miss_att.push(key);
-            }
-            out.push(atom);
+    let ways: Vec<Option<(i64, Th)>> = g.splices.iter().map(splice_key).collect();
+    for i in e.landed(&ways, &kept) {
+        let q = &g.splices[i];
+        // its record's parent and origin, which no emit moves out
+        let (atom, done) = e.absorbed(q, q.uuid.map_or(&[], |u| records[u as usize].as_slice()));
+        if !done {
+            e.st.miss_att.push(ways[i].expect("a landed splice has a time"));
         }
+        out.push(atom);
     }
     Ok((out, e.st))
 }
 
-impl Emit<'_> {
-    fn text(r: &Rec) -> Result<String, Refused> {
-        Ok(Blocks::of(get(r, "message")).text()?.into_owned())
+/// `_absorbed`'s dedup key: the send time and the text with its whitespace collapsed; None for a splice with no time.
+pub fn splice_key(q: &Splice) -> Option<(i64, Th)> {
+    let words: Vec<&str> = q.text.split(is_space).filter(|w| !w.is_empty()).collect();
+    Some((q.ts?, th(&words.join(" "))))
+}
+
+impl<'a> Emit<'a> {
+    pub fn new(g: &'a Graph, ask: &'a Ask<'a>, facts: &'a [Facts], plant: Option<Plant>) -> Emit<'a> {
+        Emit { g, ask, facts, plant, st: Carry::default() }
+    }
+
+    /// The splices that become atoms: a verbatim copy of an earlier one, or one on a dropped branch, does not.
+    pub fn landed(&self, ways: &[Option<(i64, Th)>], kept: &[bool]) -> Vec<usize> {
+        let mut seen = FxSet::default();
+        let on = |i: usize| self.g.splices[i].uuid.is_none_or(|u| kept[u as usize]);
+        (0..ways.len()).filter(|&i| on(i) && ways[i].is_some_and(|k| seen.insert(k))).collect()
     }
 
     /// `_summary_owner(u)`: the boundary a summary hangs off through attachments alone, by raw parent links.
-    fn summary_owner(&self, r: &Rec) -> Option<Id> {
-        let mut p = match get(r, "parentUuid") {
-            Some(Value::Str(p)) => self.g.lookup(p),
-            _ => None,
-        };
+    fn summary_owner(&self, u: Id) -> Option<Id> {
+        let mut p = self.g.raw_parent(u);
         let mut seen = FxSet::default();
         while let Some(x) = p.filter(|&x| seen.len() < 256 && seen.insert(x)) {
             match self.g.kind(x)? {
@@ -194,63 +295,51 @@ impl Emit<'_> {
         None
     }
 
-    fn prepass(&mut self, order: &[Id], recs: &[Rec]) -> Result<(), Refused> {
+    pub fn prepass(&mut self, order: &[Id]) {
         let g = self.g;
+        let (mut seen_exact, mut seen_text) = (FxSet::<(i64, Th)>::default(), FxSet::<Th>::default());
+        let (mut compacted, mut restoring) = (false, false);
         for &u in order {
-            let r = &recs[u as usize];
+            let f = &self.facts[u as usize];
             match g.kind(u).expect("kept records are read") {
                 Type::Boundary => {
-                    self.st.compacted = true;
+                    compacted = true;
                     self.st.last_boundary = Some(u);
-                    if self.plant == Some(Plant::ArmAtBoundary) {
-                        self.st.restoring = true;
-                    }
+                    restoring |= self.plant == Some(Plant::ArmAtBoundary);
                 }
                 Type::Assistant => {
-                    self.st.restoring = false;
-                    for b in Blocks::of(get(r, "message")).typed("tool_use").filter(|b| is(get(b, "name"), "Skill")) {
-                        if let Some(Value::Str(i)) = get(b, "id").filter(|i| truthy(Some(i))) {
-                            self.st.skill_ids.insert(i.clone());
-                        }
-                    }
+                    restoring = false;
+                    self.st.skill_ids.extend(f.skills.iter().cloned());
                 }
                 Type::User => {
-                    let t = Self::text(r)?;
-                    if get(r, "isCompactSummary") == Some(&Value::Bool(true)) {
-                        let own = self.summary_owner(r).or_else(|| {
-                            g.up(u).filter(|&p| g.kind(p) == Some(Type::Boundary)).or(self.st.last_boundary)
-                        });
+                    if f.is_summary {
+                        let own = self
+                            .summary_owner(u)
+                            .or_else(|| g.up(u).filter(|&p| g.kind(p) == Some(Type::Boundary)).or(self.st.last_boundary));
                         if let Some(own) = own {
-                            if !t.is_empty() {
-                                let t = text::capped_with(&t, SUMMARY_CAP, "\n\n\u{2026}(summary truncated)");
-                                self.st.summaries.insert(own, t);
+                            if f.summary.is_some() {
+                                self.st.summaries.insert(own, u);
                             }
-                            if !g.is_adopted(own) {
-                                self.st.restoring = true;
-                            }
+                            restoring |= !g.is_adopted(own);
                         }
-                    } else if !truthy(get(r, "isMeta")) && !t.is_empty() {
-                        if t.starts_with("[Request interrupted by user") {
-                            self.st.restoring = false;
-                        }
-                        let h = th(&t);
+                    } else if let Some(h) = f.said {
+                        restoring &= !f.stop;
                         let key = (g.place(u).0, h);
-                        if self.st.seen_exact.contains(&key)
-                            || (self.st.compacted && self.st.restoring && self.st.seen_text.contains(&h))
-                        {
+                        if seen_exact.contains(&key) || (compacted && restoring && seen_text.contains(&h)) {
                             self.st.replay.insert(u);
                         } else {
-                            self.st.seen_exact.insert(key);
-                            self.st.seen_text.insert(h);
+                            seen_exact.insert(key);
+                            seen_text.insert(h);
                         }
                     }
                     // the slash commands' names by prompt, and the harness's own skill loads
-                    if text::skill_load_wrapper(&t) {
-                        let name = text::command_name_any(&t).map_or("", strip);
-                        self.st.skill_loads.push((u, if name.is_empty() { "skill" } else { name }.to_string()));
-                    } else if let Some(Value::Str(pid)) = get(r, "promptId").filter(|p| truthy(Some(p))) {
-                        if let Some(name) = text::command_name(&t) {
-                            self.st.cmd_names.entry(pid.clone()).or_default().push(text::slashed(name));
+                    if let Some(n) = &f.load {
+                        self.st.skill_loads.push((u, n.clone()));
+                    }
+                    if let Some((pid, name)) = &f.command {
+                        let l = self.st.cmd_names.entry(*pid).or_default();
+                        if !l.contains(name) {
+                            l.push(name.clone()); // a set in Python: a prompt id can name one command thousands of times
                         }
                     }
                 }
@@ -259,10 +348,47 @@ impl Emit<'_> {
         }
         let last = order.iter().rev().find(|&&u| matches!(g.kind(u), Some(Type::User | Type::Assistant | Type::Boundary)));
         self.st.max_ppt = last.map_or(0, |&u| g.place(u).0.max(0));
-        Ok(())
     }
 
-    fn emit(&mut self, u: Id, r: &mut Rec) -> Result<Option<Value>, Refused> {
+    /// What `u`'s atom depends on, after the pre-pass.
+    pub fn key(&self, u: Id, postal: u64) -> Key {
+        let (g, f) = (self.g, &self.facts[u as usize]);
+        match g.kind(u) {
+            Some(Type::User) => Key {
+                replay: self.st.replay.contains(&u),
+                linked: self.linked(f),
+                names: f.prompt.and_then(|p| self.st.cmd_names.get(&p)).map_or(0, |l| {
+                    let mut h = FxHasher::default();
+                    l.hash(&mut h);
+                    h.finish() | 1
+                }),
+                postal: if f.mail { postal } else { 0 },
+                ..Key::default()
+            },
+            Some(Type::Boundary) => Key {
+                parent: g.up(u),
+                splice: g.adopted_at(u),
+                summary: self.st.summaries.get(&u).copied(),
+                ..Key::default()
+            },
+            Some(Type::Refusal) => Key { parent: g.up(u), ..Key::default() },
+            _ => Key::default(),
+        }
+    }
+
+    fn linked(&self, f: &Facts) -> bool {
+        f.link.as_ref().is_some_and(|l| self.st.skill_ids.contains(l))
+    }
+
+    /// `u`'s atom, its content moved out of `r`, and whether its author is final.
+    pub fn emit(&self, u: Id, r: &mut Rec) -> Result<(Option<Value>, bool), Refused> {
+        if self.g.kind(u) == Some(Type::User) {
+            return self.emit_user(u, r);
+        }
+        Ok((self.emit_other(u, r)?, true))
+    }
+
+    fn emit_other(&self, u: Id, r: &mut Rec) -> Result<Option<Value>, Refused> {
         let g = self.g;
         let uuid = || s(g.name(u));
         let (ts, seq) = g.place(u);
@@ -288,7 +414,6 @@ impl Emit<'_> {
                 }
                 Ok(Some(own(a)))
             }
-            Type::User => self.emit_user(u, r),
             Type::Boundary => {
                 if or(get(r, "parentUuid"), get(r, "logicalParentUuid")) == uuid() {
                     return Ok(None);
@@ -319,7 +444,7 @@ impl Emit<'_> {
                     ("fsid", fsid()),
                     ("parentUuid", g.up(u).map_or(Value::Null, |p| s(g.name(p)))),
                     ("compact_metadata", meta),
-                    ("summary", self.st.summaries.get(&u).map_or(Value::Null, |t| s(t))),
+                    ("summary", self.st.summaries.get(&u).and_then(|&x| self.facts[x as usize].summary.as_deref()).map_or(Value::Null, s)),
                     ("_seq", at),
                 ])))
             }
@@ -343,13 +468,13 @@ impl Emit<'_> {
         }
     }
 
-    fn emit_user(&mut self, u: Id, r: &mut Rec) -> Result<Option<Value>, Refused> {
+    fn emit_user(&self, u: Id, r: &mut Rec) -> Result<(Option<Value>, bool), Refused> {
         let g = self.g;
         let (ts, seq) = g.place(u);
-        let t = Self::text(r)?;
+        let t = Blocks::of(get(r, "message")).text()?.into_owned();
         let replay = self.st.replay.contains(&u);
         if text::skill_load_wrapper(&t) {
-            return Ok(None);
+            return Ok((None, true));
         }
         let head = |ty: &str, r: &Rec| {
             vec![
@@ -374,7 +499,7 @@ impl Emit<'_> {
                     ("command", Value::Str(name)),
                     ("message", obj([("role", s("user")), ("content", list_text(shown))])),
                 ]);
-                return Ok(Some(own(a)));
+                return Ok((Some(own(a)), true));
             }
             if let Some(o) = text::command_output(&t) {
                 let mut a = head("assistant", r);
@@ -390,25 +515,21 @@ impl Emit<'_> {
                         ]),
                     ),
                 ]);
-                return Ok(Some(own(a)));
+                return Ok((Some(own(a)), true));
             }
         }
         let blocks = Blocks::of(get(r, "message"));
         let result = blocks.typed("tool_result").next().is_some();
         let empty = blocks.is_empty();
         if !result && self.plant != Some(Plant::KeepTwin) {
-            let names = match get(r, "promptId") {
-                Some(Value::Str(p)) => self.st.cmd_names.get(p),
-                _ => None,
-            };
-            let twin = |n: &String| t.strip_prefix(n.as_str()).is_some_and(|x| x.is_empty() || x.starts_with(' '));
+            let names = self.facts[u as usize].prompt.and_then(|p| self.st.cmd_names.get(&p));
+            let twin = |n: &Box<str>| t.strip_prefix(&**n).is_some_and(|x| x.is_empty() || x.starts_with(' '));
             if names.is_some_and(|l| l.iter().any(twin)) {
-                return Ok(None);
+                return Ok((None, true));
             }
         }
         if !t.is_empty() && !result && !replay {
-            let linked = matches!(get(r, "sourceToolUseID"), Some(Value::Str(i)) if self.st.skill_ids.contains(i));
-            if linked || text::skill_content(&t) {
+            if self.linked(&self.facts[u as usize]) || text::skill_content(&t) {
                 let mut a = head("assistant", r);
                 a.extend([
                     at,
@@ -418,7 +539,7 @@ impl Emit<'_> {
                         obj([("role", s("assistant")), ("content", Value::Array(vec![])), ("stop_reason", Value::Null)]),
                     ),
                 ]);
-                return Ok(Some(own(a)));
+                return Ok((Some(own(a)), true));
             }
         }
         if (text::image_echo(&t) && !result)
@@ -428,7 +549,7 @@ impl Emit<'_> {
             || empty
             || text::command_wrap(&t)
         {
-            return Ok(None);
+            return Ok((None, true));
         }
         let mut a = head("user", r);
         a.extend([("message", norm_message(r)), at]);
@@ -448,14 +569,11 @@ impl Emit<'_> {
         let (author, done) = self.author(&t, source, origin.as_ref());
         if author != Value::Null {
             a.push(("author", author));
-            if !done {
-                self.st.miss_rec.insert(u);
-            }
         }
         if text::auto(&t) {
             a.push(("rompAuto", Value::Bool(true)));
         }
-        Ok(Some(own(a)))
+        Ok((Some(own(a)), done))
     }
 
     fn author(&self, t: &str, source: Option<&Value>, origin: Option<&Value>) -> (Value, bool) {
@@ -468,8 +586,8 @@ impl Emit<'_> {
     }
 
     /// `_absorbed_atom`: a message sent mid-turn, placed where the model read it, `sentAt` when it was sent.
-    fn absorbed(&self, q: &Splice, sent: i64, r: &[(String, Value)]) -> (Value, bool) {
-        let g = self.g;
+    pub fn absorbed(&self, q: &Splice, r: &[(String, Value)]) -> (Value, bool) {
+        let (g, sent) = (self.g, q.ts.expect("a landed splice has a time"));
         let t = strip(&q.text);
         let origin = record_origin(r);
         let (author, done) = self.author(t, None, origin.as_ref());
@@ -507,6 +625,10 @@ impl Carry {
     /// `skill_loads` as a dict, uuid to name.
     pub fn skill_loads(&self, g: &Graph) -> Value {
         Value::Object(self.skill_loads.iter().map(|(u, n)| (g.name(*u).to_string(), s(n))).collect())
+    }
+
+    pub fn miss(&mut self, u: Id) {
+        self.miss_rec.insert(u);
     }
 
     /// The parts a later step reads, as the comparison prints them (tools/rust-spike/dump_graph.py, `atoms_answer`).

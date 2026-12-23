@@ -343,7 +343,11 @@ impl D<'_> {
             i = bytes::string_stop(self.s, i);
             match self.s.get(i) {
                 Some(b'"') => break,
-                Some(b'\\') => i += if self.s.get(i + 1) == Some(&b'u') { 6 } else { 2 },
+                Some(b'\\') => match self.s.get(i + 1) {
+                    Some(b'u') if self.s.get(i + 2..i + 6).is_some_and(|h| h.iter().all(u8::is_ascii_hexdigit)) => i += 6,
+                    Some(b'"' | b'\\' | b'/' | b'b' | b'f' | b'n' | b'r' | b't') => i += 2,
+                    _ => return self.err(), // checked here too: not every caller decodes only lines the index accepted
+                },
                 _ => return self.err(),
             }
         }
@@ -450,6 +454,14 @@ mod tests {
 
     fn canon(s: &[u8]) -> String {
         dumps_sorted(&decode(s).unwrap())
+    }
+
+    #[test]
+    fn a_bad_escape_after_a_lone_surrogate_is_no_json() {
+        for bad in [r#"{"k":"\ud800\uZZZZ","k":1}"#, r#"{"k":"\ud800\x","k":1}"#, r#"{"k":"\ud800\u12"#] {
+            assert!(matches!(decode(bad.as_bytes()), Err(DecodeError::Syntax(_))), "{bad}");
+        }
+        assert!(decode(br#"{"k":"\ud800\u0041\n","k":1}"#).is_ok(), "the last value stands");
     }
 
     #[test]

@@ -32,6 +32,8 @@
 //!         dump built three times with the memo, each build's bytes against its oracle.
 //!     romp-spike graph DIR|CASES.jsonl [--plant no-batch|no-select|repeat-moves|last-stdout]
 //!         M2.1's conversation graph (graph_cmd.rs, romp-events) against Python's FileAdapter (dump_graph.py).
+//!     romp-spike live DIR [--plant keep-atoms|keep-repairs|ignore-repeat]
+//!         M2.4's live tree (live_cmd.rs): the same cases as growing files, each step against a cold parse.
 //!     romp-spike measure cpu DUMP [--builds K] | romp-spike measure mem DIR PAYLOAD [--appends K]
 //!         S6's measurement (measure.rs, rust/SPIKE.md "S6 method"): the feed build's process CPU (cold, warm, the
 //!         entries alone) after checking its bytes against the oracle, or the transcript store's resident size cold
@@ -61,6 +63,7 @@
 //! Exit status: 0 when everything matched, 1 on any difference, 2 on a usage or load error.
 
 mod graph_cmd;
+mod live_cmd;
 mod measure;
 mod memo_cmd;
 
@@ -233,6 +236,7 @@ fn main() -> ExitCode {
         "measure" => return measure::cmd(rest),
         "memo" => return memo_cmd::cmd(rest),
         "graph" => return graph_cmd::cmd(rest),
+        "live" => return live_cmd::cmd(rest),
         _ => {}
     }
     let (dir, plant) = match rest {

@@ -56,21 +56,21 @@ fn atoms_differ(want: &Value, got: &[Value], carry: &Value) -> Option<String> {
     (w != carry).then(|| format!("the carry: {}", where_differs(w, carry)))
 }
 
-fn field<'a>(v: &'a Value, k: &str) -> Option<&'a Value> {
+pub(crate) fn field<'a>(v: &'a Value, k: &str) -> Option<&'a Value> {
     match v {
         Value::Object(o) => o.iter().find(|(n, _)| n == k).map(|(_, v)| v),
         _ => None,
     }
 }
 
-fn text(v: Option<&Value>) -> Option<&str> {
+pub(crate) fn text(v: Option<&Value>) -> Option<&str> {
     match v {
         Some(Value::Str(s)) => Some(s),
         _ => None,
     }
 }
 
-fn list(v: Option<&Value>) -> &[Value] {
+pub(crate) fn list(v: Option<&Value>) -> &[Value] {
     match v {
         Some(Value::Array(a)) => a,
         _ => &[],
@@ -216,6 +216,7 @@ pub fn cmd(args: &[String]) -> ExitCode {
                 (Ok(_), Some(r)) => Some(format!("Python raises {r}, Rust answers")),
                 (Ok(t), None) => {
                     trees += 1;
+                    let t = t.to_value();
                     turn_count += list(field(&t, "turns")).len();
                     tree_differs(w, &t)
                 }
