@@ -296,6 +296,11 @@ impl Graph {
         self.node(u).and_then(|n| n.raw_parent)
     }
 
+    /// `landed_text_uuids()`: the assistant records with text, on any branch.
+    pub fn landed_text(&self) -> impl Iterator<Item = Id> + '_ {
+        self.order.iter().copied().filter(|&u| self.node(u).is_some_and(|n| n.ty == Type::Assistant && n.text))
+    }
+
     pub fn is_adopted(&self, b: Id) -> bool {
         self.adopted_at(b).is_some()
     }

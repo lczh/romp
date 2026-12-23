@@ -5,6 +5,8 @@
 use romp_events::atoms::{self, Ask};
 use romp_events::author::Postal;
 use romp_events::graph::{Graph, Input, Plant};
+use romp_events::tree;
+use romp_views::record::Num;
 use romp_json::{Value, dumps};
 use romp_transcript::{Store, decode};
 use std::collections::BTreeMap;
@@ -12,7 +14,27 @@ use std::path::Path;
 use std::process::ExitCode;
 
 const USAGE: &str = "usage: romp-spike graph DIR|CASES.jsonl [--plant no-batch|no-select|repeat-moves|last-stdout|\
-arm-at-boundary|at-send|first-marker|keep-twin]";
+arm-at-boundary|at-send|first-marker|keep-twin|\
+match-far|idle-before|boundary-joins|interrupt-open]";
+
+/// Rust's tree against the case's: the fields beside the turns, then turn by turn, a large one by its SHA-1.
+fn tree_differs(want: &Value, got: &Value) -> Option<String> {
+    let Value::Object(g) = got else { return Some("not a tree".into()) };
+    let head = Value::Object(g.iter().filter(|(k, _)| k != "turns").cloned().collect());
+    let w = field(want, "head").unwrap_or(&Value::Null);
+    if dumps(w) != dumps(&head) {
+        return Some(format!("beside the turns: {}", where_differs(w, &head)));
+    }
+    let (rows, turns) = (list(field(want, "turns")), list(field(got, "turns")));
+    for (i, (w, g)) in rows.iter().zip(turns).enumerate() {
+        let (a, b) = (dumps(w), dumps(g));
+        let same = text(field(w, "sha1")).map_or(a == b, |h| romp_views::sha1::hex(b.as_bytes()) == h);
+        if !same {
+            return Some(format!("turn {i}:\n    python {a:.700}\n    rust   {b:.700}"));
+        }
+    }
+    (rows.len() != turns.len()).then(|| format!("{} turns against {}", rows.len(), turns.len()))
+}
 
 /// Rust's atoms against the case's: a large one is there by the SHA-1 of its text. The first difference, or None.
 fn atoms_differ(want: &Value, got: &[Value], carry: &Value) -> Option<String> {
@@ -74,10 +96,11 @@ fn where_differs(want: &Value, got: &Value) -> String {
 }
 
 pub fn cmd(args: &[String]) -> ExitCode {
-    let (path, plant, atom_plant) = match args {
-        [p] => (p, None, None),
-        [p, f, n] if f == "--plant" && Plant::parse(n).is_some() => (p, Plant::parse(n), None),
-        [p, f, n] if f == "--plant" && atoms::Plant::parse(n).is_some() => (p, None, atoms::Plant::parse(n)),
+    let (path, plant, atom_plant, tree_plant) = match args {
+        [p] => (p, None, None, None),
+        [p, f, n] if f == "--plant" && Plant::parse(n).is_some() => (p, Plant::parse(n), None, None),
+        [p, f, n] if f == "--plant" && atoms::Plant::parse(n).is_some() => (p, None, atoms::Plant::parse(n), None),
+        [p, f, n] if f == "--plant" && tree::Plant::parse(n).is_some() => (p, None, None, tree::Plant::parse(n)),
         _ => {
             eprintln!("{USAGE}");
             return ExitCode::from(2);
@@ -97,6 +120,9 @@ pub fn cmd(args: &[String]) -> ExitCode {
     let (mut cases, mut equal, mut different, mut records) = (0usize, 0usize, 0usize, 0usize);
     let (mut atoms_bad, mut atom_count) = (0usize, 0usize);
     let mut atoms_refused: BTreeMap<(&str, bool), usize> = BTreeMap::new();
+    let (mut trees, mut trees_bad, mut turn_count) = (0usize, 0usize, 0usize);
+    let mut trees_refused: BTreeMap<(&str, bool), usize> = BTreeMap::new();
+    let mut tree_spent = std::time::Duration::ZERO;
     let mut spent = std::time::Duration::ZERO;
     let mut refused: BTreeMap<(&str, bool), usize> = BTreeMap::new();
     let mut verdicts: BTreeMap<String, usize> = BTreeMap::new();
@@ -158,6 +184,52 @@ pub fn cmd(args: &[String]) -> ExitCode {
                 }
             }
         }
+        if let (Some(a), Some(w)) = (field(&case, "parse"), field(&case, "tree")) {
+            let alone = field(a, "alone") == Some(&Value::Bool(true));
+            let now = match field(a, "now") {
+                Some(Value::Int(i)) => Some(Num::Int(*i)),
+                Some(Value::Float(f)) => Some(Num::Float(*f)),
+                _ => None,
+            };
+            let ask = tree::Parse {
+                leaf: &leaf,
+                files: (!alone).then_some(files.as_slice()),
+                rompuuid: text(field(a, "rompuuid")),
+                name: text(field(a, "name")),
+                color: "#123456",
+                dir: text(field(a, "dir")),
+                states: list(field(a, "states")),
+                postal: list(field(a, "postal")),
+                now,
+                sdk_human: field(a, "sdk") == Some(&Value::Bool(true)),
+                leaf_override: text(field(&case, "override")),
+                plant: tree_plant,
+            };
+            let t0 = std::time::Instant::now();
+            let got = tree::parse(&mut Store::new(), &ask);
+            tree_spent += t0.elapsed();
+            let bad = match (got, text(field(w, "raises"))) {
+                (Err(why), r) => {
+                    *trees_refused.entry((why.0, r.is_some())).or_default() += 1;
+                    None
+                }
+                (Ok(_), Some(r)) => Some(format!("Python raises {r}, Rust answers")),
+                (Ok(t), None) => {
+                    trees += 1;
+                    turn_count += list(field(&t, "turns")).len();
+                    tree_differs(w, &t)
+                }
+            };
+            if let Some(bad) = bad {
+                trees_bad += 1;
+                if trees_bad <= 6 {
+                    println!("case {i} tree: {bad}");
+                }
+            }
+            if field(&case, "want").is_none() {
+                continue;
+            }
+        }
         match (built, raised) {
             (Err(why), r) => *refused.entry((why.0, r.is_some())).or_default() += 1,
             (Ok(_), Some(r)) => {
@@ -196,5 +268,10 @@ pub fn cmd(args: &[String]) -> ExitCode {
         let n: usize = atoms_refused.values().sum();
         println!("atoms: {atom_count} atoms, {atoms_bad} cases different, {n} more refused {atoms_refused:?}");
     }
-    if different == 0 && atoms_bad == 0 && cases > 0 { ExitCode::SUCCESS } else { ExitCode::from(1) }
+    if trees > 0 {
+        let n: usize = trees_refused.values().sum();
+        let t = tree_spent.as_secs_f64();
+        println!("trees: {trees} trees, {turn_count} turns, {trees_bad} different, {n} refused {trees_refused:?}; {t:.3} s");
+    }
+    if different == 0 && atoms_bad == 0 && trees_bad == 0 && cases > 0 { ExitCode::SUCCESS } else { ExitCode::from(1) }
 }

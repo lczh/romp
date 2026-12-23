@@ -7,10 +7,12 @@ answers and compares.
     dump_graph.py --fuzz OUT [--seed S] [--count N]     random and damaged graphs
     dump_graph.py --files OUT FILE…                     one case a transcript file (paths kept, nothing copied)
     dump_graph.py --atoms DIR                           the cases of DIR again from their files, each with its atoms (M2.2)
+                                                        and, for a captured parse_session call, its tree (M2.3)
 
 A case: {"files", "leaf", "override", "links", "want"}, `want` the answer (Graph::answer builds the same value) or
 {"raises": the exception's type}; with atoms also "ask" (the session, whether it is SDK-backed, a postal index made up from the
-message ids in the files) and "atoms": {"atoms": every atom in order, a large one by the SHA-1 of its json.dumps, "carry"}."""
+message ids in the files) and "atoms": {"atoms": every atom in order, a large one by the SHA-1 of its json.dumps, "carry"}. A case with "parse" (parse_session's other arguments; states and postal as rows) has
+"tree": {"head": the tree without its turns, "turns": as the atoms}, or {"raises"}."""
 import argparse
 import contextlib
 import hashlib
@@ -85,6 +87,27 @@ def case(em, files, leaf, override, links, base=None, atoms=True):
     return c
 
 
+def tree_answer(em, files, leaf, override, p):
+    for c in (em._JSONL_CACHE, em._ASM_CACHE, em._FILE_HEAD_T):
+        c.clear()
+    t = em.plain_tree(em.parse_session(leaf, p["rompuuid"], name=p["name"], color="#123456", dir=p["dir"], candidate_files=files, states=list(p["states"]),
+                                       postal_log=list(p["postal"]), now=p["now"], sdk_human=p["sdk"], leaf_override=override))
+    turns = [(u, json.dumps(u)) for u in t["turns"]]
+    return {"head": {k: v for k, v in t.items() if k != "turns"},
+            "turns": [u if len(d) <= BIG else {"sha1": hashlib.sha1(d.encode()).hexdigest(), "id": u["id"]} for u, d in turns]}
+
+
+def with_tree(em, c, p, base=None):
+    """The case with parse_session's answer for its files; the resume links come from the rows, as the parse reads them."""
+    at = lambda f: str(Path(base) / f) if base else f        # noqa: E731
+    c["parse"] = p
+    try:
+        c["tree"] = tree_answer(em, None if p["alone"] else [at(f) for f in c["files"]], at(c["leaf"]), c["override"], p)
+    except Exception as e:                                   # noqa: BLE001
+        c["tree"] = {"raises": type(e).__name__}
+    return c
+
+
 def redo(em, d):
     d = Path(d)
     rows = [json.loads(ln) for ln in open(d / "cases.jsonl")]
@@ -92,14 +115,15 @@ def redo(em, d):
         for c in rows:
             em._JSONL_CACHE.clear()
             at = lambda f: str(d / f)                    # noqa: E731
-            fh.write(json.dumps(case(em, [at(f) for f in c["files"]], at(c["leaf"]), c["override"], dict(c["links"]), d)) + "\n")
+            new = case(em, [at(f) for f in c["files"]], at(c["leaf"]), c["override"], dict(c["links"]), d)
+            fh.write(json.dumps(with_tree(em, new, c["parse"], d) if "parse" in c else new) + "\n")
     os.replace(d / "cases.jsonl.new", d / "cases.jsonl")
 
 
 # ── the capture ──────────────────────────────────────────────────────────────────────────────────────────────────────
 class Capture:
     def __init__(self, out):
-        self.out, self.seen, self.n = Path(out), set(), 0
+        self.out, self.seen, self.n, self.lost = Path(out), set(), 0, 0
         self.out.mkdir(parents=True, exist_ok=True)
         self.fh = open(self.out / "cases.jsonl", "a")
 
@@ -111,6 +135,52 @@ class Capture:
             if seed is None and records is None:
                 cap.take(em, ad, candidate_files, leaf_path, leaf_override, dict(resume_links or {}))
         em.FileAdapter.__init__ = init
+        parse = em.parse_session
+
+        def parse_session(leaf_path, rompuuid=None, name=None, color="#888888", dir=None, candidate_files=None, states=None,
+                          postal_log=None, now=None, sdk_human=False, leaf_override=None, **kw):
+            if not kw.get("tail_records"):
+                try:
+                    cap.take_parse(em, leaf_path, rompuuid, name, candidate_files, states, postal_log, now, sdk_human, leaf_override)
+                except Exception:                            # noqa: BLE001 - the capture must not fail the suite's own call
+                    cap.lost += 1
+            return parse(leaf_path, rompuuid, name, color, dir, candidate_files, states, postal_log, now, sdk_human, leaf_override, **kw)
+        em.parse_session = parse_session
+
+    def rows(self, src):
+        """The rows of a states or postal argument, read here and not through the module's cache."""
+        if src is None or isinstance(src, list):
+            return list(src or [])
+        out = []
+        for ln in (Path(src).read_text(errors="replace").splitlines() if Path(src).is_file() else []):
+            try:
+                out.append(json.loads(ln))
+            except ValueError:
+                pass
+        return out
+
+    def take_parse(self, em, leaf, rompuuid, name, files, states, postal, now, sdk, override):
+        srows = self.rows(states)
+        given = [str(f) for f in (files if files is not None else [leaf])]
+        all_files = em._lineage_closure(Path(leaf), given, em.resume_fork_links(srows))
+        data = {f: (Path(f).read_bytes() if Path(f).is_file() else None) for f in dict.fromkeys([*map(str, all_files), str(leaf)])}
+        p = {"alone": files is None, "rompuuid": rompuuid, "name": name, "dir": "/w", "states": srows, "postal": self.rows(postal),
+             "now": now, "sdk": bool(sdk)}
+        h = hashlib.sha256(repr((sorted(data.items()), given, str(leaf), override, json.dumps(p))).encode()).hexdigest()
+        if h in self.seen or sum(len(d or b"") for d in data.values()) > 8 << 20:
+            return
+        self.seen.add(h)
+        put, dirs = {}, {}
+        for f, d in data.items():                        # files of one directory stay together: the lineage is found by name
+            k = dirs.setdefault(os.path.dirname(f), str(len(dirs)))
+            put[f] = os.path.join("p" + h[:16], k, Path(f).name)
+            (self.out / put[f]).parent.mkdir(parents=True, exist_ok=True)
+            if d is not None:
+                (self.out / put[f]).write_bytes(d)
+        self.fh.write(json.dumps({"files": [put[f] for f in given], "leaf": put[str(leaf)], "override": override,
+                                  "links": [[a, b] for a, b in em.resume_fork_links(srows).items()], "parse": p}) + "\n")
+        self.fh.flush()
+        self.n += 1
 
     def take(self, em, ad, files, leaf, override, links):
         try:
@@ -149,7 +219,7 @@ if os.environ.get("ROMP_GRAPH_CASES") and __name__ != "__main__":        # loade
     _m.SourceFileLoader.exec_module = _exec_and_wrap
 
     def pytest_terminal_summary(terminalreporter):
-        terminalreporter.write_line("graph cases: %d" % _CAP.n)
+        terminalreporter.write_line("graph cases: %d, calls not captured: %d" % (_CAP.n, _CAP.lost))
 
 
 # ── the random graphs ────────────────────────────────────────────────────────────────────────────────────────────────
@@ -325,6 +395,25 @@ class World:
         else:
             self.recs.append({"type": rng.choice(["mode", "queue-operation", "summary"])})
 
+    def arguments(self, links):
+        """parse_session's other arguments: a states log with idle spans, salvaged replies and the resumes, and a postal log."""
+        rng, t0 = self.rng, 1_790_000_000
+        at = lambda: rng.choice([rng.randrange(t0 - 50, self.t + 100), rng.randrange(t0, self.t + 1), rng.randrange(t0, self.t + 1) + 0.5])   # noqa: E731
+        said = [b.get("text") for r in self.recs if r.get("type") == "assistant" and isinstance(r.get("message"), dict)
+                for b in (r["message"].get("content") if isinstance(r["message"].get("content"), list) else []) if isinstance(b, dict)]
+        said = [t for t in said if isinstance(t, str) and t.strip()] or ["none said"]
+        rows = [{"t": at(), "state": rng.choice(["idle", "waiting", "working"])} for _ in range(rng.choice([0, 1, 4, 12]))]
+        for _ in range(rng.choice([0, 0, 1, 3, 6])):
+            t = rng.choice([rng.choice(said), rng.choice(said)[:3], rng.choice(said) + " more", "never kept", "never kept, longer", "API Error: 529", "", "(no content)"])
+            rows.append({"t": rng.choice([at(), at(), at(), 0, None]), "orphanReply": rng.choice([{"text": t}, {"text": t, "uuid": rng.choice(["o1", "o2", self.some()])}, None])})
+        rng.shuffle(rows)
+        rows += [{"t": self.t, "resumeFork": {"from": b, "to": a}} for a, b in links.items()]
+        if rng.random() < .03:
+            rows.append(rng.choice([{"t": "soon", "state": "idle"}, {"t": at(), "state": 3}, {"resumeFork": {"from": 1, "to": "s0"}}, {"t": at(), "orphanReply": {"text": 4}}]))
+        return {"alone": rng.random() < .1, "rompuuid": rng.choice([None, "sess"]), "name": rng.choice([None, "n", ""]), "dir": "/w", "states": rows,
+                "postal": [{"id": "m-%d" % i, "from_id": rng.choice(["p%d" % i, ""])} for i in range(12) for _ in range(2) if rng.random() < .4],
+                "now": rng.choice([None, self.t + 30, t0 + 5, self.t + 0.25]), "sdk": rng.random() < .5}
+
     def damage(self):
         rng = self.rng
         for _ in range(rng.choice([0, 0, 0, 1, 2, 5])):
@@ -394,7 +483,8 @@ def fuzz(em, out, seed, count):
             rng.shuffle(files)
             override = rng.choice([None, None, None, w.some(), "nowhere", ""])
             em._JSONL_CACHE.clear()
-            fh.write(json.dumps(case(em, files, leaf, override, links, out)) + "\n")
+            c = case(em, files, leaf, override, links, out)
+            fh.write(json.dumps(with_tree(em, c, w.arguments(links), out)) + "\n")
 
 
 def main():
@@ -402,6 +492,7 @@ def main():
     ap.add_argument("--fuzz"); ap.add_argument("--seed", default="0"); ap.add_argument("--count", type=int, default=2000)
     ap.add_argument("--files", nargs="+")
     ap.add_argument("--atoms", metavar="DIR")
+    ap.add_argument("--state", metavar="DIR", help="with --files: a romp state directory, for each file's states rows and the postal log")
     a = ap.parse_args()
     os.environ["ROMP_RECORD_STORE"] = "off"
     sys.path.insert(0, str(ROOT / "kernel"))
@@ -417,7 +508,13 @@ def main():
         with open(out / "cases.jsonl", "w") as fh:
             for f in a.files[1:]:
                 em._JSONL_CACHE.clear()
-                fh.write(json.dumps(case(em, [os.path.abspath(f)], os.path.abspath(f), None, {})) + "\n")
+                c = case(em, [os.path.abspath(f)], os.path.abspath(f), None, {})
+                if a.state:                              # a real session's own states rows and postal log
+                    rows = lambda p: list(em._read_jsonl(p)) if p.is_file() else []    # noqa: E731
+                    states = rows(Path(a.state) / "states" / (Path(f).stem + ".jsonl"))
+                    c = with_tree(em, c, {"alone": True, "rompuuid": None, "name": None, "dir": None, "states": states,
+                                          "postal": rows(Path(a.state) / "timeline" / "messages.jsonl") if states else [], "now": 1_798_000_000, "sdk": True})
+                fh.write(json.dumps(c) + "\n")
     elif a.atoms:
         with contextlib.redirect_stderr(open(os.devnull, "w")):
             redo(em, a.atoms)

@@ -504,6 +504,11 @@ fn own(a: Vec<(&str, Value)>) -> Value {
 }
 
 impl Carry {
+    /// `skill_loads` as a dict, uuid to name.
+    pub fn skill_loads(&self, g: &Graph) -> Value {
+        Value::Object(self.skill_loads.iter().map(|(u, n)| (g.name(*u).to_string(), s(n))).collect())
+    }
+
     /// The parts a later step reads, as the comparison prints them (tools/rust-spike/dump_graph.py, `atoms_answer`).
     pub fn answer(&self, g: &Graph) -> Value {
         let name = |u: Id| s(g.name(u));

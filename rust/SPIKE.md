@@ -146,7 +146,7 @@ the small world, a short fuzz seed. Every agent brief for this spike must say so
     (romp-json matches `json.dumps` on 3,264 golden cases and 499,869 random floats).
 - S2 mapping: `rust/notes/s2-design.md`, the raw maps in `rust/notes/s2-maps.json`, the probes in
   `rust/notes/probes/`. The design changed the plan; see "Revisions from the S2 map" below.
-- Now: M2, the event model, on `romp_fix-em` (see "M2: the event model"); next is M2.3. M1 is merged (PR #15) and on. The spike itself (S7) stays where the next line left it.
+- Now: M2, the event model, on `romp_fix-em` (see "M2: the event model"); M2.1 to M2.3, the cold parse, are done; next is M2.4. M1 is merged (PR #15) and on. The spike itself (S7) stays where the next line left it.
 - Next action at the pause (kept as the record): none. The spike is PAUSED by lczh (2026-11-26, after the A Fellows access ended): "don't resume rust
   work, you can run the deciding speed measurement, and the local rust commits go to github". The Mac run is done ("The
   Mac gate run" at the end of "S6.1 results (cluster)"). By the decision rule fixed before S6, the CPU gate passes
@@ -3605,8 +3605,8 @@ refuses. So a rare shape costs time, never a wrong tree.
 |---|---|---|
 | M2.1 | the graph: `FileAdapter.__init__`, `_ingest`, the three repair passes, `chain_verdicts`, `_select_eclipsed_chains` | done |
 | M2.2 | authorship and the atoms: `author_of`, `_prepass`, `_emit_fold`, `_absorbed` | done |
-| M2.3 | turns and the tree: `segment_turns`, `_finalize_turn`, the idle and orphan spans, `_assemble`'s cold parse | next |
-| M2.4 | the append fold, then the kernel asking the library for a parse, behind a switch | |
+| M2.3 | turns and the tree: `segment_turns`, `_finalize_turn`, the idle and orphan spans, `_assemble`'s cold parse | done |
+| M2.4 | the append fold, then the kernel asking the library for a parse, behind a switch | next; lczh's call on whether, see below |
 
 **What it will and will not give this Mac.** Measured on the live kernel nine hours up: 11.4% of one core, and 73% of the pusher's
 CPU goes to cycles that send nothing. That is polling; no port of the parse changes it.
@@ -3648,9 +3648,31 @@ from its files; the postal index is made up from the message ids in them, so som
 Speed, the same 537 MB: 0.86 s against Python's 1.65 s, reading, graph and atoms (process CPU for Python, wall for the port, which
 is one thread). Decoding each record once, rather than again for its atom, is what took it from 1.23 s.
 
+### M2.3 turns and the tree
+
+`romp_events::tree::parse` is `parse_session` by its whole road: the lineage closure, the atoms, the salvaged replies, the idle spans,
+the turns. The tree is compared as text, key order and int against float included.
+
+- *Every `parse_session` call romp's own tests make* (the same 76 files, the plugin wraps the function): 3,915 trees, 146,958 turns,
+  0 different, none refused.
+- *Real sessions* (43 on this Mac with their own states rows and the postal log, frozen clones, counts only): 1,468 turns, 330 idle
+  spans, 7 salvaged replies, 18 resolved senders; 0 different, none refused. No resume fork among them.
+- *Random:* 24,000 cases on seeds s21 to s23, 21,703 trees, 53,655 turns, 0 different. The four plants are caught in 58 to 1,036
+  of 2,717 trees.
+
+Speed: 0.87 s against Python's 1.57 to 1.61 s for those 43 sessions (about 500 MB), 1.8 times faster (CPython 3.13.18, process CPU;
+the port wall clock, one thread). Most of either is reading the JSON.
+
+*Not checked:* no fresh reader has reviewed `romp-events`; that is due before anything uses it. Nothing in the kernel calls it.
+
+**What M2.4 would buy, before it is built.** The live kernel parses a transcript whole rarely: 3 whole parses in nine hours against 436
+append folds and 145,393 cache hits. A tree handed to Python must become Python objects again, which costs what the parse saved. So the
+cold parse alone is worth little inside the Python kernel; it is worth something as the front of a Rust process that also builds the
+feed (the spike's layers 1 to 7 read exactly this tree) and serves it, where no tree crosses into Python at all.
+
 ## Log
 
-- 2026-12-22: M2 started, the event model; M2.1 (the graph) and M2.2 (the atoms) done on `romp_fix-em`, and the store's scans made 2.9 times faster.
+- 2026-12-22: M2 started, the event model; M2.1 to M2.3, the whole cold parse from transcript to session tree, done on `romp_fix-em`, and the store's scans made 2.9 times faster.
 - 2026-12-22: the raw runs `rust/notes/s6-runs.json` and `rust/notes/s61-mac-runs.json` (10 MB) are kept on the branch
   `romp_fix` (commit 42ee9166d) and not on `main`; wherever this file or `measure.sbatch` names them, they are there.
 - 2026-12-21: lczh resumed the work for about two hours; M1, lazy transcript records behind a switch that is off (see "M1").
