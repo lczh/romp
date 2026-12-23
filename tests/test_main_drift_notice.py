@@ -164,8 +164,9 @@ class DriftWiring(unittest.TestCase):
         self.assertIn('_audit_restart_request("main-converge"', src,
                       "the converge names itself in restart-audit.jsonl so the cut row joins to it")
         route = inspect.getsource(km)
-        self.assertIn('threading.Thread(target=_run_main_update, args=(kind, True),', route,
+        self.assertIn('_run_main_update(kind, True, manager_port=manager_port, target=target)', inspect.getsource(km._converge_clicked),
                       "the banner click stays explicitly immediate")
+        self.assertIn('threading.Thread(target=_converge_clicked,', route)
 
     def test_auto_converges_batch_behind_the_cool_down(self):
         # the user 2026-08-15, after flipping auto: main took a merge every few minutes and auto mode

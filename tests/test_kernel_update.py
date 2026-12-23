@@ -78,6 +78,7 @@ class Fresh(unittest.TestCase):
         jd.STATE = Path(self.td.name)
         km._UPDATE_AVAIL[0] = ""
         km._UPDATE_STATE[0] = ""
+        km._CLICKED_CONVERGE.update(state="", why="", slots=("", ""))   # a clicked converge's end outlives its test otherwise
         with km._SYNC_LOCK:
             del km._SYNC_NOTICES[:]
 
