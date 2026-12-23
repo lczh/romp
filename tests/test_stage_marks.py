@@ -89,7 +89,7 @@ ALLOW = {
     ("kernel.py", "_notify_bus_peer", "_revive_postal_bus"): "re-spawns the postal bus process",
     ("kernel.py", "_notify_bus_origin_trust", "_revive_postal_bus"): "re-spawns the postal bus process",
     ("kernel.py", "_spawn_tunnel", "_wake_when_port_up"): "a socket probe on a dialed tunnel",
-    ("kernel.py", "do_POST", "_run_main_update"): "a git fast-forward of the checkout",
+    ("kernel.py", "do_POST", "_converge_clicked"): "a git fast-forward of the checkout (_run_main_update), its end recorded for the banner",
     ("kernel.py", "do_POST", "_fleet_restart_run"): "the remote half of a fleet restart over the tunnels, then this kernel's own",
     ("kernel.py", "do_POST", "_propagate_judge_settings"): "fans an applied settings body to linked kernels over HTTP",
     ("kernel.py", "_dispatch_ws", "_propagate_judge_settings"): "fans an applied settings body to linked kernels over HTTP",

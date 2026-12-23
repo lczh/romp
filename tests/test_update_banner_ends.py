@@ -23,6 +23,7 @@ os.environ.pop("ROMP_STATE_DIR", None)
 os.environ["ROMP_KERNEL_NO_OPEN"] = "1"
 os.environ.setdefault("ROMP_SERVE_TOKEN", "test-token-DO-NOT-USE")
 os.environ["ROMP_MANAGER_PORT"] = "1"               # a dead port: an unstubbed converge dials nothing real
+os.environ.update(ROMP_POSTAL_PORT="1", ROMP_POSTAL_PEERS="0", ROMP_POSTAL_CLIENT_ONLY="1")   # and no mail bus either
 km = load_source("romp_kernel_banner_ends", os.path.join(BIN, "romp-kernel"))
 SHA = "aaaa1111"
 
