@@ -5,6 +5,9 @@ use romp_json::Value;
 use romp_views::pystr;
 use std::borrow::Cow;
 
+/// A decoded record's members.
+pub type Rec = Vec<(String, Value)>;
+
 /// `d.get(k)` over a dict's members (None for an absent key; a present null is `Some(Null)`).
 pub fn get<'a>(o: &'a [(String, Value)], k: &str) -> Option<&'a Value> {
     o.iter().find(|(n, _)| n == k).map(|(_, v)| v)

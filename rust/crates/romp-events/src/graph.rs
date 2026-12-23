@@ -6,12 +6,11 @@
 //! - A record is read once at ingest for the facts the walks ask of it, and dropped.
 
 use crate::pytime::parse_z;
-use crate::rec::{Blocks, get, is, str_or_none, truthy};
-use crate::Refused;
+use crate::rec::{Blocks, Rec, get, is, str_or_none, truthy};
+use crate::{Refused, text};
 use romp_json::Value;
 use romp_transcript::Store;
 use romp_views::fxhash::{FxMap, FxSet};
-use romp_views::pystr;
 use std::path::Path;
 use std::rc::Rc;
 
@@ -66,11 +65,14 @@ impl Verdict {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Type {
+pub enum Type {
     User,
     Assistant,
+    Attachment,
     Boundary,
     ApiError,
+    /// `system` / `model_refusal_fallback`.
+    Refusal,
     Other,
 }
 
@@ -92,6 +94,8 @@ struct Node {
     /// Its first block is a tool_result.
     result_head: bool,
     prompt: Option<Id>,
+    /// An attachment's own `parentUuid`.
+    raw_parent: Option<Id>,
     /// The episode it joins (`_compact_episode_pid`), whether its first tag names /compact, whether it is a stdout record.
     episode: Option<Id>,
     compact: bool,
@@ -172,6 +176,16 @@ fn stem(p: &str) -> String {
 
 impl Graph {
     pub fn build(store: &mut Store, input: &Input, plant: Option<Plant>) -> Result<Graph, Refused> {
+        Graph::read(store, input, plant, None)
+    }
+
+    /// The graph, with each uuid's record left in `records` by `Id` (empty for a uuid no record has), for the atoms.
+    pub fn read(
+        store: &mut Store,
+        input: &Input,
+        plant: Option<Plant>,
+        mut records: Option<&mut Vec<Rec>>,
+    ) -> Result<Graph, Refused> {
         let mut g = Graph {
             names: Names::default(),
             nodes: Vec::new(),
@@ -204,8 +218,13 @@ impl Graph {
             if let Some(e) = store.get(Path::new(f)) {
                 for line in e.lines() {
                     let r = line.decode().map_err(|e| Refused(e.reason()))?;
-                    let Value::Object(r) = &r else { return Err(Refused("a record is not an object")) };
-                    g.ingest(r, is_leaf)?;
+                    let Value::Object(r) = r else { return Err(Refused("a record is not an object")) };
+                    if let Some(u) = g.ingest(&r, is_leaf)? {
+                        if let Some(keep) = records.as_deref_mut() {
+                            keep.resize_with(keep.len().max(u as usize + 1), Vec::new);
+                            keep[u as usize] = r; // a repeated uuid's last record stands
+                        }
+                    }
                 }
             }
             let (nodes, dangling) = (&g.nodes, &mut g.dangling);
@@ -239,11 +258,55 @@ impl Graph {
         self.nodes[u as usize].as_ref()
     }
 
-    fn up(&self, u: Id) -> Option<Id> {
+    /// `parent_of.get(u)`, after the repairs.
+    pub fn up(&self, u: Id) -> Option<Id> {
         self.parent[u as usize]
     }
 
-    fn ingest(&mut self, r: &[(String, Value)], is_leaf: bool) -> Result<(), Refused> {
+    /// How many uuids are named, records and parents alike.
+    pub fn names(&self) -> usize {
+        self.nodes.len()
+    }
+
+    /// The records' uuids, in `by_uuid`'s order.
+    pub fn order(&self) -> &[Id] {
+        &self.order
+    }
+
+    pub fn lookup(&self, s: &str) -> Option<Id> {
+        self.names.ids.get(s).copied()
+    }
+
+    /// A record's type, or None for a uuid no record has.
+    pub fn kind(&self, u: Id) -> Option<Type> {
+        self.node(u).map(|n| n.ty)
+    }
+
+    /// A record's (placed stamp, read order), the order `_chrono` sorts by.
+    pub fn place(&self, u: Id) -> (i64, u64) {
+        self.node(u).map_or((0, 0), |n| (n.ts, n.seq))
+    }
+
+    pub fn fsid(&self, u: Id) -> &str {
+        self.node(u).map_or("", |n| self.stems[n.file as usize].as_str())
+    }
+
+    /// An attachment's `parentUuid` as its record has it: before the repairs, and never its `logicalParentUuid`.
+    pub fn raw_parent(&self, u: Id) -> Option<Id> {
+        self.node(u).and_then(|n| n.raw_parent)
+    }
+
+    pub fn is_adopted(&self, b: Id) -> bool {
+        self.adopted_at(b).is_some()
+    }
+
+    /// The record an adopted boundary was spliced after.
+    pub fn adopted_at(&self, b: Id) -> Option<Id> {
+        self.adopted.iter().find(|&&(x, _)| x == b).map(|&(_, s)| s)
+    }
+
+    /// Take one record in; its uuid's `Id`, when it has one.
+    fn ingest(&mut self, r: &[(String, Value)], is_leaf: bool) -> Result<Option<Id>, Refused> {
         self.seq += 1;
         let seq = self.seq;
         let raw = match get(r, "timestamp") {
@@ -329,16 +392,24 @@ impl Graph {
                 self.splices.push(Splice { uuid: own_id, ts: own_ts, text, seq });
             }
         }
-        Ok(())
+        Ok(own_id)
     }
 
-    fn facts(&mut self, r: &[(String, Value)], ty: Option<&Value>, seq: u64, ts: i64) -> Result<Node, Refused> {
+    fn facts(
+        &mut self,
+        r: &[(String, Value)],
+        ty: Option<&Value>,
+        seq: u64,
+        ts: i64,
+    ) -> Result<Node, Refused> {
         let system = is(ty, "system");
         let ty = match ty {
             _ if is(ty, "user") => Type::User,
             _ if is(ty, "assistant") => Type::Assistant,
             _ if system && is(get(r, "subtype"), "compact_boundary") => Type::Boundary,
             _ if system && is(get(r, "subtype"), "api_error") => Type::ApiError,
+            _ if system && is(get(r, "subtype"), "model_refusal_fallback") => Type::Refusal,
+            _ if is(ty, "attachment") => Type::Attachment,
             _ => Type::Other,
         };
         let prompt = str_or_none(get(r, "promptId"), "a promptId is not a string")?.map(|s| self.id(s));
@@ -353,6 +424,7 @@ impl Graph {
             text: false,
             result_head: false,
             prompt,
+            raw_parent: None,
             episode: None,
             compact: false,
             stdout: false,
@@ -392,10 +464,10 @@ impl Graph {
                 n.sent = !truthy(get(r, "isMeta")) && !summary && !blocks.is_empty() && answers.is_empty();
                 n.answers = answers.into();
                 if prompt.is_some() && !summary {
-                    let text = blocks.text()?;
+                    let t = blocks.text()?;
                     n.episode = prompt;
-                    n.compact = names_compact(&text);
-                    n.stdout = is_stdout(&text);
+                    n.compact = text::command_name_any(&t).is_some_and(|c| text::slashed(c) == "/compact"); // its first tag
+                    n.stdout = text::local_stdout(&t).is_some();
                 }
             }
             Type::Boundary => {
@@ -414,7 +486,10 @@ impl Graph {
                 }
                 n.preserved = c.into();
             }
-            Type::ApiError | Type::Other => {}
+            Type::Attachment => {
+                n.raw_parent = str_or_none(get(r, "parentUuid"), "a parentUuid is not a string")?.map(|s| self.id(s));
+            }
+            Type::ApiError | Type::Refusal | Type::Other => {}
         }
         Ok(n)
     }
@@ -847,27 +922,4 @@ fn splice_text(r: &[(String, Value)]) -> Result<Option<String>, Refused> {
         Some(Value::Array(l)) => Ok(Some(Blocks::List(l).text()?.into_owned())),
         _ => Err(Refused("a queued prompt is neither text nor blocks")),
     }
-}
-
-/// `_names_compact(text, first=True)`: whether the first `<command-name>` tag names /compact.
-fn names_compact(text: &str) -> bool {
-    const OPEN: &str = "<command-name>";
-    let mut at = 0;
-    while let Some(i) = text[at..].find(OPEN) {
-        let body = &text[at + i + OPEN.len()..];
-        let end = body.find('<').unwrap_or(body.len());
-        if body[end..].starts_with("</command-name>") {
-            let name = pystr::strip(&body[..end]);
-            return name == "/compact" || name == "compact";
-        }
-        at += i + OPEN.len();
-    }
-    false
-}
-
-/// `LOCAL_STDOUT_RE.match(text)`.
-fn is_stdout(text: &str) -> bool {
-    pystr::skip_space(text)
-        .strip_prefix("<local-command-stdout>")
-        .is_some_and(|b| b.contains("</local-command-stdout>"))
 }

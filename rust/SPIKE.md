@@ -146,7 +146,7 @@ the small world, a short fuzz seed. Every agent brief for this spike must say so
     (romp-json matches `json.dumps` on 3,264 golden cases and 499,869 random floats).
 - S2 mapping: `rust/notes/s2-design.md`, the raw maps in `rust/notes/s2-maps.json`, the probes in
   `rust/notes/probes/`. The design changed the plan; see "Revisions from the S2 map" below.
-- Now: M2, the event model, on `romp_fix-em` (see "M2: the event model"); next is M2.2. M1 is merged (PR #15) and on. The spike itself (S7) stays where the next line left it.
+- Now: M2, the event model, on `romp_fix-em` (see "M2: the event model"); next is M2.3. M1 is merged (PR #15) and on. The spike itself (S7) stays where the next line left it.
 - Next action at the pause (kept as the record): none. The spike is PAUSED by lczh (2026-11-26, after the A Fellows access ended): "don't resume rust
   work, you can run the deciding speed measurement, and the local rust commits go to github". The Mac run is done ("The
   Mac gate run" at the end of "S6.1 results (cluster)"). By the decision rule fixed before S6, the CPU gate passes
@@ -3604,8 +3604,8 @@ refuses. So a rare shape costs time, never a wrong tree.
 | Step | What | State |
 |---|---|---|
 | M2.1 | the graph: `FileAdapter.__init__`, `_ingest`, the three repair passes, `chain_verdicts`, `_select_eclipsed_chains` | done |
-| M2.2 | authorship and the atoms: `author_of`, `_prepass`, `_emit_fold`, `_absorbed` | next |
-| M2.3 | turns and the tree: `segment_turns`, `_finalize_turn`, the idle and orphan spans, `_assemble`'s cold parse | |
+| M2.2 | authorship and the atoms: `author_of`, `_prepass`, `_emit_fold`, `_absorbed` | done |
+| M2.3 | turns and the tree: `segment_turns`, `_finalize_turn`, the idle and orphan spans, `_assemble`'s cold parse | next |
 | M2.4 | the append fold, then the kernel asking the library for a parse, behind a switch | |
 
 **What it will and will not give this Mac.** Measured on the live kernel nine hours up: 11.4% of one core, and 73% of the pusher's
@@ -3632,9 +3632,25 @@ identical output. `check_store.py --fuzz 4` (120,000 mutated lines, 800 lockstep
 
 Not wired into the kernel: the graph alone replaces nothing there. `chain_membership` reads the parse's own entry.
 
+### M2.2 the atoms
+
+`FileAdapter.atoms`, every atom compared as the text `json.dumps` writes (key order, int against float), and the carry the append
+fold will need (replays, skill loads, unresolved mail, the watermark). `dump_graph.py --atoms DIR` answers a captured set again
+from its files; the postal index is made up from the message ids in them, so some senders resolve and some do not.
+
+- *romp's own tests' graphs:* 3,847 cases, 243,110 atoms, 0 different, none refused. *Real transcripts* (the same 150): 47,453
+  atoms, 0 different, none refused.
+- *Random:* 40,000 cases on seeds s11 to s15, about 503,000 atoms, 0 different.
+- *The gap the plants found.* Of eight planted defects seven were caught at first; "keep the raw twin of a slash command" was not,
+  because no random graph typed a slash command the way the CLI records one. `World.command` does now, and all eight are caught
+  (22 to 3,101 of 8,000 cases).
+
+Speed, the same 537 MB: 0.86 s against Python's 1.65 s, reading, graph and atoms (process CPU for Python, wall for the port, which
+is one thread). Decoding each record once, rather than again for its atom, is what took it from 1.23 s.
+
 ## Log
 
-- 2026-12-22: M2 started, the event model; M2.1 (the graph) done on `romp_fix-em`, and the store's scans made 2.9 times faster.
+- 2026-12-22: M2 started, the event model; M2.1 (the graph) and M2.2 (the atoms) done on `romp_fix-em`, and the store's scans made 2.9 times faster.
 - 2026-12-22: the raw runs `rust/notes/s6-runs.json` and `rust/notes/s61-mac-runs.json` (10 MB) are kept on the branch
   `romp_fix` (commit 42ee9166d) and not on `main`; wherever this file or `measure.sbatch` names them, they are there.
 - 2026-12-21: lczh resumed the work for about two hours; M1, lazy transcript records behind a switch that is off (see "M1").

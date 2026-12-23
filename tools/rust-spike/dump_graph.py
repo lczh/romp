@@ -6,9 +6,11 @@ answers and compares.
         every graph the suite builds, its files copied to DIR, one JSON line a case in DIR/cases.jsonl
     dump_graph.py --fuzz OUT [--seed S] [--count N]     random and damaged graphs
     dump_graph.py --files OUT FILE…                     one case a transcript file (paths kept, nothing copied)
+    dump_graph.py --atoms DIR                           the cases of DIR again from their files, each with its atoms (M2.2)
 
 A case: {"files", "leaf", "override", "links", "want"}, `want` the answer (Graph::answer builds the same value) or
-{"raises": the exception's type}."""
+{"raises": the exception's type}; with atoms also "ask" (the session, whether it is SDK-backed, a postal index made up from the
+message ids in the files) and "atoms": {"atoms": every atom in order, a large one by the SHA-1 of its json.dumps, "carry"}."""
 import argparse
 import contextlib
 import hashlib
@@ -16,6 +18,7 @@ import importlib.util
 import json
 import os
 import random
+import re
 import shutil
 import sys
 from pathlib import Path
@@ -34,14 +37,63 @@ def answer(em, ad):
             "qatts": [[q["uuid"], q["ts"], q["text"], q["seq"]] for q in ad.qatts]}
 
 
-def case(em, files, leaf, override, links, base=None):
+BIG = 20000
+
+
+def ask_of(files):
+    """The parse's other inputs, made up from the files: half the message ids resolve, one in eight to an empty peer."""
+    mids = sorted({m.decode("utf-8", "replace") for f in files if os.path.isfile(f)
+                   for m in re.findall(rb"romp-msg-id:\s*([^\s\\\"<>]+)", Path(f).read_bytes())})
+    h = lambda m: hashlib.sha1(m.encode()).digest()[0]       # noqa: E731
+    return {"session": "11111111-2222-3333-4444-555555555555", "sdk": sum(map(len, map(os.path.basename, files))) % 2 == 0,
+            "postal": {m: "" if h(m) % 8 == 0 else "peer-" + m[:4] for m in mids if h(m) % 2 == 0}}
+
+
+def atoms_answer(em, ad, ask):
+    ad.sdk_human = ask["sdk"]
+    st, keep = {}, em._emit_state
+    em._emit_state = lambda: st.setdefault("st", keep())      # the carry atoms() leaves is its own local
+    try:
+        out = ad.atoms(ask["session"], ask["postal"])
+    finally:
+        em._emit_state = keep
+    st = st["st"]
+    rows = []
+    for a in out:
+        d = json.dumps(a)
+        rows.append(a if len(d) <= BIG else {"sha1": hashlib.sha1(d.encode()).hexdigest(), "uuid": a["uuid"]})
+    return {"atoms": rows,
+            "carry": {"replay": sorted(st["replay"]), "skillLoads": [[u, n] for u, n in st["skill_loads"].items()],
+                      "missRec": sorted(st["postal_miss_rec"]), "missAtt": sorted([t, h] for t, h in st["postal_miss_att"]),
+                      "maxPpt": int(st["max_ppt"]), "lastBoundary": st["last_boundary"]}}
+
+
+def case(em, files, leaf, override, links, base=None, atoms=True):
     rel = (lambda p: os.path.relpath(p, base)) if base else str
     c = {"files": [rel(f) for f in files], "leaf": rel(leaf), "override": override, "links": [[a, b] for a, b in links.items()]}
     try:
         c["want"] = answer(em, em.FileAdapter(files, leaf, leaf_override=override, resume_links=links))
     except Exception as e:                               # noqa: BLE001 - what Python raises, the port must refuse
         c["want"] = {"raises": type(e).__name__}
+        return c
+    if atoms:
+        c["ask"] = ask_of([*files, leaf])
+        try:
+            c["atoms"] = atoms_answer(em, em.FileAdapter(files, leaf, leaf_override=override, resume_links=links), c["ask"])
+        except Exception as e:                           # noqa: BLE001
+            c["atoms"] = {"raises": type(e).__name__}
     return c
+
+
+def redo(em, d):
+    d = Path(d)
+    rows = [json.loads(ln) for ln in open(d / "cases.jsonl")]
+    with open(d / "cases.jsonl.new", "w") as fh:
+        for c in rows:
+            em._JSONL_CACHE.clear()
+            at = lambda f: str(d / f)                    # noqa: E731
+            fh.write(json.dumps(case(em, [at(f) for f in c["files"]], at(c["leaf"]), c["override"], dict(c["links"]), d)) + "\n")
+    os.replace(d / "cases.jsonl.new", d / "cases.jsonl")
 
 
 # ── the capture ──────────────────────────────────────────────────────────────────────────────────────────────────────
@@ -127,15 +179,49 @@ class World:
         return self.rng.choice(have) if have else None
 
     def text(self):
-        return self.rng.choice(["go on", "", "  ", "\u001c", "do it", "caf\u00e9", "<command-name>/usage</command-name>"])
+        rng = self.rng
+        if rng.random() < .4:
+            return rng.choice(["go on", "", "  ", "\u001c", "do it", "caf\u00e9", "go  on\n", "[Request interrupted by user]"])
+        name = rng.choice(["/usage", "usage", "", " /jld ", "jld", "a<b"])
+        mid = "m-%d" % rng.randrange(12)
+        post = "<!-- romp-msg-id: %s -->" % mid + rng.choice(["", "<!-- romp-msg-kind: question -->", "\n<!--romp-msg-kind:other-->", " <!-- romp-msg-kind: delegate-->"])
+        t = rng.choice([
+            "<command-name>%s</command-name>" % name, "<command-message>x</command-message>\n<command-name>%s</command-name>" % name,
+            "<command-name>%s</command-name><command-args> a b </command-args>" % name, "%s now" % name, name, "<command-args>x</command-args>",
+            "<command-message>x</command-message><command-name>%s</command-name><skill-format>true</skill-format>" % name,
+            "<local-command-stdout>\u001b[38;5;114mgreen\u001b[39m \u001b[</local-command-stdout>", "<local-command-stderr>no</local-command-stderr>",
+            "<local-command-stdout>unclosed", "<local-command-caveat>c</local-command-caveat>",
+            "Base directory for this skill: /x\n# Skill", "S" * 16001, "[Image: a.png]", "[Image: a] b", "[Image #1]",
+            "<task-notification>done</task-notification>", "<task-notifications>", "[SYSTEM NOTIFICATION - NOT USER INPUT]\nx",
+            " <system-reminder>r</system-reminder>", "[SCHEDULED TASK - AUTOMATED FIRING OF A CONFIGURED PROMPT] go",
+            "Another Claude session sent a message: hi", "<prompt> a peer \u017fe\u017f\u017fion sent a message while you were working: hi",
+            "A peer session sent a message, hi", "<cross-session-message from=\"a\">b</cross-session-message>", "<cross-session-messages>",
+            "mail " + post, post + " then " + post.replace("m-", "m-1"), "<!-- romp-msg-id: a b -->", "<!-- romp-msg-id:x-->y -->",
+            "nudge <!-- romp-injected -->", "nudge <!--romp-auto--> <!-- romp-injected-->", "<!-- romp-auto x -->"])
+        return rng.choice([t, t, t, " \n" + t, t + " tail"])
 
     def prompt(self, **kw):
-        self.pid += 1
-        c = self.rng.choice([self.text(), [{"type": "text", "text": self.text()}], [{"type": "image"}], [{"type": "text", "text": "a"}, {"type": "text", "text": "b"}]])
+        rng = self.rng
+        self.pid += rng.random() < .8                                  # a prompt id can be shared (a command's twins)
+        for k, p, v in (("promptSource", .4, ["typed", "queued", "sdk", "system", "x", ""]), ("isMeta", .15, [True, False]),
+                        ("origin", .25, [{"kind": k, "subkind": b, "name": "n", "body": "b" * rng.choice([1, 16001])} for k in
+                                         ("human", "peer", "task-notification", "channel", "") for b in ("scheduled-trigger", "peer-send-message", None)]),
+                        ("sourceToolUseID", .1, ["t%d_0" % i for i in range(self.n)] or ["t"])):
+            if rng.random() < p:
+                kw.setdefault(k, rng.choice(v))
+        c = self.rng.choice([self.text(), self.text(), [{"type": "text", "text": self.text()}], [{"type": "image"}], [{"type": "text", "text": "a"}, {"type": "text", "text": "b"}]])
         return self.add("user", promptId="p%d" % self.pid, message={"role": "user", "content": c}, **kw)
 
     def reply(self, **kw):
-        return self.add("assistant", message={"id": "m%d" % self.n, "role": "assistant", "content": [{"type": "text", "text": self.text()}]}, **kw)
+        rng = self.rng
+        if rng.random() < .1:
+            kw.update(isApiErrorMessage=True, apiErrorStatus=rng.choice([529, "529", True, None]))
+        if rng.random() < .06:
+            self.add("system", subtype="model_refusal_fallback", content=rng.choice(["why", None]), originalModel="a", fallbackModel=rng.choice(["b", ""]),
+                     **rng.choice([{}, {"scope": "local", "apiRefusalCategory": "c"}, {"scope": None}]))
+        m = {"id": "m%d" % self.n, "role": "assistant", "content": [{"type": "text", "text": self.text()}], "stop_reason": rng.choice([None, "end_turn"]),
+             "model": "x", "usage": {"output_tokens": 3, "rate": 0.1}, "type": "message"}
+        return self.add("assistant", message=dict(rng.sample(list(m.items()), len(m))), **kw)
 
     def batch(self):
         rng, mid, calls = self.rng, "m%d" % self.n, []
@@ -146,7 +232,9 @@ class World:
             calls.append((self.add("assistant", message={"id": mid, "role": "assistant", "content": [{"type": "tool_use", "id": tid, "name": name}]}), tid))
         rng.shuffle(calls)
         for u, tid in calls[:rng.choice([k, k, rng.randrange(k + 1)])]:
-            self.add("user", parent=u, message={"role": "user", "content": [{"type": "tool_result", "tool_use_id": rng.choice([tid, tid, tid, "tx", None])}]}, sourceToolUseID=tid)
+            self.add("user", parent=u, message={"role": "user", "content": [{"type": "tool_result", "tool_use_id": rng.choice([tid, tid, tid, "tx", None])},
+                                                                         *rng.choice([[], [], [{"type": "text", "text": self.text()}]])]}, sourceToolUseID=tid,
+                     **rng.choice([{}, {"toolUseResult": {"answers": {"q": 1.5}}}, {"toolUseResult": {"file": "x"}}, {"toolUseResult": "error"}]))
             if rng.random() < .3:
                 self.add("attachment", attachment={"type": "hook"})
             if rng.random() < .15:
@@ -170,6 +258,20 @@ class World:
         if self.rng.random() < .7:
             self.prompt()
 
+    def command(self):
+        """A typed slash command: the raw prompt and its wrapper, one prompt id, either order; sometimes near misses."""
+        rng, pid = self.rng, "k%d" % self.n
+        name = rng.choice(["/usage", "/jld"])
+        raw = rng.choice([name, name + " a b", name + "x", " " + name, "go " + name, name + "\nmore"])
+        wrap = rng.choice(["<command-name>%s</command-name>", "<command-message>m</command-message><command-name>%s</command-name>",
+                           "<command-name>%s</command-name><command-args>a b</command-args>", "<command-message>%s</command-message>"])
+        said = [raw, wrap % rng.choice([name, name[1:]])]
+        rng.shuffle(said)
+        for t in said:
+            self.add("user", promptId=pid if rng.random() < .9 else "other", message={"content": rng.choice([t, [{"type": "text", "text": t}]])})
+        if rng.random() < .5:
+            self.add("user", message={"content": "<local-command-stdout>out</local-command-stdout>"})
+
     def compact(self):
         rng = self.rng
         anchor, pid, attached = self.tip, "c%d" % self.n, rng.random() < .3
@@ -179,7 +281,12 @@ class World:
                      compactMetadata=rng.choice([meta, meta, None, {}]))
         kw = {"promptId": pid} if rng.random() < .8 else {}
         if rng.random() < .9:
-            self.add("user", parent=b, move=attached, isCompactSummary=True, message={"content": "This session is being continued"}, **kw)
+            if attached and rng.random() < .4:
+                b = self.add("attachment", parent=b, attachment={"type": "hook"})
+            self.add("user", parent=b, move=attached, isCompactSummary=True, message={"content": rng.choice(["This session is being continued", "S" * 8001])}, **kw)
+        if attached and rng.random() < .6:                     # the restored tail, or the person repeating themselves
+            for r in [r for r in self.recs if r.get("type") == "user" and not r.get("isCompactSummary")][-3:]:
+                self.add("user", message=r.get("message"), **({"timestamp": r["timestamp"]} if rng.random() < .3 and r.get("timestamp") else {}))
         if attached:
             return
         if rng.random() < .2:
@@ -198,15 +305,21 @@ class World:
             self.reply()
         elif x < .65:
             self.batch()
-        elif x < .73:
+        elif x < .69:
+            self.command()
+        elif x < .75:
             self.storm()
-        elif x < .8:
+        elif x < .81:
             self.compact()
         elif x < .88 and self.recs:
             self.tip = self.some()                             # a rewind
         elif x < .92:
-            q = rng.choice(["queued words", "", [{"type": "text", "text": "listed"}], [{"type": "image"}]])
-            self.add("attachment", move=rng.random() < .5, attachment={"type": "queued_command", "prompt": q})
+            q = rng.choice(["queued words", self.text(), [{"type": "text", "text": self.text()}], [{"type": "image"}]])
+            for _ in range(rng.choice([1, 1, 2])):
+                self.add("attachment", move=rng.random() < .5, attachment={"type": "queued_command", "prompt": q, **rng.choice(
+                    [{}, {}, {"commandMode": "task-notification"}, {"origin": {"kind": "peer", "from": "z"}}])})
+                if rng.random() < .5:                          # sent earlier than it landed, or a verbatim copy
+                    self.recs[-1]["timestamp"] = rng.choice(self.recs).get("timestamp", "2026-09-21T00:00:00Z")
         elif x < .95:
             self.tip = None                                    # a /clear
         else:
@@ -288,6 +401,7 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--fuzz"); ap.add_argument("--seed", default="0"); ap.add_argument("--count", type=int, default=2000)
     ap.add_argument("--files", nargs="+")
+    ap.add_argument("--atoms", metavar="DIR")
     a = ap.parse_args()
     os.environ["ROMP_RECORD_STORE"] = "off"
     sys.path.insert(0, str(ROOT / "kernel"))
@@ -304,8 +418,11 @@ def main():
             for f in a.files[1:]:
                 em._JSONL_CACHE.clear()
                 fh.write(json.dumps(case(em, [os.path.abspath(f)], os.path.abspath(f), None, {})) + "\n")
+    elif a.atoms:
+        with contextlib.redirect_stderr(open(os.devnull, "w")):
+            redo(em, a.atoms)
     else:
-        ap.error("one of --fuzz, --files")
+        ap.error("one of --fuzz, --files, --atoms")
 
 
 if __name__ == "__main__":
