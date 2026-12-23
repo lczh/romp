@@ -2,11 +2,12 @@
 //! `synthesize_orphans`, `synthesize_idle`, `segment_turns`, `_finalize_turn`. No assembly entry, no restored document, no
 //! tail-first window: those roads answer as the whole parse does, and stay Python's.
 //!
-//! The tree is `parse_session`'s dict, keys in Python's insertion order.
+//! `Tree::to_value` is `parse_session`'s dict, keys in Python's insertion order. The work is `live::Live`'s, which a cold parse
+//! runs once from nothing.
 
-use crate::atoms::{self, Ask, Plant as AtomPlant};
 use crate::author::Postal;
-use crate::graph::{Graph, Input};
+use crate::graph::stem;
+use crate::live::Live;
 use crate::pytime::parse_z;
 use crate::rec::{Blocks, Rec, get, is, str_or_none, truthy};
 use crate::Refused;
@@ -16,8 +17,11 @@ use romp_views::fxhash::FxSet;
 use romp_views::pystr::strip;
 use romp_views::record::Num;
 use romp_views::sha1;
+use std::cell::OnceCell;
 use std::cmp::Ordering;
+use std::io::BufRead;
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 
 /// A deliberate defect, planted by the comparison to show it would catch one.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -64,9 +68,11 @@ pub struct Parse<'a> {
 }
 
 /// An atom with what the grouping asks of it.
-#[derive(Clone)]
-struct Atom {
-    rec: Rec, // without `_seq`
+pub struct Atom {
+    /// The dict, without `_seq`.
+    pub rec: Rec,
+    /// `_text_hash8`, once a turn's id asks.
+    hash: OnceCell<String>,
     t: Num,
     end: Option<Num>,
     seq: Num,
@@ -81,13 +87,52 @@ struct Atom {
     stops: bool,
 }
 
-struct Turn {
+/// A turn, its atoms shared with whoever made them.
+pub struct Turn {
+    pub id: String,
     /// The trigger's uuid, for a turn an opener started.
-    trigger: Option<Value>,
-    atoms: Vec<usize>,
-    t: Num,
-    end: Num,
-    ended: bool,
+    pub trigger: Option<Value>,
+    pub atoms: Vec<Rc<Atom>>,
+    pub t: Num,
+    pub end: Num,
+    pub ended: bool,
+}
+
+/// `parse_session`'s answer.
+pub struct Tree {
+    pub rompuuid: String,
+    pub name: String,
+    pub dir: String,
+    pub color: String,
+    pub leaf_fsid: String,
+    pub turns: Vec<Turn>,
+    pub landed: Vec<Rc<str>>,
+    pub skill_loads: Value,
+}
+
+impl Tree {
+    pub fn to_value(&self) -> Value {
+        let turns = self.turns.iter().map(|t| {
+            object(vec![
+                ("id", s(&t.id)),
+                ("trigger", t.trigger.as_ref().map_or(Value::Null, |u| object(vec![("uuid", u.clone())]))),
+                ("t", value(t.t)),
+                ("end", value(t.end)),
+                ("ended", Value::Bool(t.ended)),
+                ("atoms", Value::Array(t.atoms.iter().map(|a| Value::Object(a.rec.clone())).collect())),
+            ])
+        });
+        object(vec![
+            ("rompUuid", s(&self.rompuuid)),
+            ("name", s(&self.name)),
+            ("dir", s(&self.dir)),
+            ("color", s(&self.color)),
+            ("leafFsid", s(&self.leaf_fsid)),
+            ("turns", Value::Array(turns.collect())),
+            ("landedTextUuids", Value::Array(self.landed.iter().map(|u| s(u)).collect())),
+            ("skillLoads", self.skill_loads.clone()),
+        ])
+    }
 }
 
 fn num(v: Option<&Value>) -> Option<Num> {
@@ -113,6 +158,12 @@ fn late(t: Num) -> Num {
     }
 }
 
+/// A states row's time. One past 2**62 is refused: `int()` of it, or 10**12 more, would not fit where Python's still does.
+fn row_time(v: Option<&Value>) -> Result<Num, Refused> {
+    let t = num(v).ok_or(Refused("a state row's time is not a number"))?;
+    if t.as_f64().abs() < 4.6e18 { Ok(t) } else { Err(Refused("a state row's time is out of range")) }
+}
+
 /// `int(t)`.
 fn whole(t: Num) -> i64 {
     match t {
@@ -121,12 +172,13 @@ fn whole(t: Num) -> i64 {
     }
 }
 
-fn text(rec: &Rec) -> Result<std::borrow::Cow<'_, str>, Refused> {
+pub(crate) fn text(rec: &Rec) -> Result<std::borrow::Cow<'_, str>, Refused> {
     Blocks::of(get(rec, "message")).text()
 }
 
 impl Atom {
-    fn new(v: Value) -> Result<Atom, Refused> {
+    /// From the dict `atoms()` gives, `_seq` and all.
+    pub fn new(v: Value) -> Result<Atom, Refused> {
         let Value::Object(mut rec) = v else { return Err(Refused("an atom is not an object")) };
         let at = rec.iter().position(|(k, _)| k == "_seq").expect("every atom has a place");
         let seq = num(Some(&rec.remove(at).1)).expect("a place is a number");
@@ -154,8 +206,20 @@ impl Atom {
             command: truthy(get(&rec, "command")),
             interrupt: user && text(&rec)?.starts_with("[Request interrupted by user"),
             stops: is(stop, "end_turn") || is(stop, "stop_sequence"),
+            hash: OnceCell::new(),
             rec,
         })
+    }
+
+    fn hash8(&self) -> Result<&str, Refused> {
+        if self.hash.get().is_none() {
+            let _ = self.hash.set(sha1::hex(text(&self.rec)?.as_bytes())[..8].to_string());
+        }
+        Ok(self.hash.get().expect("just set"))
+    }
+
+    pub fn t(&self) -> Num {
+        self.t
     }
 
     fn stop(&self) -> Num {
@@ -168,24 +232,30 @@ fn first_by(it: impl Iterator<Item = Num>, want: Ordering) -> Option<Num> {
     it.reduce(|a, b| if b.py_cmp(a) == want { b } else { a })
 }
 
-/// `segment_turns`, turns by their atoms' places in `atoms`, without the ids.
-fn segment(atoms: &[Atom], plant: Option<Plant>) -> Vec<Turn> {
-    let mut order: Vec<usize> = (0..atoms.len()).collect();
-    order.sort_by(|&a, &b| atoms[a].t.py_cmp(atoms[b].t).then_with(|| atoms[a].seq.py_cmp(atoms[b].seq)));
+/// `segment_turns`, without the ids.
+pub(crate) fn segment(atoms: &[Rc<Atom>], plant: Option<Plant>) -> Vec<Turn> {
+    let mut order: Vec<&Rc<Atom>> = atoms.iter().collect();
+    order.sort_by(|a, b| a.t.py_cmp(b.t).then_with(|| a.seq.py_cmp(b.seq)));
     let mut turns: Vec<Turn> = Vec::new();
     let mut ended = false;
-    let open = |i: usize, trigger: Option<Value>| Turn { trigger, atoms: vec![i], t: Num::Int(0), end: Num::Int(0), ended: false };
-    for i in order {
-        let a = &atoms[i];
+    let open = |a: &Rc<Atom>, trigger: Option<Value>| Turn {
+        id: String::new(),
+        trigger,
+        atoms: vec![a.clone()],
+        t: a.t,
+        end: a.t,
+        ended: false,
+    };
+    for a in order {
         if a.boundary && plant != Some(Plant::BoundaryJoins) {
-            turns.push(open(i, None));
+            turns.push(open(a, None));
             ended = true;
             continue;
         }
         match turns.last_mut() {
-            Some(cur) if !(a.opener && ended) => cur.atoms.push(i),
+            Some(cur) if !(a.opener && ended) => cur.atoms.push(a.clone()),
             _ => {
-                turns.push(open(i, a.opener.then(|| get(&a.rec, "uuid").cloned().unwrap_or(Value::Null))));
+                turns.push(open(a, a.opener.then(|| get(&a.rec, "uuid").cloned().unwrap_or(Value::Null))));
                 ended = false;
             }
         }
@@ -197,14 +267,11 @@ fn segment(atoms: &[Atom], plant: Option<Plant>) -> Vec<Turn> {
         }
     }
     for turn in &mut turns {
-        let at = |i: usize| &atoms[turn.atoms[i]];
-        let all = || turn.atoms.iter().map(|&i| &atoms[i]);
-        turn.t = at(0).t;
-        turn.end = first_by(all().map(Atom::stop), Ordering::Greater).expect("a turn holds an atom");
+        let (first, all) = (&turn.atoms[0], || turn.atoms.iter());
+        turn.end = first_by(all().map(|a| a.stop()), Ordering::Greater).expect("a turn holds an atom");
         let last = all().rfind(|a| a.assistant);
-        let worked = last.is_some();
         turn.ended = last.is_some_and(|a| a.stops)
-            || (!worked && (at(0).command || at(0).boundary))
+            || (last.is_none() && (first.command || first.boundary))
             || (plant != Some(Plant::InterruptOpen)
                 && all().rfind(|a| !a.command && !a.idle).is_some_and(|a| a.interrupt));
     }
@@ -212,21 +279,36 @@ fn segment(atoms: &[Atom], plant: Option<Plant>) -> Vec<Turn> {
     turns
 }
 
+/// `_turn_id` for each turn.
+pub(crate) fn name_turns(turns: &mut [Turn], rompuuid: &str) -> Result<(), Refused> {
+    for t in turns {
+        let named = match &t.trigger {
+            Some(u) => t.atoms.iter().find(|a| get(&a.rec, "uuid").unwrap_or(&Value::Null) == u),
+            None => t.atoms.first(),
+        };
+        t.id = format!("{rompuuid}:{}:{}", t.t.percent_d(), named.expect("a turn holds its trigger").hash8()?);
+    }
+    Ok(())
+}
+
 /// `synthesize_idle`.
-fn idle(p: &Parse, atoms: &[Atom], sid: &Value) -> Result<Vec<Atom>, Refused> {
+pub(crate) fn idle(p: &Parse, atoms: &[Rc<Atom>], sid: &Value) -> Result<Vec<Rc<Atom>>, Refused> {
+    if p.now.is_some_and(|n| !n.as_f64().is_finite()) {
+        return Err(Refused("the time now is not finite"));
+    }
     let mut rows: Vec<(Num, bool)> = Vec::new();
     for r in p.states {
         let Value::Object(r) = r else { continue };
         match get(r, "t") {
             None | Some(Value::Null) => {}
             t => {
-                let t = num(t).ok_or(Refused("a state row's time is not a number"))?;
+                let t = row_time(t)?;
                 rows.push((t, is(get(r, "state"), "idle") || is(get(r, "state"), "waiting")));
             }
         }
     }
     let (Some(lo), Some(hi)) =
-        (first_by(atoms.iter().map(|a| a.t), Ordering::Less), first_by(atoms.iter().map(Atom::stop), Ordering::Greater))
+        (first_by(atoms.iter().map(|a| a.t), Ordering::Less), first_by(atoms.iter().map(|a| a.stop()), Ordering::Greater))
     else {
         return Ok(Vec::new());
     };
@@ -238,14 +320,14 @@ fn idle(p: &Parse, atoms: &[Atom], sid: &Value) -> Result<Vec<Atom>, Refused> {
         if !rest || !start.py_lt(end) || limit.py_lt(start) || (start.py_lt(lo) && p.plant != Some(Plant::IdleBefore)) {
             continue;
         }
-        out.push(Atom::new(object(vec![
+        out.push(Rc::new(Atom::new(object(vec![
             ("type", s("idle")),
             ("uuid", Value::Null),
             ("session_id", sid.clone()),
             ("t", value(start)),
             ("end", value(end)),
             ("_seq", value(late(start))),
-        ]))?);
+        ]))?));
     }
     Ok(out)
 }
@@ -259,16 +341,25 @@ fn object(f: Vec<(&str, Value)>) -> Value {
 }
 
 /// `_file_head_t`: the stamp of a file's first uuid-bearing record, read by `\n` lines, a last one without its newline included.
-fn head_t(path: &str) -> Result<Option<i64>, Refused> {
-    let Ok(body) = std::fs::read(path) else { return Ok(None) };
-    for line in body.split(|&b| b == b'\n') {
-        let line = trim(line);
+pub(crate) fn head_t(path: &str) -> Result<Option<i64>, Refused> {
+    let Ok(file) = std::fs::File::open(path) else { return Ok(None) };
+    let mut file = std::io::BufReader::new(file);
+    let mut held = Vec::new();
+    loop {
+        held.clear();
+        match file.read_until(b'\n', &mut held) {
+            Err(_) | Ok(0) => return Ok(None),
+            Ok(_) => {}
+        }
+        let line = trim(&held);
         if line.is_empty() {
             continue;
         }
         let r = match decode(line) {
             Ok(Value::Object(r)) => r,
-            Ok(_) | Err(DecodeError::Syntax(_)) => continue,
+            Ok(_) => continue,
+            Err(DecodeError::Syntax(_)) if line.iter().filter(|b| matches!(b, b'[' | b'{')).count() < 9000 => continue,
+            Err(DecodeError::Syntax(_)) => return Err(Refused("nesting too deep")), // Python may raise RecursionError here
             Err(e) => return Err(Refused(e.reason())),
         };
         if truthy(get(&r, "uuid")) {
@@ -279,7 +370,6 @@ fn head_t(path: &str) -> Result<Option<i64>, Refused> {
             };
         }
     }
-    Ok(None)
 }
 
 /// `bytes.strip()`.
@@ -299,7 +389,13 @@ fn trim(mut l: &[u8]) -> &[u8] {
 }
 
 /// `synthesize_orphans` over `_orphan_rows_from`'s rows: replies that streamed and that the transcript never kept.
-fn orphans(p: &Parse, files: &[String], atoms: &[Atom], landed: &FxSet<&str>, sid: &Value) -> Result<Vec<Atom>, Refused> {
+pub(crate) fn orphans(
+    p: &Parse,
+    heads: &mut dyn FnMut() -> Result<Option<i64>, Refused>,
+    atoms: &[Rc<Atom>],
+    landed: &dyn Fn(&str) -> bool,
+    sid: &Value,
+) -> Result<Vec<Rc<Atom>>, Refused> {
     struct Marker<'a> {
         t: Num,
         text: &'a str,
@@ -313,7 +409,7 @@ fn orphans(p: &Parse, files: &[String], atoms: &[Atom], landed: &FxSet<&str>, si
         any = true;
         let t = match get(r, "t") {
             v if !truthy(v) => continue,
-            v => num(v).ok_or(Refused("a state row's time is not a number"))?,
+            v => row_time(v)?,
         };
         let text = str_or_none(get(o, "text"), "a salvaged reply's text is not a string")?.map_or("", strip);
         let uuid = str_or_none(get(o, "uuid"), "a salvaged reply's uuid is not a string")?.unwrap_or("");
@@ -322,15 +418,8 @@ fn orphans(p: &Parse, files: &[String], atoms: &[Atom], landed: &FxSet<&str>, si
     if !any {
         return Ok(Vec::new());
     }
-    // no marker from before the conversation began: the earliest head, when every file has one
-    let mut floor: Option<i64> = None;
-    for (i, f) in files.iter().enumerate() {
-        let Some(t) = head_t(f)? else {
-            floor = None;
-            break;
-        };
-        floor = Some(if i == 0 { t } else { floor.expect("set by the first").min(t) });
-    }
+    // no marker from before the conversation began (`_conversation_floor`)
+    let floor = heads()?;
     if let Some(f) = floor {
         marks.retain(|m| !m.t.py_lt(Num::Int(f)));
     }
@@ -338,16 +427,18 @@ fn orphans(p: &Parse, files: &[String], atoms: &[Atom], landed: &FxSet<&str>, si
         return Ok(Vec::new());
     }
     let mut seen: FxSet<&str> = FxSet::default();
-    let mut kept: Vec<Option<String>> = Vec::with_capacity(atoms.len()); // an assistant atom's text, by its place
+    let mut kept = Vec::new(); // the assistant texts
     for a in atoms {
         let t = text(&a.rec)?;
         if let Some(Value::Str(u)) = get(&a.rec, "uuid").filter(|_| !t.is_empty()) {
             seen.insert(u);
         }
-        kept.push((a.assistant && !t.is_empty()).then(|| t.into_owned()));
+        if a.assistant && !t.is_empty() {
+            kept.push(t);
+        }
     }
     let either = |a: &str, b: &str| a.starts_with(b) || b.starts_with(a);
-    let mut turns: Option<(Vec<Atom>, Vec<Turn>)> = None;
+    let mut turns: Option<Vec<Turn>> = None;
     let mut made: Vec<(i64, &str)> = Vec::new();
     let mut out = Vec::new();
     for m in &marks {
@@ -355,20 +446,19 @@ fn orphans(p: &Parse, files: &[String], atoms: &[Atom], landed: &FxSet<&str>, si
         if m.text.is_empty() || m.text.starts_with("API Error:") || m.text == "(no content)" {
             continue;
         }
-        if !m.uuid.is_empty() && (landed.contains(m.uuid) || seen.contains(m.uuid)) {
+        if !m.uuid.is_empty() && (landed(m.uuid) || seen.contains(m.uuid)) {
             continue;
         }
-        if kept.iter().flatten().any(|k| either(m.text, k)) || made.iter().any(|(_, k)| either(m.text, k)) {
+        if kept.iter().any(|k| either(m.text, k)) || made.iter().any(|(_, k)| either(m.text, k)) {
             if p.plant == Some(Plant::MatchFar) {
                 continue;
             }
             if turns.is_none() {
                 let mut all = atoms.to_vec();
                 all.extend(idle(p, atoms, sid)?);
-                let tu = segment(&all, None);
-                turns = Some((all, tu));
+                turns = Some(segment(&all, None));
             }
-            let (_, tu) = turns.as_ref().expect("just made");
+            let tu = turns.as_ref().expect("just made");
             // the turn holding the first atom at or after the marker, and the one on each side
             let j = tu.iter().position(|x| {
                 let end = if x.end.truthy() { x.end } else { x.t };
@@ -377,17 +467,18 @@ fn orphans(p: &Parse, files: &[String], atoms: &[Atom], landed: &FxSet<&str>, si
             let j = j.unwrap_or(tu.len() - 1);
             let near = j.saturating_sub(1)..tu.len().min(j + 2);
             let turn_at = |t: i64| tu.partition_point(|x| !Num::Int(t).py_lt(x.t)).saturating_sub(1);
-            if made.iter().any(|&(mt, k)| near.contains(&turn_at(mt)) && either(m.text, k))
-                || tu[near].iter().flat_map(|x| &x.atoms).any(|&i| {
-                    kept.get(i).and_then(Option::as_ref).is_some_and(|k| either(m.text, k))
-                })
-            {
+            let mut same = made.iter().any(|&(mt, k)| near.contains(&turn_at(mt)) && either(m.text, k));
+            for a in tu[near].iter().flat_map(|x| &x.atoms).filter(|a| a.assistant) {
+                let k = text(&a.rec)?;
+                same |= !k.is_empty() && either(m.text, &k);
+            }
+            if same {
                 continue;
             }
         }
         let uuid = if m.uuid.is_empty() { format!("orphan:{t}") } else { m.uuid.to_string() };
         let block = object(vec![("type", s("text")), ("text", s(m.text))]);
-        out.push(Atom::new(object(vec![
+        out.push(Rc::new(Atom::new(object(vec![
             ("type", s("assistant")),
             ("uuid", Value::Str(uuid)),
             ("session_id", sid.clone()),
@@ -400,7 +491,7 @@ fn orphans(p: &Parse, files: &[String], atoms: &[Atom], landed: &FxSet<&str>, si
                 object(vec![("role", s("assistant")), ("content", Value::Array(vec![block])), ("stop_reason", s("end_turn"))]),
             ),
             ("_seq", value(late(Num::Int(t)))),
-        ]))?);
+        ]))?));
         if !m.uuid.is_empty() {
             seen.insert(m.uuid);
         }
@@ -410,7 +501,7 @@ fn orphans(p: &Parse, files: &[String], atoms: &[Atom], landed: &FxSet<&str>, si
 }
 
 /// `resume_fork_links(srows)`.
-fn resume_links(states: &[Value]) -> Result<Vec<(String, String)>, Refused> {
+pub(crate) fn resume_links(states: &[Value]) -> Result<Vec<(String, String)>, Refused> {
     let mut out: Vec<(String, String)> = Vec::new();
     for r in states {
         let Value::Object(r) = r else { return Err(Refused("a state row is not an object")) };
@@ -426,25 +517,37 @@ fn resume_links(states: &[Value]) -> Result<Vec<(String, String)>, Refused> {
 }
 
 /// `_lineage_closure`.
-fn closure(leaf: &str, files: &[String], links: &[(String, String)]) -> Vec<String> {
-    let stem = |f: &str| Path::new(f).file_stem().map(|x| x.to_string_lossy().into_owned()).unwrap_or_default();
+pub(crate) fn closure(leaf: &str, files: &[String], links: &[(String, String)]) -> Result<Vec<String>, Refused> {
     let mut out = files.to_vec();
     let mut have: Vec<String> = files.iter().map(|f| stem(f)).collect();
     let mut at = stem(leaf);
     for _ in 0..16 {
         let Some((_, from)) = links.iter().find(|(to, _)| *to == at) else { break };
         at = from.clone();
+        if at.contains(['/', '\0']) || at.len() > 200 {
+            return Err(Refused("a resume row's session is no file name")); // Path.with_name or the stat raises
+        }
         let f: PathBuf = Path::new(leaf).with_file_name(format!("{at}.jsonl"));
         if !have.contains(&at) && f.exists() {
             out.push(f.to_string_lossy().into_owned());
             have.push(at.clone());
         }
     }
-    out
+    Ok(out)
+}
+
+/// `str(Path(leaf).parent)`: repeated slashes and `.` parts dropped.
+pub(crate) fn parent_dir(leaf: &str) -> Result<String, Refused> {
+    if leaf.starts_with("//") {
+        return Err(Refused("a path that begins with two slashes")); // POSIX keeps them apart, and so does Python
+    }
+    let parts = Path::new(leaf).parent().into_iter().flat_map(Path::components);
+    let dir: PathBuf = parts.filter(|c| *c != std::path::Component::CurDir).collect();
+    Ok(if dir.as_os_str().is_empty() { ".".into() } else { dir.to_string_lossy().into_owned() })
 }
 
 /// `_load_postal_index(rows)`.
-fn postal_index(rows: &[Value]) -> Result<Postal, Refused> {
+pub fn postal_index(rows: &[Value]) -> Result<Postal, Refused> {
     let mut out = Postal::new();
     for r in rows {
         let Value::Object(r) = r else { continue };
@@ -457,67 +560,29 @@ fn postal_index(rows: &[Value]) -> Result<Postal, Refused> {
 }
 
 /// `parse_session` by its whole road.
-pub fn parse(store: &mut Store, p: &Parse) -> Result<Value, Refused> {
-    let leaf = Path::new(p.leaf);
-    let leaf_stem = leaf.file_stem().map(|x| x.to_string_lossy().into_owned()).unwrap_or_default();
-    let rompuuid = p.rompuuid.unwrap_or(&leaf_stem);
-    let links = resume_links(p.states)?;
-    let own = [p.leaf.to_string()];
-    let files = closure(p.leaf, p.files.unwrap_or(&own), &links);
-    let mut records = Vec::new();
-    let input = Input { files: &files, leaf: p.leaf, leaf_override: p.leaf_override, resume_links: &links };
-    let g = Graph::read(store, &input, None, Some(&mut records))?;
-    let postal = postal_index(p.postal)?;
-    let sid = s(rompuuid);
-    let ask = Ask { session: sid.clone(), sdk_human: p.sdk_human, postal: &postal };
-    let (made, carry) = atoms::atoms(&g, records, &ask, None::<AtomPlant>)?;
-    let mut atoms = made.into_iter().map(Atom::new).collect::<Result<Vec<_>, _>>()?;
-    let mut landed: Vec<&str> = g.landed_text().map(|u| g.name(u)).collect();
-    landed.sort_unstable();
-    let on_disk: FxSet<&str> = landed.iter().copied().collect();
-    let mut lost = orphans(p, &files, &atoms, &on_disk, &sid)?;
-    // a pending cut: no salvaged reply from after the cut record
-    if let Some(u) = p.leaf_override.filter(|o| !o.is_empty()).and_then(|o| g.lookup(o)).filter(|&u| g.kind(u).is_some()) {
-        let cut = g.place(u).0;
-        if cut != 0 {
-            lost.retain(|a| !Num::Int(cut).py_lt(a.t));
+pub fn parse(store: &mut Store, p: &Parse) -> Result<Tree, Refused> {
+    Live::default().update(store, p, &postal_index(p.postal)?, 1)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn paths_as_pathlib_reads_them() {
+        for (leaf, dir) in [("/w//a/./s.jsonl", "/w/a"), ("s.jsonl", "."), ("./x/s.jsonl", "x"), ("/s.jsonl", "/"), ("/w/../s.jsonl", "/w/..")] {
+            assert_eq!(parent_dir(leaf).unwrap(), dir, "{leaf}");
+        }
+        assert!(parent_dir("//w/s.jsonl").is_err());
+        for (name, st) in [("a/s0.jsonl", "s0"), ("s0.", "s0."), (".hid", ".hid"), ("a.b.c", "a.b"), ("plain", "plain")] {
+            assert_eq!(stem(name), st, "{name}");
         }
     }
-    atoms.extend(lost);
-    let rest = idle(p, &atoms, &sid)?;
-    atoms.extend(rest);
-    let mut turns = Vec::new();
-    let made = segment(&atoms, p.plant);
-    let mut atoms: Vec<Option<Atom>> = atoms.into_iter().map(Some).collect();
-    for t in made {
-        let own: Vec<Atom> = t.atoms.iter().map(|&i| atoms[i].take().expect("one turn an atom")).collect();
-        let named = match &t.trigger {
-            Some(u) => own.iter().find(|a| get(&a.rec, "uuid").unwrap_or(&Value::Null) == u),
-            None => own.first(),
-        };
-        let hash = &sha1::hex(named.map(|a| text(&a.rec)).transpose()?.unwrap_or_default().as_bytes())[..8];
-        turns.push(object(vec![
-            ("id", Value::Str(format!("{rompuuid}:{}:{hash}", t.t.percent_d()))),
-            ("trigger", t.trigger.map_or(Value::Null, |u| object(vec![("uuid", u)]))),
-            ("t", value(t.t)),
-            ("end", value(t.end)),
-            ("ended", Value::Bool(t.ended)),
-            ("atoms", Value::Array(own.into_iter().map(|a| Value::Object(a.rec)).collect())),
-        ]));
+
+    #[test]
+    fn a_time_past_the_range_is_refused() {
+        assert!(row_time(Some(&Value::Float(1e20))).is_err());
+        assert!(row_time(Some(&Value::Int(i64::MAX))).is_err());
+        assert_eq!(row_time(Some(&Value::Float(5.5))), Ok(Num::Float(5.5)));
     }
-    let dir = p.dir.map(str::to_string);
-    let dir = dir.unwrap_or_else(|| match leaf.parent().map(|d| d.to_string_lossy().into_owned()) {
-        Some(d) if !d.is_empty() => d,
-        _ => ".".to_string(),
-    });
-    Ok(object(vec![
-        ("rompUuid", sid),
-        ("name", s(p.name.filter(|n| !n.is_empty()).unwrap_or(rompuuid))),
-        ("dir", Value::Str(dir)),
-        ("color", s(p.color)),
-        ("leafFsid", Value::Str(leaf_stem.clone())),
-        ("turns", Value::Array(turns)),
-        ("landedTextUuids", Value::Array(landed.into_iter().map(s).collect())),
-        ("skillLoads", carry.skill_loads(&g)),
-    ]))
 }

@@ -10,11 +10,15 @@
 //! `Refused` with the reason, and the caller asks Python; a refusal is never a guess and never silent. Where Python would
 //! raise, this refuses too, so Python gets to raise.
 //!
-//! Not ported: the assembly checkpoint's seed (a restored tail's pre-cut facts) and the append fold.
+//! - `live` (M2.4): the tree kept up to date as its files grow, equal to a cold parse after every step.
+//!
+//! Not ported: the assembly checkpoint's seed (a restored tail's pre-cut facts), and `_asm_fold` with its gates: `live` answers
+//! the same question another way.
 
 pub mod atoms;
 pub mod author;
 pub mod graph;
+pub mod live;
 pub mod pytime;
 pub mod rec;
 pub mod text;

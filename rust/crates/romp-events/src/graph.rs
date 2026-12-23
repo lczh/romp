@@ -94,7 +94,7 @@ struct Node {
     /// Its first block is a tool_result.
     result_head: bool,
     prompt: Option<Id>,
-    /// An attachment's own `parentUuid`.
+    /// The record's own `parentUuid`, never its `logicalParentUuid`.
     raw_parent: Option<Id>,
     /// The episode it joins (`_compact_episode_pid`), whether its first tag names /compact, whether it is a stdout record.
     episode: Option<Id>,
@@ -141,6 +141,8 @@ pub struct Graph {
     /// By `Id`: the record, if one was read, and its parent.
     nodes: Vec<Option<Node>>,
     parent: Vec<Option<Id>>,
+    /// `_pristine_parent` and `_pristine_leaf`: both before the repairs.
+    pristine: (Vec<Option<Id>>, Option<Id>),
     order: Vec<Id>,
     stems: Vec<String>,
     leaf: Option<Id>,
@@ -170,8 +172,20 @@ pub struct Input<'a> {
     pub resume_links: &'a [(String, String)],
 }
 
-fn stem(p: &str) -> String {
-    Path::new(p).file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default()
+/// The order files are read in: the leaf last, so its trailing uuid is where the walk starts. With whether each is the leaf
+/// (another file of the leaf's name is left out for it).
+pub fn read_order<'a>(files: &'a [String], leaf: &'a str) -> impl Iterator<Item = (&'a str, bool)> {
+    let leaf_stem = stem(leaf);
+    files.iter().map(String::as_str).filter(move |f| stem(f) != leaf_stem).map(|f| (f, false)).chain([(leaf, true)])
+}
+
+pub fn stem(p: &str) -> String {
+    // `Path(p).stem`: a name that ends in its only later dot keeps it, where Rust's file_stem drops it
+    let name = Path::new(p).file_name().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+    match name.rfind('.') {
+        Some(i) if i > 0 && i + 1 < name.len() => name[..i].to_string(),
+        _ => name,
+    }
 }
 
 impl Graph {
@@ -186,10 +200,27 @@ impl Graph {
         plant: Option<Plant>,
         mut records: Option<&mut Vec<Rec>>,
     ) -> Result<Graph, Refused> {
-        let mut g = Graph {
+        let mut g = Graph::empty(plant);
+        for (f, is_leaf) in read_order(input.files, input.leaf) {
+            store.read(Path::new(f));
+            g.open_file(f);
+            g.take(store, f, 0, is_leaf, &mut |_, u, r, _| {
+                if let Some(keep) = records.as_deref_mut() {
+                    keep.resize_with(keep.len().max(u as usize + 1), Vec::new);
+                    keep[u as usize] = r; // a repeated uuid's last record stands
+                }
+            })?;
+        }
+        g.settle(input.resume_links, input.leaf_override);
+        Ok(g)
+    }
+
+    pub fn empty(plant: Option<Plant>) -> Graph {
+        Graph {
             names: Names::default(),
             nodes: Vec::new(),
             parent: Vec::new(),
+            pristine: (Vec::new(), None),
             order: Vec::new(),
             stems: Vec::new(),
             leaf: None,
@@ -206,39 +237,56 @@ impl Graph {
             dangling: FxSet::default(),
             adopted: Vec::new(),
             plant,
-        };
-        let leaf_stem = stem(input.leaf);
-        // the leaf is read last, so its trailing uuid is where the walk starts
-        let files = input.files.iter().map(String::as_str).filter(|f| stem(f) != leaf_stem).chain([input.leaf]);
-        for f in files {
-            let s = stem(f);
-            let is_leaf = s == leaf_stem;
-            g.stems.push(s);
-            store.read(Path::new(f));
-            if let Some(e) = store.get(Path::new(f)) {
-                for line in e.lines() {
-                    let r = line.decode().map_err(|e| Refused(e.reason()))?;
-                    let Value::Object(r) = r else { return Err(Refused("a record is not an object")) };
-                    if let Some(u) = g.ingest(&r, is_leaf)? {
-                        if let Some(keep) = records.as_deref_mut() {
-                            keep.resize_with(keep.len().max(u as usize + 1), Vec::new);
-                            keep[u as usize] = r; // a repeated uuid's last record stands
-                        }
-                    }
+        }
+    }
+
+    /// The records taken next are `path`'s.
+    pub fn open_file(&mut self, path: &str) {
+        self.stems.push(stem(path));
+    }
+
+    /// Take in `path`'s records from number `from` on, as the store holds them, giving `each` a uuid-bearing record: the
+    /// graph, its `Id`, itself, and its (record number, whether its uuid was already known).
+    pub fn take(
+        &mut self,
+        store: &Store,
+        path: &str,
+        from: usize,
+        is_leaf: bool,
+        each: &mut dyn FnMut(&mut Graph, Id, Rec, (usize, bool)),
+    ) -> Result<(), Refused> {
+        if let Some(e) = store.get(Path::new(path)) {
+            for i in from..e.records() {
+                let r = e.line(i).decode().map_err(|e| Refused(e.reason()))?;
+                let Value::Object(r) = r else { return Err(Refused("a record is not an object")) };
+                if let Some((u, known)) = self.ingest(&r, is_leaf)? {
+                    each(self, u, r, (i, known));
                 }
             }
-            let (nodes, dangling) = (&g.nodes, &mut g.dangling);
-            dangling.retain(|&u| nodes[u as usize].is_none()); // a target that landed later in the read
         }
-        if let Some(&u) = input.leaf_override.filter(|o| !o.is_empty()).and_then(|o| g.names.ids.get(o)) {
-            if g.nodes[u as usize].is_some() {
-                g.leaf = Some(u);
+        let (nodes, dangling) = (&self.nodes, &mut self.dangling);
+        dangling.retain(|&u| nodes[u as usize].is_none()); // a target that landed later in the read
+        Ok(())
+    }
+
+    /// The records are in: keep the links as the records say them, then repair.
+    pub fn settle(&mut self, resume_links: &[(String, String)], leaf_override: Option<&str>) {
+        self.pristine = (self.parent.clone(), self.leaf);
+        if let Some(&u) = leaf_override.filter(|o| !o.is_empty()).and_then(|o| self.names.ids.get(o)) {
+            if self.nodes[u as usize].is_some() {
+                self.leaf = Some(u);
             }
         }
-        g.repair_compaction_stitches();
-        g.stitch_resume_forks(input.resume_links);
-        g.adopt_detached_compactions();
-        Ok(g)
+        self.repair_compaction_stitches();
+        self.stitch_resume_forks(resume_links);
+        self.adopt_detached_compactions();
+    }
+
+    /// Undo the repairs, to take more records in.
+    pub fn reopen(&mut self) {
+        self.parent.clone_from(&self.pristine.0);
+        self.leaf = self.pristine.1;
+        self.adopted.clear();
     }
 
     fn id(&mut self, s: &str) -> Id {
@@ -252,6 +300,10 @@ impl Graph {
 
     pub fn name(&self, u: Id) -> &str {
         &self.names.of[u as usize]
+    }
+
+    pub fn name_rc(&self, u: Id) -> Rc<str> {
+        self.names.of[u as usize].clone()
     }
 
     fn node(&self, u: Id) -> Option<&Node> {
@@ -282,6 +334,11 @@ impl Graph {
         self.node(u).map(|n| n.ty)
     }
 
+    /// A record's `promptId`.
+    pub fn prompt(&self, u: Id) -> Option<Id> {
+        self.node(u).and_then(|n| n.prompt)
+    }
+
     /// A record's (placed stamp, read order), the order `_chrono` sorts by.
     pub fn place(&self, u: Id) -> (i64, u64) {
         self.node(u).map_or((0, 0), |n| (n.ts, n.seq))
@@ -291,7 +348,7 @@ impl Graph {
         self.node(u).map_or("", |n| self.stems[n.file as usize].as_str())
     }
 
-    /// An attachment's `parentUuid` as its record has it: before the repairs, and never its `logicalParentUuid`.
+    /// A record's `parentUuid` as it says it: before the repairs, and never its `logicalParentUuid`.
     pub fn raw_parent(&self, u: Id) -> Option<Id> {
         self.node(u).and_then(|n| n.raw_parent)
     }
@@ -310,8 +367,8 @@ impl Graph {
         self.adopted.iter().find(|&&(x, _)| x == b).map(|&(_, s)| s)
     }
 
-    /// Take one record in; its uuid's `Id`, when it has one.
-    fn ingest(&mut self, r: &[(String, Value)], is_leaf: bool) -> Result<Option<Id>, Refused> {
+    /// Take one record in; its uuid's `Id`, when it has one, and whether that uuid had a record already.
+    fn ingest(&mut self, r: &[(String, Value)], is_leaf: bool) -> Result<Option<(Id, bool)>, Refused> {
         self.seq += 1;
         let seq = self.seq;
         let raw = match get(r, "timestamp") {
@@ -324,6 +381,7 @@ impl Graph {
         let attachment = is(ty, "attachment");
         let mut own_ts = raw;
         let mut own_id = None;
+        let mut repeated = false;
         if let Some(uuid) = uuid {
             let u = self.id(uuid);
             own_id = Some(u);
@@ -337,7 +395,8 @@ impl Graph {
                 self.witnesses.push((seq, ts));
             }
             // `parentUuid or logicalParentUuid`: the second whatever it is, an empty string included
-            let p = match str_or_none(get(r, "parentUuid"), "a parentUuid is not a string")? {
+            let own_parent = str_or_none(get(r, "parentUuid"), "a parentUuid is not a string")?;
+            let p = match own_parent {
                 Some(p) => Some(p),
                 None => match get(r, "logicalParentUuid") {
                     None | Some(Value::Null) => None,
@@ -345,9 +404,12 @@ impl Graph {
                     _ => return Err(Refused("a logicalParentUuid is not a string")),
                 },
             };
-            let p = p.map(|p| self.id(p)).filter(|&p| p != u);
-            let node = self.facts(r, ty, seq, ts)?;
+            let p = p.map(|p| self.id(p));
+            let mut node = self.facts(r, ty, seq, ts)?;
+            node.raw_parent = own_parent.and(p);
+            let p = p.filter(|&p| p != u);
             let known = self.nodes[u as usize].replace(node).is_some();
+            repeated = known;
             if known && self.plant == Some(Plant::RepeatMoves) {
                 self.order.retain(|&x| x != u);
             }
@@ -397,7 +459,7 @@ impl Graph {
                 self.splices.push(Splice { uuid: own_id, ts: own_ts, text, seq });
             }
         }
-        Ok(own_id)
+        Ok(own_id.map(|u| (u, repeated)))
     }
 
     fn facts(
@@ -491,10 +553,7 @@ impl Graph {
                 }
                 n.preserved = c.into();
             }
-            Type::Attachment => {
-                n.raw_parent = str_or_none(get(r, "parentUuid"), "a parentUuid is not a string")?.map(|s| self.id(s));
-            }
-            Type::ApiError | Type::Refusal | Type::Other => {}
+            Type::Attachment | Type::ApiError | Type::Refusal | Type::Other => {}
         }
         Ok(n)
     }

@@ -1,0 +1,292 @@
+//! M2.4: a session's tree kept up to date as its files grow. `update` answers what a cold parse of the files as they stand would;
+//! a cold parse is the first update from nothing.
+//!
+//! Python's append fold (`_asm_fold`) carries the emit state forward and needs some twenty gates to know when that is sound. Here
+//! nothing is carried that could go stale. The records already read are kept as the facts the passes ask of them, and every pass
+//! over the whole graph runs again on each update: links repaired from the links as written, verdicts, the pre-pass, the turns.
+//! They read no text, so they are cheap. What is dear, decoding a record and building its atom, is kept under a `Key` naming all
+//! the atom depends on beside its record, and is done again only when the key changed.
+//!
+//! It starts over when that is not enough to be sure: a file other than the leaf moved, the leaf was not merely appended to (the
+//! store's generation says so), a uuid was written twice, the file set or the session changed, or anything was refused.
+
+use crate::atoms::{Ask, Emit, Facts, Made, Th, kept_order, splice_key};
+use crate::author::Postal;
+use crate::graph::{Graph, Id, read_order, stem};
+use crate::rec::Rec;
+use crate::tree::{Atom, Parse, Tree, closure, head_t, idle, name_turns, orphans, parent_dir, resume_links, segment};
+use crate::Refused;
+use romp_json::Value;
+use romp_transcript::Store;
+use romp_views::fxhash::FxMap;
+use romp_views::record::Num;
+use std::path::Path;
+use std::rc::Rc;
+
+/// A deliberate defect, planted by the comparison to show it would catch one.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Plant {
+    /// An atom stands whatever its key says.
+    KeepAtoms,
+    /// The repairs of the last update are not undone before the next.
+    KeepRepairs,
+    /// A repeated uuid does not start over.
+    IgnoreRepeat,
+}
+
+impl Plant {
+    pub fn parse(s: &str) -> Option<Plant> {
+        Some(match s {
+            "keep-atoms" => Plant::KeepAtoms,
+            "keep-repairs" => Plant::KeepRepairs,
+            "ignore-repeat" => Plant::IgnoreRepeat,
+            _ => return None,
+        })
+    }
+}
+
+/// A file as last read: its path, whether it is the leaf, its generation and record count (None: no such file).
+type Seen = (String, bool, Option<(u64, usize)>);
+
+#[derive(Default)]
+pub struct Live {
+    pub plant: Option<Plant>,
+    /// What the atoms are built for: the session's id and whether it is SDK-backed.
+    whose: Option<(String, bool)>,
+    files: Vec<Seen>,
+    links: Vec<(String, String)>,
+    cut: Option<String>,
+    g: Option<Graph>,
+    /// By `Id`: the facts, the (file, record number) and the atom.
+    facts: Vec<Facts>,
+    source: Vec<(u32, u32)>,
+    made: Vec<Option<Made<Rc<Atom>>>>,
+    /// By splice: its dedup key, and its atom under a postal version.
+    ways: Vec<Option<(i64, Th)>>,
+    spliced: Vec<Option<(u64, Rc<Atom>)>>,
+    /// The transcript's own atoms, the texts that landed and the skill loads, as of `postal`.
+    atoms: Vec<Rc<Atom>>,
+    landed: Vec<Rc<str>>,
+    skill_loads: Option<Value>,
+    postal: u64,
+    pub stats: Stats,
+}
+
+/// What the updates did, since the start.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Stats {
+    pub updates: u64,
+    /// From nothing: the first, and each time over.
+    pub cold: u64,
+    pub atoms_made: u64,
+}
+
+impl Live {
+    fn start_over(&mut self) {
+        *self = Live { plant: self.plant, stats: self.stats, ..Live::default() };
+    }
+
+    /// The tree of the files as they stand. `postal` is the index and `version` a number that changes whenever it does.
+    pub fn update(&mut self, store: &mut Store, p: &Parse, postal: &Postal, version: u64) -> Result<Tree, Refused> {
+        self.stats.updates += 1;
+        let out = self.step(store, p, postal, version);
+        if out.is_err() {
+            self.start_over();
+        }
+        out
+    }
+
+    fn step(&mut self, store: &mut Store, p: &Parse, postal: &Postal, version: u64) -> Result<Tree, Refused> {
+        let leaf_stem = stem(p.leaf);
+        let rompuuid = p.rompuuid.unwrap_or(&leaf_stem).to_string();
+        let links = resume_links(p.states)?;
+        let own = [p.leaf.to_string()];
+        let files = closure(p.leaf, p.files.unwrap_or(&own), &links)?;
+        let now: Vec<Seen> = read_order(&files, p.leaf)
+            .map(|(f, leaf)| {
+                store.read(Path::new(f));
+                (f.to_string(), leaf, store.get(Path::new(f)).map(|e| (e.generation(), e.records())))
+            })
+            .collect();
+        let whose = Some((rompuuid.clone(), p.sdk_human));
+        if self.whose != whose || !self.only_grew(&now) {
+            self.start_over();
+        }
+        self.whose = whose;
+        let mut fresh: FxMap<Id, Rec> = FxMap::default();
+        let grew = self.g.is_none() || self.files != now;
+        let cut = p.leaf_override.filter(|c| !c.is_empty());
+        if grew || self.links != links || self.cut.as_deref() != cut {
+            if !self.take(store, &now, &mut fresh)? {
+                self.start_over();
+                self.whose = Some((rompuuid.clone(), p.sdk_human));
+                fresh.clear();
+                self.take(store, &now, &mut fresh)?;
+            }
+            self.files = now;
+            self.g.as_mut().expect("taken").settle(&links, cut);
+            self.links = links;
+            self.cut = cut.map(str::to_string);
+            self.build(store, p, postal, version, &mut fresh)?;
+        } else if self.postal != version {
+            self.build(store, p, postal, version, &mut fresh)?;
+        }
+        self.finish(p, &files, rompuuid, leaf_stem)
+    }
+
+    /// Whether the files are the ones last read, all but the leaf untouched and the leaf at most appended to.
+    fn only_grew(&self, now: &[Seen]) -> bool {
+        self.files.len() == now.len()
+            && self.files.iter().zip(now).all(|(a, b)| {
+                a.0 == b.0
+                    && match (a.2, b.2) {
+                        (Some((g, n)), Some((h, m))) => g == h && (n == m || (a.1 && n < m)),
+                        (a, b) => a == b,
+                    }
+            })
+    }
+
+    /// Take in the records not yet read, leaving them in `fresh`. False: a uuid came a second time, after the first update.
+    fn take(&mut self, store: &Store, now: &[Seen], fresh: &mut FxMap<Id, Rec>) -> Result<bool, Refused> {
+        let cold = self.g.is_none();
+        self.stats.cold += u64::from(cold);
+        let g = self.g.get_or_insert_with(|| Graph::empty(None));
+        if !cold && self.plant != Some(Plant::KeepRepairs) {
+            g.reopen();
+        }
+        let (facts, source, made) = (&mut self.facts, &mut self.source, &mut self.made);
+        let (mut again, mut bad) = (false, None);
+        for (k, (f, leaf, read)) in now.iter().enumerate() {
+            let from = if cold { 0 } else { self.files[k].2.map_or(0, |(_, n)| n) };
+            if cold {
+                g.open_file(f);
+            }
+            if from == read.map_or(0, |(_, n)| n) {
+                continue;
+            }
+            g.take(store, f, from, *leaf, &mut |g, u, r, (line, known)| {
+                again |= known;
+                facts.resize_with(g.names(), Facts::default);
+                source.resize(g.names(), (0, 0));
+                made.resize_with(g.names(), || None);
+                match Facts::of(g, u, &r) {
+                    Ok(x) => facts[u as usize] = x,
+                    Err(e) => bad = Some(e),
+                }
+                source[u as usize] = (k as u32, line as u32);
+                fresh.insert(u, r); // a repeated uuid's last record stands
+            })?;
+        }
+        facts.resize_with(g.names(), Facts::default);
+        made.resize_with(g.names(), || None);
+        source.resize(g.names(), (0, 0));
+        match bad {
+            Some(e) => Err(e),
+            None => Ok(cold || !again || self.plant == Some(Plant::IgnoreRepeat)),
+        }
+    }
+
+    /// The transcript's own atoms, each made only if its key changed.
+    fn build(&mut self, store: &Store, p: &Parse, postal: &Postal, version: u64, fresh: &mut FxMap<Id, Rec>) -> Result<(), Refused> {
+        let g = self.g.as_ref().expect("taken");
+        let (order, kept) = kept_order(g);
+        let ask = Ask { session: Value::Str(self.whose.as_ref().expect("set").0.clone()), sdk_human: p.sdk_human, postal };
+        let mut e = Emit::new(g, &ask, &self.facts, None);
+        e.prepass(&order);
+        let (files, source) = (&self.files, &self.source);
+        let reread = |u: Id| -> Result<Rec, Refused> {
+            let (f, line) = source[u as usize];
+            let e = store.get(Path::new(&files[f as usize].0)).ok_or(Refused("a file left the store"))?;
+            match e.line(line as usize).decode() {
+                Ok(Value::Object(r)) => Ok(r),
+                _ => Err(Refused("a record no longer decodes")),
+            }
+        };
+        // the splices first: they read their records, which the atoms below move out of `fresh`
+        self.ways.extend(g.splices[self.ways.len()..].iter().map(splice_key));
+        self.spliced.resize_with(self.ways.len(), || None);
+        let mut spliced = Vec::new();
+        for i in e.landed(&self.ways, &kept) {
+            let q = &g.splices[i];
+            let v = if q.text.contains("romp-msg-") { version } else { 0 };
+            if self.spliced[i].as_ref().is_none_or(|(at, _)| *at != v) {
+                let held;
+                let r: &Rec = match q.uuid {
+                    None => &Vec::new(),
+                    Some(u) => match fresh.get(&u) {
+                        Some(r) => r,
+                        None => {
+                            held = reread(u)?;
+                            &held
+                        }
+                    },
+                };
+                self.spliced[i] = Some((v, Rc::new(Atom::new(e.absorbed(q, r).0)?)));
+                self.stats.atoms_made += 1;
+            }
+            spliced.push(self.spliced[i].as_ref().expect("just made").1.clone());
+        }
+        self.atoms.clear();
+        for &u in &order {
+            let key = e.key(u, version);
+            let slot = &mut self.made[u as usize];
+            let stands = |m: &Made<_>| m.key == key || self.plant == Some(Plant::KeepAtoms);
+            if !slot.as_ref().is_some_and(stands) {
+                let mut r = match fresh.remove(&u) {
+                    Some(r) => r,
+                    None => reread(u)?,
+                };
+                let (atom, done) = e.emit(u, &mut r)?;
+                self.stats.atoms_made += u64::from(atom.is_some());
+                *slot = Some(Made { key, atom: atom.map(Atom::new).transpose()?.map(Rc::new), done });
+            }
+            self.atoms.extend(slot.as_ref().and_then(|m| m.atom.clone()));
+        }
+        self.atoms.extend(spliced);
+        self.skill_loads = Some(e.st.skill_loads(g));
+        self.landed = g.landed_text().map(|u| g.name_rc(u)).collect();
+        self.landed.sort_unstable();
+        self.postal = version;
+        Ok(())
+    }
+
+    /// The salvaged replies, the idle spans and the turns, over the transcript's atoms.
+    fn finish(&self, p: &Parse, files: &[String], rompuuid: String, leaf_fsid: String) -> Result<Tree, Refused> {
+        let g = self.g.as_ref().expect("taken");
+        let sid = Value::Str(rompuuid.clone());
+        let mut heads = || -> Result<Option<i64>, Refused> {
+            let mut floor: Option<i64> = None;
+            for f in files {
+                let Some(t) = head_t(f)? else { return Ok(None) };
+                floor = Some(floor.map_or(t, |x| x.min(t)));
+            }
+            Ok(floor)
+        };
+        let landed = |u: &str| self.landed.binary_search_by(|x| (**x).cmp(u)).is_ok();
+        let mut lost = orphans(p, &mut heads, &self.atoms, &landed, &sid)?;
+        // a pending cut: no salvaged reply from after the cut record
+        if let Some(u) = self.cut.as_deref().and_then(|o| g.lookup(o)).filter(|&u| g.kind(u).is_some()) {
+            let cut = g.place(u).0;
+            if cut != 0 {
+                lost.retain(|a| !Num::Int(cut).py_lt(a.t()));
+            }
+        }
+        let mut atoms = self.atoms.clone();
+        atoms.extend(lost);
+        let rest = idle(p, &atoms, &sid)?;
+        atoms.extend(rest);
+        let mut turns = segment(&atoms, p.plant);
+        name_turns(&mut turns, &rompuuid)?;
+        let dir = p.dir.map_or_else(|| parent_dir(p.leaf), |d| Ok(d.to_string()))?;
+        Ok(Tree {
+            name: p.name.filter(|n| !n.is_empty()).unwrap_or(&rompuuid).to_string(),
+            rompuuid,
+            dir,
+            color: p.color.to_string(),
+            leaf_fsid,
+            turns,
+            landed: self.landed.clone(),
+            skill_loads: self.skill_loads.clone().expect("built"),
+        })
+    }
+}
