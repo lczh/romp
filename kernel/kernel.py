@@ -11658,6 +11658,10 @@ _LAST_AUTO_CONVERGE = [0.0]   # when THIS process last fired an auto converge �
 #                               window, T240). _last_deploy_restart_t reads the LANDED deploy restarts from the
 #                               restart-cuts ledger, which survives the restart it spaces.
 _MAIN_DRIFT = ["", ""]                 # [origin sha a notice fired for, checkout sha one fired for]
+_CLICKED_CONVERGE = {"state": "", "why": "", "slots": ("", "")}   # the last converge a clicked Update started, for the banner that
+#                                        waits on it (_converge_clicked): "running"; "restarting" (the new boot ends the wait);
+#                                        "inplace" (done, nothing restarts); "failed" with `why`. `slots` is _MAIN_DRIFT as clicked
+_MAIN_UPDATE_WHY = [""]                # _run_main_update's last refusal, in the words its notice carries
 
 
 def _origin_main_sha():
@@ -12388,7 +12392,8 @@ def _main_drift_check():
         if not kind:
             return
     if kind == "restart" and target == _REBUILT_FOR[0]:
-        return                                        # already converged in place (UI-only rebuild)
+        _MAIN_DRIFT[0] = _MAIN_DRIFT[1] = ""          # already converged in place: nothing is on offer. The slots stood here
+        return                                        #  before 2026-12-23, so every page load offered the served build again
     if kind == "restart" and not _kernel_code_changed(running, target):
         # NO-KERNEL-CODE drift (the user 2026-08-23, widened T216): the checkout moved but nothing
         # the running process executes changed — converge in place, in EVERY mode and with no
@@ -12397,6 +12402,7 @@ def _main_drift_check():
         # is ADVISORY here (audit + the bus arm): the skip VERDICT itself came from
         # _kernel_code_changed, which fails toward restarting on any error.
         if _in_place_converge(target):
+            _MAIN_DRIFT[0] = _MAIN_DRIFT[1] = ""
             _CONVERGE_CRASH_T[0] = 0.0                # a converge that ran and succeeded clears the crash hold on this
             #                                           road too (the follow-up review's second round: it returned with
             #                                           the stamp standing, and a later converge waited out a cool-down)
@@ -12566,6 +12572,7 @@ def _run_main_update(kind, immediate=True, manager_port=_PORT_FROM_ENV, target="
             if r is not None:
                 said = (r.stderr or r.stdout or "").strip()[-120:]
                 why += (" (git: %s)" % said) if said else (" (git exited %d)" % r.returncode)
+            _MAIN_UPDATE_WHY[0] = why
             _sync_notice("main moved at %s, but %s." % (remote, why), ok=False)
             _MAIN_DRIFT[0] = ""                   # every refusal re-arms: the notice re-fires once cured
         try:
@@ -12632,6 +12639,7 @@ def _run_main_update(kind, immediate=True, manager_port=_PORT_FROM_ENV, target="
         #                            sha — two reads raced a moving checkout and latched a target
         #                            the verdict never examined (T216 review)
         if not _kernel_code_changed(_kernel_sha(reask=True), pulled) and _in_place_converge(pulled):
+            _MAIN_DRIFT[0] = _MAIN_DRIFT[1] = ""          # served from here on: no page load may offer it again
             _CONVERGE_CRASH_T[0] = 0.0                    # an in-place converge is a success too: the crash hold clears
             #                                               (the follow-up review: a stale stamp held a later converge
             #                                               for up to a cool-down after a success that bypassed the gate)
@@ -12668,10 +12676,29 @@ def _run_main_update(kind, immediate=True, manager_port=_PORT_FROM_ENV, target="
         if resp.status >= 400:
             raise RuntimeError("the manager answered HTTP %d" % resp.status)
     except Exception as e:
+        _MAIN_UPDATE_WHY[0] = "romp is updated on disk, but the restart request failed (%s); run romp refresh" % e
         _sync_notice("romp is updated on disk but the restart request failed (%s) — "
                      "restart it yourself: romp refresh" % e, ok=False)
         return False
     return True
+
+
+def _converge_clicked(kind, target, manager_port):
+    """A clicked Update's converge, on its own thread, with its end recorded for the banner (/update-check). The banner waits for
+    the next boot, and two ends bring none: a converge in place, when the commits hold no kernel code, and a refusal.
+    Both used to leave "romp is updating" up for good (the user 2026-12-23: a Rust-only update)."""
+    _MAIN_UPDATE_WHY[0] = ""
+    state, why = "failed", ""
+    try:
+        if _run_main_update(kind, True, manager_port=manager_port, target=target):
+            state = "inplace" if _REBUILT_FOR[0] and _sha_same(_REBUILT_FOR[0], _checkout_sha()) else "restarting"
+        else:
+            why = _MAIN_UPDATE_WHY[0] or "the Log has the reason"
+    except Exception as e:
+        why = "the update crashed (%s)" % e
+        sys.stderr.write("romp-kernel: a clicked update crashed: %s\n" % traceback.format_exc())
+    finally:
+        _CLICKED_CONVERGE.update(state=state, why=why)
 
 
 def _update_check_loop():
@@ -88083,6 +88110,8 @@ _UPD_JS = (
     "if(!waiting)return;"
     "if(d.boot&&bootNow&&d.boot!==bootNow){location.reload();return;}"
     "if(d.failed){waiting=false;go.hidden=false;go.disabled=false;show('The update did not finish: '+d.failed);return;}"
+    # converged with no restart (no kernel code in it): no new boot will come, and the click asked for this build
+    "if(d.inplace){location.reload();return;}"
     # the kernel words the step by case (`romp refresh` exits 1 with no manager, where `romp up` is
     # the step; review find, 2026-09-08); the fallback is the manager case, for an older kernel
     "if(d.updated){waiting=false;show('romp updated to '+d.updated+' on disk'+(d.why?', but '+d.why:'')"
@@ -90862,6 +90891,9 @@ class Handler(BaseHTTPRequestHandler):
                             updated = str(rep.get("tag") or "")
                             why = str(rep.get("why") or "")     # why the new code is not running yet
                             hint = _update_restart_hint(rep)    # the step that runs it, worded for the case
+                clicked = "" if _UPDATE_STATE[0] else _CLICKED_CONVERGE["state"]
+                if clicked == "failed":
+                    failed = failed or _CLICKED_CONVERGE["why"]
                 # a DISMISSED identifier never re-derives an offer on a page load (the user
                 # 2026-08-31: the per-page-load re-offer was a notice-spam compounder)
                 dis = _dismissed_updates()
@@ -90872,7 +90904,9 @@ class Handler(BaseHTTPRequestHandler):
                     "cur": _kernel_ver() or "",
                     "tag": ("" if _UPDATE_AVAIL[0] in dis else _UPDATE_AVAIL[0]),
                     "mode": _update_mode(),
-                    "state": _UPDATE_STATE[0], "failed": failed, "updated": updated, "why": why, "hint": hint,
+                    "state": _UPDATE_STATE[0] or ("running" if clicked == "running" else ""),
+                    "failed": failed, "updated": updated, "why": why, "hint": hint,
+                    "inplace": clicked == "inplace",   # a clicked converge is served with no restart: a waiting page reloads now
                     # the pending MAIN-DRIFT offer (2026-08-15): a page loaded after the push can
                     # re-derive it, and a stale page can revalidate before acting
                     "drift": (("pull" if _MAIN_DRIFT[0] else "restart") if dsha else ""),
@@ -91279,6 +91313,7 @@ class Handler(BaseHTTPRequestHandler):
                 tag = _UPDATE_AVAIL[0]
                 if tag:
                     if _UPDATE_STATE[0] != "running":
+                        _CLICKED_CONVERGE.update(state="", why="")   # an older converge's end is not this update's
                         _audit_restart_request("self-update", tag=tag, addr=str(self.client_address[0]))
                         if not _run_update(tag) and _UPDATE_STATE[0] != "running":
                             # nothing launched (the spawn failed; the Log has the reason) and nothing
@@ -91293,15 +91328,20 @@ class Handler(BaseHTTPRequestHandler):
                 # ONE snapshot of what the kernel found: the kind and the commit it advertised come
                 # from the same read, so a slot emptied meanwhile (a refusal re-arming, a sync
                 # landing) can never pair a "pull" with an empty target — an unbound move
+                if _CLICKED_CONVERGE["state"] == "running":        # a second click, or a second window's: one converge, one wait
+                    return self._send(200, json.dumps({"ok": True, "state": "converging"}), "application/json")
                 d0, d1 = _MAIN_DRIFT[0], _MAIN_DRIFT[1]
+                if not (d0 or d1) and _CLICKED_CONVERGE["state"] == "failed":
+                    d0, d1 = _CLICKED_CONVERGE["slots"]            # a refusal empties its slot; the banner's button tries it again
                 kind = "pull" if d0 else ("restart" if d1 else "")
                 if kind:
                     _audit_restart_request("main-converge", tag=d0 or d1,
                                            addr=str(self.client_address[0]))
                     # same ack-time port resolution as /restart: the daemon thread's env read could
                     # otherwise land after this response, on a value the caller has already restored
-                    threading.Thread(target=_run_main_update, args=(kind, True),
-                                     kwargs={"manager_port": os.environ.get("ROMP_MANAGER_PORT"),
+                    _CLICKED_CONVERGE.update(state="running", why="", slots=(d0, d1))   # before the ack: the banner polls after it
+                    threading.Thread(target=_converge_clicked,
+                                     kwargs={"kind": kind, "manager_port": os.environ.get("ROMP_MANAGER_PORT"),
                                              "target": d0 or d1},
                                      daemon=True).start()
                     _send_to_app("shell", {"type": "updateAvail", "state": "running", "boot": _BOOT_ID})
