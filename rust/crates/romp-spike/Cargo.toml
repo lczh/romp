@@ -12,3 +12,4 @@ serde_json.workspace = true
 romp-json.workspace = true
 romp-transcript.workspace = true
 romp-views.workspace = true
+romp-events.workspace = true

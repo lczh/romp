@@ -33,6 +33,31 @@ static T: [[u32; 256]; 8] = tables();
 
 /// `zlib.crc32(data, crc)`: the running CRC-32 of everything before `data` (0 to start) extended over `data`.
 pub fn update(crc: u32, data: &[u8]) -> u32 {
+    #[cfg(target_arch = "aarch64")]
+    if std::arch::is_aarch64_feature_detected!("crc") {
+        // SAFETY: the processor has the instructions, checked just above.
+        return unsafe { hardware(crc, data) };
+    }
+    table(crc, data)
+}
+
+/// The same with ARM's CRC-32 instructions, which use this polynomial.
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "crc")]
+fn hardware(crc: u32, data: &[u8]) -> u32 {
+    use std::arch::aarch64::{__crc32b, __crc32d};
+    let mut c = !crc;
+    let mut chunks = data.chunks_exact(8);
+    for w in &mut chunks {
+        c = __crc32d(c, u64::from_le_bytes(w.try_into().expect("eight bytes")));
+    }
+    for &b in chunks.remainder() {
+        c = __crc32b(c, b);
+    }
+    !c
+}
+
+fn table(crc: u32, data: &[u8]) -> u32 {
     let mut c = !crc;
     let mut chunks = data.chunks_exact(8);
     for w in &mut chunks {
@@ -54,7 +79,7 @@ pub fn update(crc: u32, data: &[u8]) -> u32 {
 
 #[cfg(test)]
 mod tests {
-    use super::update;
+    use super::{table, update};
 
     #[test]
     fn matches_zlib() {
@@ -73,6 +98,16 @@ mod tests {
         let whole = update(0, data);
         for cut in 0..=data.len() {
             assert_eq!(update(update(0, &data[..cut]), &data[cut..]), whole, "cut at {cut}");
+        }
+    }
+
+    #[test]
+    fn the_table_and_the_instructions_agree() {
+        let data: Vec<u8> = (0..4099u32).map(|i| (i.wrapping_mul(2_654_435_761) >> 24) as u8).collect();
+        for n in (0..40).chain([255, 1024, 4099]) {
+            for from in 0..9.min(n + 1) {
+                assert_eq!(update(7, &data[from..n]), table(7, &data[from..n]));
+            }
         }
     }
 }

@@ -9,6 +9,7 @@
 //! Not ported here: the checkpoint's tail entries (base > 0) and their restore, the LRU count cap and the byte budget,
 //! the quiescent drop, fold cursors, the read stripes, and Python's byte counters by caller.
 
+mod bytes;
 pub mod canon;
 pub mod crc32;
 pub mod decode;
