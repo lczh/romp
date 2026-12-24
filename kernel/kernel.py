@@ -1484,7 +1484,9 @@ class _PerfStats:
         #                                                published one, unkeyed, published (THE SHARED LIVENESS SNAPSHOT, 2026-10-23)
         memos["ghostDropped"] = dict(_GHOST_DROPPED, restamped=dict(_GHOST_DROPPED["restamped"]))   # the spawned-at ghost
         #   floor's drops: bgTasks and agents (cumulative, once per build), and what a RE-STAMP dropped (2026-09-14)
-        memos["quietPace"] = {"paceS": _quiet_pace(), "rests": _QUIET["rests"], "streak": _QUIET["streak"]}   # STATE/quiet-pace
+        memos["quietPace"] = {"paceS": _quiet_pace(), "rests": _QUIET["rests"], "streak": _QUIET["streak"],
+                              "stood": _BOARD["stood"], "pushes": _BOARD["full"], "tabStood": _BOARD["tabStood"], "late": _BOARD["late"],
+                              "tabLate": dict(_BOARD["tabLate"])}   # STATE/quiet-pace
         memos["convergeDeclined"] = _CONVERGE_DECLINED[0]   # converges that asked no restart because this kernel was leaving
         memos["sessionsListing"] = {k: (dict(v) if isinstance(v, dict) else v) for k, v in _SESSIONS_LISTING.items()   # the
                                     if k in ("built", "threadsBuilt", "claimsBuilt", "served", "byFsidServed", "requestBuilt",   # cycle's
@@ -73076,7 +73078,13 @@ def _push(targets, connect=False, live_map=None, only=None):
                         _prov_rows.append(_provisional_row(s["sid"], s.get("name", ""), _light))
                     continue
                 try:
-                    sig = _chat_build_sig(s, _tm, now, live_map=live_map)
+                    _held = _built_chat.get(s["sid"])
+                    if _held is not None and _tab_stands(s["sid"], connect):
+                        sig = _held[0]                   # THE STANDING BOARD: nothing of this tab moved since its last full check
+                        _BOARD["tabStood"] += 1
+                    else:
+                        sig = _chat_build_sig(s, _tm, now, live_map=live_map)
+                        _tab_checked(s["sid"], _held is not None and _held[0] == sig, _held[0] if _held is not None else None, sig)
                     _chat_sig_ok(s["sid"])               # a signature that was taken ends its fault episode
                 except Exception as e:
                     _chat_sig_fault(s, e)                # once per fault episode: stderr and a bell row
@@ -81461,6 +81469,92 @@ def _job_stage(name, thunk):
                 _jobs_gate_close(_gate, (time.monotonic() - _t) if _wall is None else _wall, _cpu, _raised)
 
 
+# THE STANDING BOARD (2026-12-24). With a page open a push re-reads every tab's thirty-odd inputs, the feed's and the timeline's
+# keys, and the sessions listing its own: some 45 ms, twice a second, and 97 cycles in 100 are the backstop's, with no event behind
+# them. While STATE/quiet-pace is on, a backstop cycle takes the board's PRINT first (_board_print: what moves when a session does
+# anything, from memory and a stat or two each), and when it is the print of the last push, which sent and wrote nothing, the push
+# and the listing are not made again. When only some sessions moved, the others' tabs keep the signature their last full check gave
+# (_tab_stands). An event's cycle always checks everything, and no answer stands longer than BOARD_STAND_S, so what can show later,
+# by at most that, is what neither an event nor the print announces (a git branch, a CLAUDE.md, a task file of a silent agent).
+BOARD_STAND_S = 3.0
+BOARD_TOUCH_S = 2.0                                # after a page's word every cycle checks everything for this long
+_BOARD = {"print": None, "at": 0.0, "standing": False, "stood": 0, "full": 0,   # the last push that changed nothing: its print and when it was made
+          "tabStood": 0, "late": 0, "tabLate": {}}           # …and what the floor found under a print that had not moved: pushes that
+#                                                              sent something, and tabs by the signature component the print missed
+_TAB_CHECKED = {}                                  # sid -> (when its signature was last taken in full, its part of the print, the shared part)
+_BOARD_DIRS = ("names", "sdk", "goals", "goals-archive", "archive", "overrides", "gone", "working", "notices", "captions", "narration",
+               "codex")                            # stores written by a rename into them: the directory's stamp moves with any entry
+_BOARD_FILES = ("cleared.jsonl", "session-flags.json", "notify-cards.json", "kernel-downtime.jsonl", "watched-tabs", "colormap",
+                "retry-paused.json", "retry-suppressed.json", "auto-nudge.json", "timeline/messages.jsonl", "tags.json", "view-order.json")
+
+
+def _stamp(path):
+    try:
+        st = os.stat(path)
+        return (st.st_mtime_ns, st.st_size, st.st_ino)
+    except OSError:
+        return None
+
+
+def _board_print(live_map):
+    """{"": what every tab shares, sid: that session's own part}. Compared by value; None when any part cannot be read, which never
+    stands."""
+    try:
+        root = str(jd.STATE)
+        with _clients_lock:
+            pages = tuple((id(c), c.get("app"), c.get("active"), bool(c.get("alive", True)), bool(c.get("ready"))) for c in _clients)
+        out = {"": (tuple(_stamp(os.path.join(root, d)) for d in _BOARD_DIRS), tuple(_stamp(os.path.join(root, f)) for f in _BOARD_FILES),
+                    pages, _judge_gen[0], _views_dirty[0], len(_downtime), tuple(sorted(live_map)))}
+        for s in _chat_tab_sessions(int(time.time()), live_map):
+            sid = str(s["sid"])
+            fsid = os.path.basename(s["path"]).rsplit(".", 1)[0]
+            out[sid] = (_chat_row_sig(live_map.get(sid)), _stamp(s["path"]),
+                        tuple(_stamp(os.path.join(root, "states", k + ".jsonl")) for k in dict.fromkeys((fsid, str(s.get("anchor") or ""))) if k),
+                        _stamp(os.path.join(root, "episodes", sid + ".jsonl")), _stamp(os.path.join(root, "overrides", sid + ".jsonl")),
+                        Sessions.live_rev(sid), tuple(tuple(o) for o in (_pending_ops.get(sid) or ())), _node_anchor_rev.get(sid, 0),
+                        nar.narration_rev(jd.STATE, sid), sid in _interrupt_clicked, sid in _compact_clicked)
+        return out
+    except Exception:
+        return None
+
+
+def _board_open(live_map):
+    """The print for a cycle that may lean on it: None (check everything) with the pace off, on an event's cycle, or while a page is
+    being used."""
+    if _QUIET["woke"] or time.monotonic() - _QUIET["touched"] < BOARD_TOUCH_S or not _quiet_pace():
+        return None
+    return _board_print(live_map)
+
+
+def _board_stands(pr):
+    return pr is not None and pr == _BOARD["print"] and time.monotonic() - _BOARD["at"] < BOARD_STAND_S
+
+
+def _tab_stands(sid, connect):
+    """Whether the tab's cached signature may be read without taking it again: checked in full a moment ago, under the same shared
+    part and the same part of its own."""
+    pr = getattr(_live_scope, "board_print", None)
+    if pr is None or connect:
+        return False
+    seen = _TAB_CHECKED.get(sid)
+    return seen is not None and time.monotonic() - seen[0] < BOARD_STAND_S and seen[1] == pr.get(sid) and seen[1] is not None \
+        and seen[2] == pr[""]
+
+
+def _tab_checked(sid, held, old=None, new=None):
+    """The tab's signature was taken in full just now: `held` when it is the cached build's. When it is not, and the print says
+    nothing moved, the components that did are counted (`old`, `new`: the two signatures): what the print does not see."""
+    pr = getattr(_live_scope, "board_print", None)
+    seen = _TAB_CHECKED.get(sid)
+    if not held and pr is not None and seen is not None and seen[1] == pr.get(sid) and seen[2] == pr[""]:
+        for lab in _chat_sig_miss(old, new):
+            _BOARD["tabLate"][lab] = _BOARD["tabLate"].get(lab, 0) + 1
+    if pr is not None and held:
+        _TAB_CHECKED[sid] = (time.monotonic(), pr.get(sid), pr[""])
+    else:
+        _TAB_CHECKED.pop(sid, None)
+
+
 def _pusher_cycle_jobs(now, live_map, any_client):
     """The pusher cycle's own jobs, around the push: what feeds a frame. Everything else (the sweeps, the reminder walk, the
     interrupt tick, the persists, the pause and retry family) runs on the JOBS thread (_jobs_pass, 2026-09-13): the
@@ -81478,8 +81572,11 @@ def _pusher_cycle_jobs(now, live_map, any_client):
     if not _PERF_STATS._mine():
         _PERF_STATS.cycle_begin()         # a caller that did not open the cycle (a test driving the jobs alone) opens it here
     _t_push = 0.0
+    _print = _board_open(live_map)        # THE STANDING BOARD: None on every cycle that must check everything
+    _stands = _board_stands(_print)
     try:                                  # GET /sessions rows from this cycle's snapshot (plans/sessions-route-from-the-cycle.md):
-        _job_stage('sessionsListing', lambda: _sessions_listing_refresh(now, live_map))   # its own try, so a fault in the key or
+        if not _stands:
+            _job_stage('sessionsListing', lambda: _sessions_listing_refresh(now, live_map))   # its own try, so a fault in the key or
     except Exception:                     #  the build never skips the parked ops below, and the line names the listing
         sys.stderr.write("sessions-listing: %s\n" % traceback.format_exc())
     try:                                  # parked ops deliver on the settle EVENT this cycle was woken for
@@ -81488,15 +81585,30 @@ def _pusher_cycle_jobs(now, live_map, any_client):
         #                                   holds (2026-09-05)
     except Exception:                     # FIRST, so a delivered op's echo / retired chip rides this push;
         sys.stderr.write("pending-ops: %s\n" % traceback.format_exc())   # never behind a judge pass (2026-09-03)
-    if any_client and not _EXIT_STAND_DOWN.is_set():   # the exit has begun: the clients have the restarting frame, no push
+    _BOARD["standing"] = _stands and not _QUIET["woke"]
+    if _stands:
+        _BOARD["stood"] += 1
+    elif not any_client:                  # no page: what stands is the listing, for as long as the print does
+        _BOARD["print"], _BOARD["at"] = _print, time.monotonic()
+    if any_client and not _stands and not _EXIT_STAND_DOWN.is_set():   # the exit has begun: the clients have the restarting frame, no push
         _t_push = time.monotonic()
+        _BOARD["full"] += 1
+        _floor = _print is not None and _print == _BOARD["print"]   # the same print, checked again because its time was up
+        _BOARD["print"] = None
+        _m_push = (_PERF_STATS.marks(), jd._GOAL_IO["saves"], jd._GOAL_IO["writes"])
+        _live_scope.board_print = _print
         try:
             _push_all(live_map=live_map)
+            if (_PERF_STATS.marks(), jd._GOAL_IO["saves"], jd._GOAL_IO["writes"]) == _m_push:
+                _BOARD["print"], _BOARD["at"] = _print, _t_push   # it sent and wrote nothing: this print's push is an empty one
+            elif _floor:
+                _BOARD["late"] += 1       # the floor found what the print had not seen move
         except Exception:                 # _push guards its build and its sends; anything escaping it rode
             #                               _pusher_cycle's finally into _pusher's while-True and ended the
             #                               pusher thread for the process's life (see _push's wire section)
             sys.stderr.write("push: %s\n" % traceback.format_exc())
         finally:
+            _live_scope.board_print = None
             _t_push = time.monotonic() - _t_push
             _PERF_STATS.stage("push", _t_push)
         try:
@@ -82053,7 +82165,7 @@ QUIET_PACE_ON_S, QUIET_PACE_MAX_S = 2.0, 5.0
 QUIET_AFTER = 8                                    # idle cycles in a row: four seconds of nothing
 QUIET_TOUCH_S = 10.0
 LOOP_REST_S = 0.5
-_QUIET = {"streak": 0, "touched": 0.0, "resting": False, "key": (), "pace": 0.0, "rests": 0}
+_QUIET = {"streak": 0, "touched": 0.0, "resting": False, "woke": True, "key": (), "pace": 0.0, "rests": 0}
 
 
 def _quiet_pace():
@@ -82121,17 +82233,19 @@ def _pusher_rest():
     _QUIET["rests"] += rest > LOOP_REST_S
     woke = _pusher_wake.wait(rest)
     _QUIET["resting"] = False
+    _QUIET["woke"] = woke                              # an event's cycle leans on no standing answer (_board_open)
     if woke:
         _QUIET["streak"] = 0
     return woke
 
 
 def _jobs_rest():
-    """The jobs loop's rest after a pass: JOBS_PASS_S, and on a quiet board further half seconds up to the quiet pace, for as long as
-    the board stays quiet."""
-    end = time.monotonic() + _loop_rest()
+    """The jobs loop's rest after a pass: JOBS_PASS_S, and further half seconds up to the quiet pace for as long as the board is
+    quiet, or stands (the pusher's last cycle found the print of a push that had nothing to send: THE STANDING BOARD). What a job
+    reacts to is an event, a file the print sees, or a clock leg, which waits at most the pace."""
+    end = time.monotonic() + max(LOOP_REST_S, _quiet_pace())
     _LOOPS_STOP.wait(JOBS_PASS_S)
-    while not _LOOPS_STOP.is_set() and _loop_rest() > LOOP_REST_S:
+    while not _LOOPS_STOP.is_set() and (_loop_rest() > LOOP_REST_S or _BOARD["standing"]):
         left = end - time.monotonic()
         if left <= 0:
             return

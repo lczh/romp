@@ -3610,6 +3610,18 @@ The snapshot's fields, all plain numbers (`ms` is milliseconds of wall time):
   changed and sent nothing, and no page has sent anything for ten seconds.
   An event ends the rest at once. What can show later, by at most the pace,
   is only what no event announces, such as a file another process wrote.
+  With the setting on, a cycle that no event started also takes the board's
+  print first (`_board_print`: each session's live row, its transcript and
+  states stamps, its counters in memory, and the stores' directory stamps)
+  and skips the push and the sessions listing when it is the print of the
+  last push, which sent nothing; `stood` counts those cycles and `pushes`
+  the ones made. When only some sessions moved, the other tabs keep the
+  signature of their last full check (`tabStood`). Everything is checked in
+  full at least every three seconds, on every event's cycle, and for two
+  seconds after a page's word. `late` counts the pushes where that check
+  sent something under a print that had not moved, and `tabLate` the
+  signature components the print missed, by name: a component that shows
+  there often belongs in the print.
 - `jobs.gate`: the event-driven jobs pass, stage one, which observes and
   skips nothing. The jobs loop rests half a second after a pass and then
   runs every job again, whether or not anything a job reads changed, so a
