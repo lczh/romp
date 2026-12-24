@@ -6157,21 +6157,74 @@ def _mcp_call(name, args):
         return "\n".join(lines), False
     return "Unknown tool: %s" % name, True
 
+MCP_REST_AFTER_S = 60.0      # an MCP server nobody has asked anything for this long rests (_mcp_rest)
+_LOCAL_ENV = "ROMP_POSTAL_LOCAL"   # set across a rest: this session was already confirmed local to its bus
+
+def _mcp_rest():
+    """Become the small Rust program that waits for the next request (romp-host --rest, 1.4 MB where this process holds
+    34), and which becomes this server again when one comes, unread: the same pid and pipes, so the CLI sees one server
+    throughout. A request after a rest waits for one Python start more, about a tenth of a second.
+
+    Only under STATE/rust-host (docs/reference.md), with the program built, and once this session's presence needs no
+    more beats (_LOCAL_CONFIRMED): the resting program sends none. Returns when it could not; the caller then stays."""
+    try:
+        if (STATE.parent / "rust-host").read_text().strip().lower() not in ("on", "1", "true", "yes"):
+            return
+    except (OSError, ValueError):
+        return
+    if not _LOCAL_CONFIRMED[0]:
+        return
+    rust = os.environ.get("ROMP_HOST_BIN") or str(Path(__file__).resolve().parent.parent / "rust" / "target" / "ext" / "romp-host")
+    try:
+        if subprocess.run([rust, "--rest"], stdin=subprocess.DEVNULL, capture_output=True, timeout=5).returncode != 0:
+            return                               # one built before it could: it would end here, and the session's tools with it
+        sys.stdout.flush()
+        os.environ[_LOCAL_ENV] = "1"
+        os.execv(rust, [rust, "--rest", sys.executable, os.path.abspath(sys.argv[0]), "mcp"])
+    except (OSError, ValueError, subprocess.SubprocessError) as e:
+        os.environ.pop(_LOCAL_ENV, None)
+        _log("mcp: not resting (%s)" % type(e).__name__)
+
+def _mcp_lines(rest_after=None):
+    """The requests on stdin, one line each, and a rest whenever none has come for a while. Read by hand: a buffered reader
+    could hold a request this process would then rest on top of."""
+    import select
+    after = MCP_REST_AFTER_S if rest_after is None else rest_after
+    buf, tried = b"", False
+    while True:
+        while b"\n" in buf:
+            line, buf = buf.split(b"\n", 1)
+            tried = False
+            yield line.decode("utf-8", "replace")
+        if not buf and not tried:
+            if not select.select([0], [], [], after)[0]:
+                tried = True                     # once per quiet stretch: a refusal stands until something is asked
+                _mcp_rest()
+                continue
+        chunk = os.read(0, 1 << 16)
+        if not chunk:
+            if buf:
+                yield buf.decode("utf-8", "replace")
+            return
+        buf += chunk
+
 def mcp():
     """Hand-rolled stdio MCP server (newline-delimited JSON-RPC). stdout carries
     ONLY protocol messages; everything else goes to stderr."""
+    _LOCAL_CONFIRMED[0] = os.environ.pop(_LOCAL_ENV, "") == "1" or _LOCAL_CONFIRMED[0]   # back from a rest
     ensure()
     # Heartbeat presence while this session lives, so an idle REMOTE (federated) session stays addressable
     # over the -R tunnel even before it uses a postal tool. A LOCAL session's loop ends on the bus's first
     # `local: true` answer (the bus ignores local beats anyway; see _heartbeat_loop).
-    threading.Thread(target=_heartbeat_loop, daemon=True).start()
+    if not _LOCAL_CONFIRMED[0]:
+        threading.Thread(target=_heartbeat_loop, daemon=True).start()
     out = sys.stdout
 
     def reply(obj):
         out.write(json.dumps(obj) + "\n")
         out.flush()
 
-    for line in sys.stdin:
+    for line in _mcp_lines():
         line = line.strip()
         if not line:
             continue

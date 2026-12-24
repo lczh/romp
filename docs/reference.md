@@ -2759,6 +2759,13 @@ the same journal, lease, log and handover file, and
 `tests/test_session_host.py` runs its process tests on both. A hello and a
 lease from the Rust host carry `impl: "rust"`.
 
+The same setting lets each session's mail server (`romp-postal-service mcp`,
+which the CLI starts for the postal tools) rest: after a minute with no request
+it becomes `romp-host --rest`, 1.3 MB in place of 34, and turns back into the
+mail server when a request comes, which then takes about a tenth of a second
+longer. It is one process to the CLI throughout. A session whose presence still
+needs heartbeats (one on a machine without its own bus) does not rest.
+
 A host upgrades itself in place when the kernel that attaches runs newer code.
 Until 2026-09-18 a host kept the code it started with for as long as its
 session lived, so a host bug outlived every kernel deploy (the lease census
