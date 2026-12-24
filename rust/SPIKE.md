@@ -4174,8 +4174,20 @@ that replay changes nothing, because the save beside each gesture survived, so t
 journal that would change the store. Over 1,500 random stores and journals every store it answered was Python's to the letter and
 every one Python changed was refused. The 22 real parts: inputs, trees and entries all the same.
 
-**What it does not show.** Fourteen helpers' answers are still Python's, so an error in those is common to both sides. They are the
-next step, checked the same way.
+**The fourteen helpers (`helpers.rs`, `background.rs`, `awaiting.rs`, `waits.rs`).** What the part asks of the kernel (the API
+error a session sits on, who stopped it, what it waits on, which card owns a live task, the tops it started itself, and so on) was
+recorded from Python's own answers. The process now answers each itself from the files, the tree and the session's live row, and
+is compared by name. Facts that are nowhere but in the kernel's memory (a click on Stop, its boot time, the armed watches) come
+with the message as plain values.
+
+On real sessions nearly every answer is the uneventful one, so agreement there says little. The tests make eventful ones: 1,600
+sessions of API errors, retries, refusals, stops, restarts and spend cuts; 3,000 of background launches and returns; 1,500 small
+worlds with placed goals, live agents and their own files, watches and overlays; 2,800 readers of random mail; 180 growing files.
+No answer differs. Of 18 planted mistakes, 16 were caught at once and two only after the random worlds were made to reach them (a
+subagent's reply between a cap and its retry; a relayed message's recall).
+
+**What it does not show.** The live row is the backend's, and the board-wide inputs (cleared cards, the wait-for graph, nudge
+records, stalls) are still handed over. The part itself is served by Python.
 
 ## H1: the session host in Rust (2026-12-24)
 

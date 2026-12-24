@@ -3663,8 +3663,9 @@ The snapshot's fields, all plain numbers (`ms` is milliseconds of wall time):
   two are compared. Nothing it answers is shown anywhere. `counts` holds
   `derived` (parts the kernel derived), `answered`, and `same`/`diff` for the
   `tree` (the parsed transcript), the `inputs` (the goal stores, captions,
-  names and flags, which it reads from their files too) and the `entry` (the
-  part),
+  names and flags, which it reads from their files too), the `entry` (the
+  part) and each of the fourteen helper answers behind it by name
+  (`apiError`, `sessionAwaiting` and so on),
   `refused` (the port says why it cannot answer), `raced` (a file moved in
   between), `skipped` (nothing to compare, by reason), `dropped` (its queue
   of 32 was full) and `lost` (the process failed; five in a row stop it).

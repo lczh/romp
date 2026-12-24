@@ -243,7 +243,9 @@ class Shadow:
                       "flags": str(jd.STATE / "session-flags.json"), "since": rec.since - SINCE_S}
         # what the helpers know that no file says (helpers.rs)
         msg["mem"] = {"clicked": rec.clicked, "boot": km._STARTED, "closerOn": bool(jd.CLOSER_ON), "keyPresent": bool(km._auth_key_present()),
-                      "usage": str(jd.STATE / "usage.json"), "state": str(jd.STATE)}
+                      "usage": str(jd.STATE / "usage.json"), "state": str(jd.STATE),
+                      "watches": [dict(w) for w in list(km._watches) if str(w.get("sid")) == sid],
+                      "prWatches": [dict(w) for w in list(km._pr_watches) if str(w.get("sid")) == sid]}
         msg["case"], msg["want"] = {"snapshot": snap}, json.dumps(entry, default=str)
         return msg
 

@@ -430,7 +430,8 @@ class BackgroundWorkAsRustReadsIt(_Shadowed):
     def words(self, r, n=6):
         return " ".join(r.sample(self.WORDS, r.randrange(1, n)))
 
-    def transcript(self, r):
+    def transcript(self, r, chained=False):
+        """Random launches, acks and returns; `chained`: one conversation, whose prompts open turns."""
         out, ids = [], ["t%d" % i for i in range(7)]
         note = lambda tid, status, result="": "<task-notification>\n<tool-use-id>%s</tool-use-id>%s<summary>%s</summary><output-file>/o</output-file>%s</task-notification>" % (   # noqa: E731
             tid, "<status>%s</status>" % status if status else "", r.choice(("", self.words(r))), result)
@@ -465,6 +466,12 @@ class BackgroundWorkAsRustReadsIt(_Shadowed):
                 o.update(type="queue-operation", operation=r.choice(("enqueue", "remove")), content=note(tid, "stopped"))
             else:
                 o.update(type="user", message={"content": "plain"})
+            if chained:
+                if r.random() < .25 or not out:
+                    o = {"uuid": o["uuid"], "timestamp": o["timestamp"], "type": "user", "promptSource": "typed", "message": {"role": "user", "content": self.words(r)}}
+                o.update(parentUuid=out[-1]["uuid"] if out else None, sessionId="x", isSidechain=False)
+                if o["type"] == "queue-operation":
+                    del o["uuid"], o["parentUuid"]; o["uuid"] = out[-1]["uuid"]
             out.append(o)
         return out
 
@@ -516,6 +523,77 @@ class BackgroundWorkAsRustReadsIt(_Shadowed):
         self.assertEqual(bad[:4], [], "%d of %d" % (len(bad), len(msgs)))
         for k, v in seen.items():
             self.assertGreater(v, 8, dict(seen))
+
+    def test_which_card_owns_a_task_and_what_the_session_waits_on(self):
+        r, d = random.Random(12), Path(self.td.name) / "wait"
+        d.mkdir(); jd.GOALDIR.mkdir(exist_ok=True); (jd.STATE / "states").mkdir(exist_ok=True); (jd.STATE / "sdk").mkdir(exist_ok=True)
+        mail = d / "none"; msgs, seen = [], collections.Counter()
+        A = ["a" + c * 16 for c in "123f"]
+        for n in range(1500):
+            sid = "%08d-eded-4444-8888-ffffffffffff" % n
+            home = d / ("p%d" % n); home.mkdir(); leaf = home / (sid + ".jsonl"); recs = self.transcript(r, chained=True)
+            leaf.write_text("".join(json.dumps(o) + "\n" for o in recs))
+            rows = [r.choice(({"t": i, "awaiting": True, "why": r.choice(("a job", "")), "kind": r.choice(("job", "odd")), "count": r.choice((None, 2, 0))},
+                              {"t": i, "awaiting": False}, {"t": i, "state": "working"}, {"t": i, "state": "idle"})) for i in range(r.randrange(4))]
+            st = jd.STATE / "states" / (sid + ".jsonl"); st.write_text("".join(json.dumps(o) + "\n" for o in rows))
+            (jd.STATE / "sdk" / (sid + ".json")).write_text(json.dumps({"bgLedger": [{"toolUseId": "t%d" % i, "agentId": r.choice([None] + A)} for i in range(3)]}))
+            tree = km._parse(str(leaf), sid, NOW)
+            segs = [g["id"] for t in tree["turns"] for g in km._segs_seam(t, {})]
+            store = self.goals(r, sid); nodes = store["nodes"]; store["placements"] = {}
+            for g in segs:
+                if r.random() < .75:
+                    parts = g.split(":")
+                    key = g if r.random() < .7 else ":".join([parts[0], str(r.randrange(99)), parts[-1]])   # placed under another start time
+                    store["placements"][key + r.choice(("", "", "#p", "#d", "#live"))] = r.choice(list(nodes) + [None, "gone"])
+            for nd in nodes.values():
+                if r.random() < .3:
+                    nd.update(awaitingWhy="w", awaitingAt=r.choice((None, 5)), awaitingKind=r.choice((None, "peer", "task")), rolledUp=r.random() < .2)
+            store.update(rompUuid=sid, seq=9, placementsV=jd.PLACEMENTS_V, rev=1)
+            (jd.GOALDIR / (sid + ".json")).write_text(json.dumps(store))
+            # the agents' own files: a sidecar for some launches, and the launches each made itself, some one level down, some beside a sibling
+            for a in A:
+                root = home / (sid if r.random() < .8 else "older") / "subagents"
+                root = root / "workflows" / "wf_1" if r.random() < .3 else root
+                if r.random() < .5:
+                    root.mkdir(parents=True, exist_ok=True)
+                    (root / ("agent-%s.meta.json" % a)).write_text(json.dumps({"toolUseId": r.choice(("t%d" % r.randrange(7), "")),
+                                                                                "parentAgentId": r.choice([None, None] + A)}))
+                if r.random() < .5:
+                    root.mkdir(parents=True, exist_ok=True)
+                    (root / ("agent-%s.jsonl" % a)).write_text("".join(json.dumps({"type": "assistant", "message": {"content": [
+                        {"type": "tool_use", "id": "t%d" % r.randrange(7), "name": r.choice(("Bash", "Agent", "Read")), "input": {"run_in_background": True}}]}}) + "\n"
+                        for _ in range(r.randrange(3))))
+            live = {"state": "idle"}
+            if r.random() < .6:
+                live["bgTasks"] = [{"toolUseId": r.choice(("t%d" % i, None)), "taskId": r.choice(A + ["b1", None]), "desc": r.choice((self.words(r), "Running it", "")),
+                                    "since": r.choice((5, 90, None)), "type": r.choice(("local_agent", "local_agent", "shell", "shell", "local_workflow"))} for i in range(r.randrange(5))]
+            if r.random() < .6:
+                live["subagents"] = [{"agentId": a, "type": r.choice(("Explore", "")), "since": r.choice((50, 0, 7.5))} for a in r.sample(A, r.randrange(4))]
+                if r.random() < .1:
+                    live["subagents"].append({"type": "old"})
+            some = r.random() < .3
+            watches = [{"id": r.choice(("w1", None)), "sid": sid, "cmd": "x" * r.choice((3, 90)), "note": r.choice(("", " a note ")), "at": r.choice((9, 9.5, None))}
+                       for _ in range(r.randrange(3))] if some else []
+            prs = [{"sid": sid, "pr": 7, "repo": "o/r", "at": 3, "sent": r.choice((None, "merged", "lost"))} for _ in range(r.randrange(2))] if some else []
+            tree2 = km._parse(str(leaf), sid, NOW)
+            with mock.patch.object(km, "_live_map", lambda: {sid: live}), mock.patch.object(km, "_watches", watches), mock.patch.object(km, "_pr_watches", prs):
+                tasks = km._bg_live_norm(sid, str(leaf))
+                got = {"bgLive": tasks, "bgOwnerTops": km._bg_owner_tops(sid, str(leaf), tasks), "awaitingTaskDescs": km._awaiting_task_descs(sid, str(leaf)),
+                       "bgServiceDescs": km._bg_service_descs(sid, str(leaf)),
+                       "sessionAwaiting": {"idle=true": km._session_awaiting(sid, str(leaf), True), "idle=false": km._session_awaiting(sid, str(leaf), False)}}
+            self.assertIs(tree2, tree)
+            got = json.loads(json.dumps(got)); w = got["sessionAwaiting"]["idle=true"]
+            for k in ("bgOwnerTops", "awaitingTaskDescs", "bgServiceDescs"):
+                seen[k] += bool(got[k])
+            seen["waits: %s" % (w or {}).get("kind")] += 1
+            seen["nested"] += '"waits"' in json.dumps(w); seen["overlay"] += bool(w and not w["items"])
+            m = self.msg(n, sid, leaf, mail, live, json.loads((jd.GOALDIR / (sid + ".json")).read_text()), got)
+            m["states"] = str(st); m["sdk"] = bool(km._display_sdk_human(sid)); m["mem"].update(watches=watches, prWatches=prs)
+            msgs.append(m)
+        bad = [(m["id"], a["helpers"], a["why"][:500]) for a, m in zip(self.ask(msgs), msgs) if set(a["helpers"].values()) != {"same"} or len(a["helpers"]) != 5]
+        self.assertEqual(bad[:4], [], "%d of %d" % (len(bad), len(msgs)))
+        for k, v in seen.items():
+            self.assertGreater(v, 12, dict(seen))
 
     def test_a_transcript_that_grows_is_paired_as_one_read_whole(self):
         r, d = random.Random(8), Path(self.td.name) / "grow"

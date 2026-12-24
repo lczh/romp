@@ -58,7 +58,7 @@ fn note(t: &str) -> Option<Note> {
 }
 
 /// `str(v or "")`, for what is a text.
-fn word(v: &Value) -> Result<String, String> {
+pub fn word(v: &Value) -> Result<String, String> {
     match v {
         Value::Str(t) => Ok(t.clone()),
         v if !truthy(v) => Ok(String::new()),
@@ -347,7 +347,12 @@ impl Tasks {
     }
 }
 
-fn is_agent(kind: &str) -> bool {
+/// The shape of an agent's own id. (`$` in Python also matches before a last newline; an id has none.)
+pub fn agent_id(id: &str) -> bool {
+    id.len() == 17 && id.starts_with('a') && id[1..].bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+pub fn is_agent(kind: &str) -> bool {
     kind.contains("agent") || kind == "local_workflow"
 }
 
@@ -393,9 +398,7 @@ pub fn live(sid: &str, row: &Value, state: &Path, e: Option<&Entry>, tasks: &mut
                 r.push(("deadlineSrc".into(), s("hook")));
             }
             let id = word(get(t, "taskId"))?;
-            // `$` in Python also matches before a last newline; an agent's id has none
-            let named = id.len() == 17 && id.starts_with('a') && id[1..].bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'));
-            if is_agent(&kind) && named {
+            if is_agent(&kind) && agent_id(&id) {
                 r.push(("agentId".into(), s(&id)));
             } else if let Some(a) = known.map(|k| get(k, "agentId")).filter(|a| truthy(a)) {
                 r.push(("agentId".into(), a.clone()));

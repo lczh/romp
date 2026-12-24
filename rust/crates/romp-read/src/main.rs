@@ -14,11 +14,13 @@
 //! `inputs` is whether the files read here say what the kernel handed over. The part is derived over them where they do.
 //! `tree`, `inputs` and `entry` are "same", "diff", "refused", "raced" (a file moved on since Python read it) or "none" (not asked).
 
+mod awaiting;
 mod background;
 mod helpers;
 mod inputs;
 mod waits;
 
+use awaiting::Launches;
 use background::Tasks;
 use helpers::World;
 use inputs::{Own, Read, moved};
@@ -30,10 +32,11 @@ use romp_json::{Value, dumps};
 use romp_transcript::{Store, decode, py_mtime};
 use romp_views::record::Num;
 use romp_views::{layer6, load};
-use std::cell::RefCell;
+use std::cell::{OnceCell, RefCell};
 use std::collections::HashMap;
 use std::io::{BufRead, Write};
 use std::path::Path;
+use std::rc::Rc;
 use std::time::Instant;
 
 /// Sessions kept parsed; past it the one asked longest ago is dropped and parsed again when it comes back.
@@ -43,6 +46,7 @@ const KEEP_BYTES: usize = 400 << 20;
 
 struct Session {
     tasks: Tasks,
+    launches: Launches,
     store: Store,
     live: Live,
     used: u64,
@@ -323,7 +327,7 @@ fn answer(msg: &Value, sessions: &mut HashMap<String, Session>, mail: &mut Mail,
     if let Err(e) = mail.bring(text(get(msg, "postal")).unwrap_or("")) {
         return refuse(a, format!("the postal log: {e}"));
     }
-    let own = sessions.entry(sid.clone()).or_insert_with(|| Session { tasks: Tasks::default(), store: Store::new(), live: Live::default(), used: 0 });
+    let own = sessions.entry(sid.clone()).or_insert_with(|| Session { tasks: Tasks::default(), launches: Launches::default(), store: Store::new(), live: Live::default(), used: 0 });
     own.used = tick;
     let states = match rows(&mut Store::new(), text(get(msg, "states")).unwrap_or("")) {
         Ok(r) => r,
@@ -370,11 +374,15 @@ fn answer(msg: &Value, sessions: &mut HashMap<String, Session>, mail: &mut Mail,
     let transcripts = &own.store;
     let world_state = text(get(get(msg, "mem"), "state")).unwrap_or("");
     let paths = get(msg, "own");
+    let made: OnceCell<Result<Rc<romp_views::tree::Tree>, String>> = OnceCell::new();
+    let typed = || made.get_or_init(|| typed_tree(&tree).map(Rc::new)).clone();
     let world = World {
         sid: &sid,
         state: Path::new(world_state).to_path_buf(),
         waits: mail.waits.as_ref(),
         tasks: RefCell::new(&mut own.tasks),
+        launches: RefCell::new(&mut own.launches),
+        typed: &typed,
         leaf: &leaf,
         live: get(snapped("liveMap"), &sid),
         mem: get(msg, "mem"),
@@ -388,7 +396,7 @@ fn answer(msg: &Value, sessions: &mut HashMap<String, Session>, mail: &mut Mail,
     };
     if let Value::Object(recorded) = get(facts, "recorded") {
         for (key, handed) in recorded {
-            let Some(got) = world.answer(key) else { continue };
+            let Some(got) = world.answer(key, handed) else { continue };
             let (verdict, why) = match got {
                 Err(why) => ("refused", why),
                 // a dict Python filled from a set has no order to hold it to
@@ -404,7 +412,7 @@ fn answer(msg: &Value, sessions: &mut HashMap<String, Session>, mail: &mut Mail,
         }
     }
     let Some(want) = text(get(msg, "want")) else { return a };
-    match derive(msg, &snap, &sid, &tree) {
+    match typed().and_then(|t| derive(msg, &snap, &sid, t)) {
         Err(e) => {
             a.entry = "refused";
             a.why = format!("{}{}{e}", a.why, if a.why.is_empty() { "" } else { "; " });
@@ -422,15 +430,19 @@ fn answer(msg: &Value, sessions: &mut HashMap<String, Session>, mail: &mut Mail,
     a
 }
 
-/// The session's part of the feed over this side's tree and the inputs sent.
-fn derive(msg: &Value, snap: &Value, sid: &str, tree: &Tree) -> Result<Value, String> {
-    let snap = load::snapshot_from_slice(dumps(snap).as_bytes())?;
-    layer6::validate(&snap)?;
+/// The tree in the types romp-views reads.
+fn typed_tree(tree: &Tree) -> Result<romp_views::tree::Tree, String> {
     let Value::Object(mut t) = tree.to_value() else { return Err("no tree".into()) };
     t.retain(|(k, _)| k != "dir");
-    let typed = load::tree_from_slice(dumps(&Value::Object(t)).as_bytes())?;
+    load::tree_from_slice(dumps(&Value::Object(t)).as_bytes())
+}
+
+/// The session's part of the feed over this side's tree and the inputs sent.
+fn derive(msg: &Value, snap: &Value, sid: &str, typed: Rc<romp_views::tree::Tree>) -> Result<Value, String> {
+    let snap = load::snapshot_from_slice(dumps(snap).as_bytes())?;
+    layer6::validate(&snap)?;
     let none = *get(get(msg, "case"), "parsed") == Value::Bool(false); // Python had no parse to read
-    let trees = vec![(sid.to_string(), (!none).then_some(typed))];
+    let trees = vec![(sid.to_string(), (!none).then(|| Rc::unwrap_or_clone(typed)))];
     let build = layer6::Build::new(&snap, &trees, None);
     let mut all = build.entries();
     let (_, got) = all.pop().ok_or("no session in the snapshot")?;

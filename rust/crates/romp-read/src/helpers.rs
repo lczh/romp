@@ -2,6 +2,7 @@
 //! row (kernel.py; kernel/rust_shadow.py RECORDED has their list). The few facts that are nowhere but in the kernel's memory come
 //! with the message as plain values ("mem"). Each answer is compared with the one Python gave and used where they agree; the ones
 //! not here yet stay Python's.
+use crate::awaiting::{self, Launches};
 use crate::background::{self, Tasks};
 use crate::waits::Waits;
 use crate::{get, int, list, s, text, truthy};
@@ -14,7 +15,9 @@ use romp_transcript::{Entry, Store};
 use romp_views::pystr::strip;
 use romp_views::record::Num;
 use std::cell::RefCell;
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 
 /// What the helpers read, for one session.
 pub struct World<'a> {
@@ -34,6 +37,9 @@ pub struct World<'a> {
     pub state: PathBuf,
     pub waits: Result<&'a Waits, &'a String>,
     pub tasks: RefCell<&'a mut Tasks>,
+    pub launches: RefCell<&'a mut Launches>,
+    /// The tree as romp-views has it, made when a helper asks and handed on to the part.
+    pub typed: &'a dyn Fn() -> Result<Rc<romp_views::tree::Tree>, String>,
 }
 
 type Answer = Result<Value, String>;
@@ -190,6 +196,54 @@ impl World<'_> {
             Value::Object(o) => o.iter().find(|(n, _)| n == k).map(|(_, v)| v).ok_or_else(|| format!("no {k} in the message")),
             _ => Err("no facts from the kernel".into()),
         }
+    }
+
+    fn live_tasks(&self) -> Result<Vec<Value>, String> {
+        match background::live(self.sid, self.live, &self.state, self.entry(), &mut self.tasks.borrow_mut())? {
+            Value::Array(a) => Ok(a),
+            _ => Err("no list of tasks".into()),
+        }
+    }
+
+    fn placed(&self, tasks: &[Value]) -> Result<HashMap<String, String>, String> {
+        let ids: Vec<String> = tasks.iter().filter_map(|t| text(get(t, "tid"))).map(str::to_string).collect();
+        if ids.is_empty() {
+            return Ok(HashMap::new());
+        }
+        awaiting::placed_tops(&*(self.typed)()?, &awaiting::store_of(self.store)?, self.store, &ids)
+    }
+
+    /// kernel._awaiting_task_descs, or the services beside them.
+    fn split(&self, awaited: bool) -> Answer {
+        let tasks = self.live_tasks()?;
+        if tasks.is_empty() {
+            return Ok(Value::Array(vec![]));
+        }
+        let answered = self.waits.map(|w| w.answered(self.sid)).map_err(String::clone)?;
+        let stamped = awaiting::stamped_tops(&awaiting::store_of(self.store)?, self.store, &answered)?;
+        let (yes, no) = awaiting::split(&tasks, &self.placed(&tasks)?, &stamped);
+        Ok(Value::Array(if awaited { yes } else { no }.into_iter().map(awaiting::described).collect()))
+    }
+
+    /// kernel._session_awaiting for each way it was asked.
+    fn session_awaiting(&self, handed: &Value) -> Answer {
+        let Value::Object(asked) = handed else { return Err("asked in no way".into()) };
+        let mut out = Vec::new();
+        for (how, _) in asked {
+            let v = match how.as_str() {
+                "idle=false" => Value::Null,
+                "idle=true" => {
+                    let tasks = self.live_tasks()?;
+                    let placed = self.placed(&tasks)?;
+                    awaiting::awaiting(&awaiting::Ask { leaf: Path::new(self.leaf), live: self.live, tasks: &tasks, placed: &placed, states: self.states,
+                                                        watches: list(self.mem("watches")?), pr_watches: list(self.mem("prWatches")?) },
+                                       &mut self.launches.borrow_mut())?
+                }
+                _ => return Err(format!("asked with {how}")),
+            };
+            out.push((how.clone(), v));
+        }
+        Ok(Value::Object(out))
     }
 
     fn entry(&self) -> Option<&Entry> {
@@ -398,7 +452,7 @@ impl World<'_> {
     }
 
     /// The answer to one helper by its key in the snapshot, or None while it is still Python's alone.
-    pub fn answer(&self, key: &str) -> Option<Answer> {
+    pub fn answer(&self, key: &str, handed: &Value) -> Option<Answer> {
         Some(match key {
             "sessionRetrying" => self.session_retrying(),
             "interrupting" => self.interrupting(),
@@ -407,8 +461,12 @@ impl World<'_> {
             "apiError" => self.api_error(),
             "capSwitchOffer" => self.cap_switch_offer(),
             "interruptedBy" => self.interrupted_by(),
+            "sessionAwaiting" => self.session_awaiting(handed),
             "peerAnswered" => self.waits.map(|w| w.answered(self.sid)).map_err(String::clone),
-            "bgLive" => background::live(self.sid, self.live, &self.state, self.entry(), &mut self.tasks.borrow_mut()),
+            "bgLive" => self.live_tasks().map(Value::Array),
+            "bgOwnerTops" => self.live_tasks().and_then(|t| awaiting::owner_tops(&t, &self.placed(&t)?)),
+            "awaitingTaskDescs" => self.split(true),
+            "bgServiceDescs" => self.split(false),
             "healSessionTops" => background::session_tops(self.store, self.entry(), &mut self.tasks.borrow_mut()),
             _ => return None,
         })
