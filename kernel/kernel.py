@@ -1484,6 +1484,7 @@ class _PerfStats:
         #                                                published one, unkeyed, published (THE SHARED LIVENESS SNAPSHOT, 2026-10-23)
         memos["ghostDropped"] = dict(_GHOST_DROPPED, restamped=dict(_GHOST_DROPPED["restamped"]))   # the spawned-at ghost
         #   floor's drops: bgTasks and agents (cumulative, once per build), and what a RE-STAMP dropped (2026-09-14)
+        memos["quietPace"] = {"paceS": _quiet_pace(), "rests": _QUIET["rests"], "streak": _QUIET["streak"]}   # STATE/quiet-pace
         memos["convergeDeclined"] = _CONVERGE_DECLINED[0]   # converges that asked no restart because this kernel was leaving
         memos["sessionsListing"] = {k: (dict(v) if isinstance(v, dict) else v) for k, v in _SESSIONS_LISTING.items()   # the
                                     if k in ("built", "threadsBuilt", "claimsBuilt", "served", "byFsidServed", "requestBuilt",   # cycle's
@@ -9894,14 +9895,33 @@ _FLAGS_UNKNOWN_TEXT = ("torn or wrong-shaped bytes were moved aside, so the flag
                        "written again")   # ...the last cleanly read flags stand / mail is held for every session
 
 
+FLAGS_SIDE_SETTLE_S = 0.1
+_FLAGS_SIDE_MEMO = {}   # flags path -> (its directory's identity and stamp, whether a sidecar stood): _flags_quarantined
+
+
 def _flags_quarantined(p):
     """A quarantine sidecar stands beside the (missing) flags file: _read_state_json moved torn or wrong-shaped bytes
     aside, so a missing file here is not a user who set no flags but a store whose contents are UNKNOWN (the isolation
     boundaries included); an unlistable parent reads as quarantined too (closed, never a quiet empty). A sidecar the
     store has been written or cleanly read since is history (_retire_flags_quarantine renamed it `.retired-*`, bytes
-    kept), so deleting the flags file later beside an old sidecar is a fresh install, not a re-entered hold."""
+    kept), so deleting the flags file later beside an old sidecar is a fresh install, not a re-entered hold.
+
+    Listed once per state of the directory (2026-12-23): on a machine where no flag was ever set the file is missing for good, and
+    every flag read of every session listed the whole state directory, a fifth to a quarter of a quiet cycle. A sidecar comes and
+    goes by a rename in this directory, which moves its stamp. A stamp younger than FLAGS_SIDE_SETTLE_S is not trusted to show
+    the next rename (a coarse clock can give both the same one), so nothing is kept then and the listing is made again."""
     try:
-        return any(True for _ in p.parent.glob(p.name + ".corrupt-*"))
+        st = os.stat(p.parent)
+        key = (st.st_dev, st.st_ino, st.st_mtime_ns, st.st_ctime_ns)
+        hit = _FLAGS_SIDE_MEMO.get(str(p))
+        if hit is not None and hit[0] == key:
+            return hit[1]
+        found = any(True for _ in p.parent.glob(p.name + ".corrupt-*"))
+        if time.time() - st.st_mtime > FLAGS_SIDE_SETTLE_S:
+            _FLAGS_SIDE_MEMO[str(p)] = (key, found)
+        else:
+            _FLAGS_SIDE_MEMO.pop(str(p), None)
+        return found
     except OSError:
         return True
 
@@ -18517,6 +18537,23 @@ def _deferral_why(rec):
     return (rec.get("why") or "") if isinstance(rec, dict) else ""
 
 
+def _watched_until(turns):
+    """The stamp through which romp has watched this conversation's turns END: the newest ended turn's last record. A ruling on
+    evidence at or before it is about work that finished; one after it is about a turn still to end.
+
+    The one yardstick of the turn-in-flight hold, read by the walk that mints it (_nudge_fire_list's seen_t) and by the sweep
+    that retires it (_deferral_sweep_tick). Each had its own: the walk the turn's START, the sweep its END. A ruling on a
+    message taken in mid-turn falls between the two, so every pass swept the record and minted it again (2026-12-23: one card,
+    for hours): the ledger was rewritten each second, every session was looked at again because of it, the card's fresh
+    `since` was pushed to every page, and the nudge it held never went out. The turn's `end` is not it either: an idle span
+    stretches that to now, past evidence no turn has answered."""
+    tn = next((t for t in reversed(turns or []) if t.get("ended")), None)
+    if tn is None:
+        return 0
+    real = [a.get("t") or 0 for a in tn.get("atoms") or () if a.get("type") != "idle"]
+    return max([tn.get("t") or 0] + (real or [tn.get("end") or 0]))
+
+
 def _nudge_deferred_ok(gid, reason, now, sid=None, ev_t=None):
     """True when a deferral has run past the backstop and the nudge must go anyway. A reviver that never
     clears is a MISSING event — exactly the case the awaiting backstop exists for — and "never miss a
@@ -18654,8 +18691,7 @@ def _deferral_sweep_tick(now):
                         path = _path_of(sid) or ""
                         turns = (jd.parsed_session(sid, [path], now).get("turns", [])
                                  if path else [])
-                    seen_t = max((t.get("end") or 0) for t in turns if t.get("ended"))                         if any(t.get("ended") for t in turns) else 0
-                    pop = seen_t >= ev                 # the held-on turn ENDED — the exact event
+                    pop = _watched_until(turns) >= ev  # the held-on turn ENDED — the exact event
             elif not pop and why == jd.WHY_UNBLOCK_UNSETTLED:
                 # the repeat-unblock hold: retired by the closer's next filed word — the goal's newest
                 # judge row is no longer an unblock. Sits ABOVE the class branch: this why is in
@@ -19332,7 +19368,7 @@ def _auto_nudge_session(s, now, live_map, nudged, waitfor, alive_ids=None, wake_
         try:
             held = []
             to_fire = _nudge_fire_list(jd.load_goals(sid), to_fire, arm_t=arm.get("t") or 0,
-                                       seen_t=(seen.get("t") or 0) if seen else 0, held=held)
+                                       seen_t=_watched_until(turns), held=held)
             to_fire += [f for f, _why, _ev in held
                         if _nudge_deferred_ok(f[0], _why, now, sid, ev_t=_ev or None)]
         except Exception:
@@ -80182,6 +80218,7 @@ def _pusher_cycle():
         _live_scope.msgsum = None
         _cycle_idle = (_PERF_STATS.marks(), jd._GOAL_IO["saves"], jd._GOAL_IO["writes"]) == _m_cycle
         _PERF_STATS.cycle(time.monotonic() - _t_cycle, time.thread_time() - _c_cycle, idle=_cycle_idle)
+        _quiet_note(_cycle_idle, live_map)
         if first:
             _first_cycle_sampler_stop()                         # the samples are complete before the row reads them
             _BOOT_FIRST_CLOSED_MONO[0] = time.monotonic()
@@ -82005,6 +82042,102 @@ def _doc_writer_loop():
         _DOC_WRITER_READY.set()                       # main waits on it: never left waiting by a loop that failed to start
 
 
+# THE QUIET PACE (2026-12-23). Both loops wake every half second whether or not anything happened, and on a board where nothing
+# runs that is most of what the kernel costs: about 28 ms of CPU a pusher cycle and 26 a jobs pass, three a second. With
+# STATE/quiet-pace set they rest longer once the board is QUIET: no session working, spawning, retrying or with background work, the
+# last QUIET_AFTER cycles idle (they sent and wrote nothing), and no message or POST from any page for QUIET_TOUCH_S. Every event
+# ends the rest at once (_pusher_wake, or _quiet_touch for a page's word), so what waits longer is only what the backstop alone
+# would have found: a file another process wrote, a clock leg coming due. Off by default: absent, the loops keep the half second.
+QUIET_PACE_FILE = "quiet-pace"
+QUIET_PACE_ON_S, QUIET_PACE_MAX_S = 2.0, 5.0
+QUIET_AFTER = 8                                    # idle cycles in a row: four seconds of nothing
+QUIET_TOUCH_S = 10.0
+LOOP_REST_S = 0.5
+_QUIET = {"streak": 0, "touched": 0.0, "resting": False, "key": (), "pace": 0.0, "rests": 0}
+
+
+def _quiet_pace():
+    """STATE/quiet-pace in seconds, 0.0 when off: a number (held to LOOP_REST_S..QUIET_PACE_MAX_S), or on for QUIET_PACE_ON_S. Read
+    again only when its stat moves, so a flip needs no restart; anything else in it reads as off and is said once."""
+    p = jd.STATE / QUIET_PACE_FILE
+    try:
+        st = os.stat(p)
+        key = (st.st_mtime_ns, st.st_size, st.st_ino)
+    except OSError:
+        key = None
+    if key != _QUIET["key"]:
+        raw = ""
+        if key is not None:
+            try:
+                raw = p.read_text(encoding="utf-8").strip().lower()
+            except (OSError, ValueError):
+                raw = ""
+        pace = 0.0
+        if raw in ("on", "yes", "true"):
+            pace = QUIET_PACE_ON_S
+        elif raw not in ("", "off", "no", "false", "0"):
+            try:
+                pace = float(raw)
+                pace = min(max(pace, LOOP_REST_S), QUIET_PACE_MAX_S) if pace > 0 else 0.0     # (a nan is not > 0: off)
+            except ValueError:
+                sys.stderr.write("quiet pace: %s says %r, not a number of seconds, on or off: read as off\n" % (QUIET_PACE_FILE, raw[:40]))
+        _QUIET["key"], _QUIET["pace"] = key, pace
+    return _QUIET["pace"]
+
+
+def _board_quiet(live_map):
+    """No session of the snapshot is doing anything, or about to: a row's state is a resting one, and nothing runs under it."""
+    for r in (live_map or {}).values():
+        if not isinstance(r, dict) or (r.get("state") or "waiting") not in ("waiting", "idle"):
+            return False
+        if r.get("spawning") or r.get("retryInfo") or r.get("subagents") or r.get("bgTasks"):
+            return False
+    return True
+
+
+def _quiet_note(idle, live_map):
+    """A pusher cycle ended: one more quiet one, or the count starts over."""
+    _QUIET["streak"] = _QUIET["streak"] + 1 if idle and _board_quiet(live_map) else 0
+
+
+def _quiet_touch():
+    """A page said something: the loops are back on their half second, now."""
+    _QUIET["touched"] = time.monotonic()
+    if _QUIET["resting"]:
+        _pusher_wake.set()
+
+
+def _loop_rest():
+    """How long a loop may rest now: LOOP_REST_S, or the quiet pace on a quiet board."""
+    if _QUIET["streak"] < QUIET_AFTER or time.monotonic() - _QUIET["touched"] < QUIET_TOUCH_S:
+        return LOOP_REST_S
+    return max(LOOP_REST_S, _quiet_pace())
+
+
+def _pusher_rest():
+    """The pusher's wait between cycles: True when an event ended it, False when the backstop did. An event starts the count over."""
+    rest = _loop_rest()
+    _QUIET["resting"] = rest > LOOP_REST_S             # set before the wait: a touch in between sets the wake, which the wait then sees
+    _QUIET["rests"] += rest > LOOP_REST_S
+    woke = _pusher_wake.wait(rest)
+    _QUIET["resting"] = False
+    if woke:
+        _QUIET["streak"] = 0
+    return woke
+
+
+def _jobs_rest():
+    """The jobs loop's rest after a pass: JOBS_PASS_S, and on a quiet board further half seconds up to the quiet pace, for as long as
+    the board stays quiet."""
+    end = time.monotonic() + _loop_rest()
+    _LOOPS_STOP.wait(JOBS_PASS_S)
+    while not _LOOPS_STOP.is_set() and _loop_rest() > LOOP_REST_S:
+        left = end - time.monotonic()
+        if left <= 0:
+            return
+        _LOOPS_STOP.wait(min(LOOP_REST_S, left))
+
+
 JOBS_PASS_S = 0.5                                  # the jobs thread's pace between passes: the pusher's backstop, so a job that read
 #                                                    the world within half a second of an event before still does
 
@@ -82098,7 +82231,7 @@ def _jobs_loop():
                 streak += 1
                 _LOOPS_STOP.wait(PUSHER_FAIL_BACKOFF_S[min(streak, len(PUSHER_FAIL_BACKOFF_S)) - 1])
                 continue
-            _LOOPS_STOP.wait(JOBS_PASS_S)
+            _jobs_rest()
     finally:
         _DOC_WRITER_WAKE.set()                        # the writer's producer has stopped: it wakes, sees the stop, and ends
 
@@ -82136,7 +82269,8 @@ def _pusher():
         # removal 2026-09-11) still refreshes responsively as the model generates, instead of waiting out a
         # multi-second tick (the user 2026-06-22).
         # Cheap when nothing changed: _parse is cached and _send_client dedups, so a no-change poll sends nothing.
-        _woke = _pusher_wake.wait(0.5)    # True: the flag was set (an event); False: the backstop timed out
+        # The rest is that half second, or the quiet pace when it is set and the board is quiet (_pusher_rest).
+        _woke = _pusher_rest()            # True: the flag was set (an event); False: the backstop timed out
         _pusher_wake.clear()
         _PERF_STATS.wake_kind(_woke)
 
@@ -91098,6 +91232,7 @@ class Handler(BaseHTTPRequestHandler):
     @_perf_http_timed
     @_stage_marked(lambda self: "http.POST." + _route_seg(self.path))   # every request handled under its route (T401 (5a))
     def do_POST(self):
+        _quiet_touch()
         u = urlparse(self.path)
         q = parse_qs(u.query)
         self._set_cookie = None
@@ -92964,6 +93099,7 @@ class Handler(BaseHTTPRequestHandler):
         try/except (see _ws) so a bug in one handler logs and the NEXT message still processes, instead of
         the exception escaping the recv loop and tearing the socket down — which made a reconnect blank the
         chat (the _session_list TypeError, the user 2026-06-22). A genuine socket error still propagates."""
+        _quiet_touch()
         if _drive(msg, client):   # per-session drive ops (send/interrupt/ask/model/…) → the owning backend
             return
         if msg and msg.get("type") == "commentDropSeen":

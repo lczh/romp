@@ -218,6 +218,43 @@ class InjectedTurnDeadlockEndToEnd(unittest.TestCase):
                          "the hold is RECORDED — the silent drop is what made the deadlock unreadable")
         self.assertEqual(rec["sid"], SID)
 
+    def _ruled_on_mid_turn(self):
+        """2026-12-23: the last turn took a message in after it began; a judge ruled on that message, and the turn then ended."""
+        mid = INJ_T + 40
+        last = self.turns[-1]
+        last["atoms"] = [last["atoms"][0], {"type": "assistant", "t": INJ_T + 5}, {"type": "user", "author": "human", "t": mid},
+                         {"type": "assistant", "t": mid + 10}, {"type": "idle", "t": mid + 11, "end": NOW}]
+        self.store = _store({G1: _node(G1, "Ship the reconnect banner", log=_incident_log() + [
+            {"ev_t": mid, "src": "closer", "kind": "reopen", "why": "still going", "at": mid + 60}])})
+        return mid
+
+    def test_a_ruling_on_a_message_taken_in_mid_turn_is_about_a_turn_that_ended(self):
+        # the walk measured the turn by its START, so this ruling read as one on a turn still running: held for good
+        self._ruled_on_mid_turn()
+        self.assertTrue(self._tick(), "the turn ended, so the card gets its status check")
+        self.assertEqual(len(self.sent), 1)
+        self.assertEqual(km._auto_nudge_data().get("deferred") or {}, {})
+
+    def test_the_mint_and_the_sweep_never_undo_each_other(self):
+        # the loop itself: whatever the evidence's time against the turn, a record the walk mints outlives the next sweep, so a
+        # quiet board writes the ledger once and not once a second
+        mid = self._ruled_on_mid_turn()
+        for ev in (INJ_T - 5, INJ_T, INJ_T + 1, mid, mid + 10, mid + 11, mid + 500):
+            self.store = _store({G1: _node(G1, "Ship the reconnect banner", log=[
+                {"ev_t": ev, "src": "closer", "kind": "reopen", "why": "still going", "at": ev + 60}])})
+            held = []
+            km._nudge_fire_list(self.store, [(G1, 1, False)], arm_t=ARM_T, seen_t=km._watched_until(self.turns), held=held)
+            minted = any(why == jd.WHY_TURN_IN_FLIGHT for _f, why, _ev in held)
+            popped = km._watched_until(self.turns) >= ev
+            self.assertNotEqual(minted, popped, "evidence at %+d s from the turn's start" % (ev - INJ_T))
+
+    def test_an_idle_span_does_not_stretch_what_was_watched(self):
+        self._ruled_on_mid_turn()
+        self.assertEqual(km._watched_until(self.turns), INJ_T + 50, "the last real record, not the span that runs to now")
+        self.assertEqual(km._watched_until([]), 0)
+        self.assertEqual(km._watched_until([{"t": 5, "ended": False}]), 0)
+        self.assertEqual(km._watched_until([{"t": 5, "end": 9, "ended": True, "atoms": []}]), 9, "no atoms to read: the turn's end")
+
     def test_a_wedged_hold_still_fires_on_the_owning_pass(self):
         self.turns[-1]["ended"] = False
         self._tick()

@@ -3599,6 +3599,17 @@ The snapshot's fields, all plain numbers (`ms` is milliseconds of wall time):
   slow write that is working is never called stuck. A kind with no completed
   write yet, or a platform with no per-thread CPU clock (macOS), is not
   judged; its age and the backlog show here either way.
+- `memos.quietPace`: the loops' longer rest on a quiet board. `paceS` is
+  the setting in seconds (0.0 when off), `rests` how many pusher rests ran
+  past the usual half second since boot, `streak` how many idle cycles stand
+  in a row. The setting is a bare value in the file `quiet-pace` under the
+  state directory, read again whenever its stat moves: a number of seconds
+  up to 5, or `on` for 2; no file, `off`, `0`, `no` or `false` leave both
+  loops on the half second. A board is quiet when no session is working,
+  spawning, retrying or holding background work, the last eight cycles
+  changed and sent nothing, and no page has sent anything for ten seconds.
+  An event ends the rest at once. What can show later, by at most the pace,
+  is only what no event announces, such as a file another process wrote.
 - `jobs.gate`: the event-driven jobs pass, stage one, which observes and
   skips nothing. The jobs loop rests half a second after a pass and then
   runs every job again, whether or not anything a job reads changed, so a
