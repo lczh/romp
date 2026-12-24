@@ -11,6 +11,8 @@
 //!     -> {"id", "tree", "inputs", "entry", "why", "ms": [parse, derive], "held": bytes}
 //!
 //!     and "mem": the facts only the kernel's memory has, for helpers.rs, whose verdicts come back as "helpers": {key: verdict}
+//! With "ask": true nothing is handed over that this side can read: the snapshot's session holds only what the kernel's memory has,
+//! `want` is null, and the answer carries the part itself, "part": text (null when refused).
 //! `inputs` is whether the files read here say what the kernel handed over. The part is derived over them where they do.
 //! `tree`, `inputs` and `entry` are "same", "diff", "refused", "raced" (a file moved on since Python read it) or "none" (not asked).
 
@@ -321,7 +323,57 @@ fn given<T: serde::de::DeserializeOwned>(v: Value) -> Result<Both<T>, String> {
     Ok(Both { json: Rc::new(v), typed: Rc::new(typed) })
 }
 
+/// The peers a store names: whose work it handed over, whose it is, whom it waits on; and every live session, which its mail may.
+fn peers_of(store: &Value, live: &Value, sid: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let mut add = |v: &Value| {
+        if let Some(p) = text(v).filter(|p| !p.is_empty() && !p.contains(':') && !p.contains('/') && *p != sid)
+            && !out.iter().any(|x| x == p)
+        {
+            out.push(p.to_string());
+        }
+    };
+    if let Value::Object(nodes) = get(store, "nodes") {
+        for (_, n) in nodes {
+            add(get(get(n, "handoff"), "peer"));
+            add(get(get(n, "origin"), "peer"));
+            list(get(n, "awaitingPeers")).iter().for_each(&mut add);
+        }
+    }
+    if let Value::Object(l) = live {
+        l.iter().for_each(|(k, _)| add(&s(k)));
+    }
+    out
+}
+
+/// For an ask: everything read here, nothing compared. The verdict is "raced" when a file changed after the kernel's own derivation
+/// began ("since"; absent where the kernel makes no part of its own).
+fn read_all(msg: &Value, snap: &mut Value, sid: &str, files: &mut Files) -> Result<(Readings, &'static str, String), String> {
+    let o = get(msg, "own");
+    let dir = |k: &str| text(get(o, k)).unwrap_or("");
+    let own = Own { goals: dir("goals"), overrides: dir("overrides"), captions: dir("captions"), names: dir("names"), flags: dir("flags") };
+    let mut out = Readings { captions: Some(own.captions(files, sid)?), ..Readings::default() };
+    let mut on = vec![own.captions_file(sid), PathBuf::from(own.flags), PathBuf::from(own.names).join(sid)];
+    on.extend(own.store_files(sid));
+    let mine = own.store(files, sid)?;
+    let peers = peers_of(&mine.json, get(snap, "liveMap"), sid);
+    out.stores.insert(sid.to_string(), mine);
+    let facts = member(snap, "sessions").and_then(|g| member(g, sid)).ok_or("no session in the snapshot")?;
+    put(facts, "names", own.names(sid)?);
+    put(facts, "flags", own.flags(files, sid)?);
+    let mut rows = Vec::new();
+    for p in peers {
+        on.extend(own.store_files(&p));
+        rows.push((p.clone(), obj(vec![("names", own.names(&p)?), ("flags", own.flags(files, &p)?), ("store", Value::Null)])));
+        out.stores.insert(p.clone(), own.store(files, &p).map_err(|e| format!("a peer's {e}"))?);
+    }
+    put(snap, "peers", Value::Object(rows));
+    let raced = num(get(o, "since")).is_some_and(|t| moved(&on, t.as_f64()));
+    Ok((out, if raced { "raced" } else { "same" }, String::new()))
+}
+
 struct Answer {
+    part: Option<String>,
     tree: &'static str,
     inputs: &'static str,
     /// Each helper answered here, by its key in the snapshot.
@@ -332,10 +384,10 @@ struct Answer {
 }
 
 fn answer(msg: &Value, sessions: &mut HashMap<String, Session>, mail: &mut Mail, cache: &mut Files, tick: u64) -> Answer {
-    let mut a = Answer { tree: "none", inputs: "none", helpers: vec![], entry: "none", why: String::new(), ms: [0.0; 2] };
+    let mut a = Answer { part: None, tree: "none", inputs: "none", helpers: vec![], entry: "none", why: String::new(), ms: [0.0; 2] };
     let raced = |mut a: Answer| {
         a.tree = "raced";
-        if *get(msg, "want") != Value::Null {
+        if *get(msg, "want") != Value::Null || *get(msg, "ask") == Value::Bool(true) {
             a.entry = "raced";
         }
         a
@@ -348,7 +400,7 @@ fn answer(msg: &Value, sessions: &mut HashMap<String, Session>, mail: &mut Mail,
     let files: Vec<String> = list(get(msg, "files")).iter().filter_map(text).map(str::to_string).collect();
     let refuse = |mut a: Answer, why: String| {
         a.tree = "refused";
-        if *get(msg, "want") != Value::Null {
+        if *get(msg, "want") != Value::Null || *get(msg, "ask") == Value::Bool(true) {
             a.entry = "refused";
         }
         a.why = why;
@@ -395,11 +447,17 @@ fn answer(msg: &Value, sessions: &mut HashMap<String, Session>, mail: &mut Mail,
     }
     let t1 = Instant::now();
     let mut snap = get(get(msg, "case"), "snapshot").clone();
-    let (readings, inputs, why) = match own_inputs(msg, &mut snap, &sid, cache) {
+    let asked = *get(msg, "ask") == Value::Bool(true);
+    let read = if asked { read_all(msg, &mut snap, &sid, cache) } else { own_inputs(msg, &mut snap, &sid, cache) };
+    let (readings, inputs, why) = match read {
         Ok(x) => x,
-        Err(e) => return refuse(a, format!("what was handed over: {e}")),
+        Err(e) => return refuse(a, e),
     };
     a.inputs = inputs;
+    if asked && inputs == "raced" {
+        a.entry = "raced";
+        return a;
+    }
     if !why.is_empty() {
         a.why = format!("{}{}{why}", a.why, if a.why.is_empty() { "" } else { "; " });
     }
@@ -444,8 +502,15 @@ fn answer(msg: &Value, sessions: &mut HashMap<String, Session>, mail: &mut Mail,
             a.helpers.push((key.clone(), verdict));
         }
     }
-    let Some(want) = text(get(msg, "want")) else { return a };
-    let answers = world.all(get(facts, "recorded"));
+    let want = text(get(msg, "want"));
+    if want.is_none() && !asked {
+        return a;
+    }
+    let t1 = if asked { Instant::now() } else { t1 };
+    let answers = match world.all(get(facts, "recorded"), asked) {
+        Ok(v) => v,
+        Err(e) => return refuse(a, e),
+    };
     if let Some(f) = member(&mut snap, "sessions").and_then(|x| member(x, &sid)) {
         put(f, "recorded", answers);
     }
@@ -455,7 +520,17 @@ fn answer(msg: &Value, sessions: &mut HashMap<String, Session>, mail: &mut Mail,
             a.why = format!("{}{}{e}", a.why, if a.why.is_empty() { "" } else { "; " });
         }
         Ok(got) => {
-            let same = dumps(&got) == want;
+            let text = dumps(&got);
+            let Some(want) = want else {
+                if text.contains(layer6::NOT_RECORDED) {
+                    return refuse(a, "the part asked for what was not read".into());
+                }
+                a.part = Some(text);
+                a.entry = "given";
+                a.ms[1] = t1.elapsed().as_secs_f64() * 1e3;
+                return a;
+            };
+            let same = text == want;
             a.entry = if same { "same" } else { "diff" };
             if !same {
                 let d = decode(want.as_bytes()).ok().and_then(|w| differ(&w, &got, "$")).unwrap_or_else(|| "the text alone".into());
@@ -518,12 +593,12 @@ fn main() {
                 let got = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| answer(&msg, &mut sessions, &mut mail, &mut files, tick as u64)));
                 let a = got.unwrap_or_else(|_| {
                     sessions.remove(text(get(&msg, "sid")).unwrap_or(""));
-                    Answer { tree: "refused", inputs: "none", helpers: vec![], entry: "refused", why: "a panic".into(), ms: [0.0; 2] }
+                    Answer { part: None, tree: "refused", inputs: "none", helpers: vec![], entry: "refused", why: "a panic".into(), ms: [0.0; 2] }
                 });
                 (get(&msg, "id").clone(), a)
             }
             Err(e) => {
-                (Value::Null, Answer { tree: "refused", inputs: "none", helpers: vec![], entry: "refused", why: format!("the line: {}", e.reason()), ms: [0.0; 2] })
+                (Value::Null, Answer { part: None, tree: "refused", inputs: "none", helpers: vec![], entry: "refused", why: format!("the line: {}", e.reason()), ms: [0.0; 2] })
             }
         };
         for x in sessions.values_mut() {
@@ -543,6 +618,7 @@ fn main() {
             ("inputs", s(a.inputs)),
             ("helpers", Value::Object(a.helpers.into_iter().map(|(k, v)| (k, s(v))).collect())),
             ("entry", s(a.entry)),
+            ("part", a.part.map_or(Value::Null, Value::Str)),
             ("why", s(&a.why)),
             ("ms", Value::Array(a.ms.iter().map(|m| Value::Float((m * 100.0).round() / 100.0)).collect())),
             ("held", Value::Int(held(&sessions) as i64)),

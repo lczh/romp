@@ -249,9 +249,9 @@ impl Store {
     /// Let go of the bytes of `path` but the last lines, about `keep` bytes of them.
     pub fn release(&mut self, path: &Path, keep: usize) {
         let Some(e) = self.entries.get_mut(path).filter(|e| e.held > keep.saturating_mul(2)) else { return };
-        // the first line that starts within the bytes kept; the last line stays whatever its size, for the tail guard
-        let from = e.offset - keep as u64;
-        let i = e.lines.partition_point(|l| l.off < from).min(e.lines.len().saturating_sub(1));
+        // the line the kept bytes begin in, and at least what the tail guard compares
+        let from = e.offset.saturating_sub((keep as u64).max(TAIL_GUARD));
+        let i = e.lines.partition_point(|l| l.off <= from).saturating_sub(1);
         let Some(at) = e.lines.get(i).map(|l| l.off).filter(|at| *at > e.gone) else { return };
         let mut tail = Vec::with_capacity((e.offset - at) as usize);
         for (b, s) in e.blocks.iter().zip(&e.starts) {

@@ -4186,6 +4186,17 @@ worlds with placed goals, live agents and their own files, watches and overlays;
 No answer differs. Of 18 planted mistakes, 16 were caught at once and two only after the random worlds were made to reach them (a
 subagent's reply between a cap and its retry; a relayed message's recall).
 
+**Asked, not shown.** With all of that read on this side, the kernel now sends only what its own memory has (the live rows, the
+board, a click, its boot time) and gets the part back as text, which it holds against its own to the letter: the exchange a kernel
+that served these parts would use. A file saved between Python's reading and this one is a race, not a difference. Handing every
+input over and comparing each remains for finding where the two part (`check_shadow.py --handed`).
+
+**Speed and memory.** The first version took about 80 ms a part where Python takes 13: the logic was under 2 ms, the rest was the
+tree and the stores turned into text and back at every question, and transcripts read again because only six sessions were kept.
+An atom is now converted once and holds only what the types name; stores, captions and flags are read again only when their stamps
+move; a transcript's older bytes are let go after an answer. Warm, on 11 real sessions (400 MB of transcripts): 4 ms of work and
+7.5 ms with the exchange, whose message still carries the turns for comparison. 495 MB where it was 829.
+
 **What it does not show.** The live row is the backend's, and the board-wide inputs (cleared cards, the wait-for graph, nudge
 records, stalls) are still handed over. The part itself is served by Python.
 

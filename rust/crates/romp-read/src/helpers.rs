@@ -467,19 +467,21 @@ impl World<'_> {
         Ok(Value::Bool(true))
     }
 
-    /// Every helper's answer from here, for the part to be derived over; the kernel's own, for one refused.
-    pub fn all(&self, handed: &Value) -> Value {
+    /// Every helper's answer from here, for the part to be derived over; the kernel's own, for one refused, unless this is an `ask`,
+    /// which has none.
+    pub fn all(&self, handed: &Value, ask: bool) -> Result<Value, String> {
         let both = Value::Object(vec![("idle=true".into(), Value::Null), ("idle=false".into(), Value::Null)]);
-        Value::Object(KEYS.iter().filter_map(|k| {
+        let mut out = Vec::new();
+        for k in KEYS {
             let was = get(handed, k);
-            let ask = if *k == "sessionAwaiting" { &both } else { was };
-            let v = match self.answer(k, ask)? {
-                Ok(v) => v,
-                Err(_) if matches!(handed, Value::Object(o) if o.iter().any(|(n, _)| n == k)) => was.clone(),
-                Err(_) => return None, // the part raises if it asks
-            };
-            Some((k.to_string(), v))
-        }).collect())
+            match self.answer(k, if k == "sessionAwaiting" { &both } else { was }).expect("a helper of ours") {
+                Ok(v) => out.push((k.to_string(), v)),
+                Err(e) if ask => return Err(format!("{k}: {e}")),
+                Err(_) if matches!(handed, Value::Object(o) if o.iter().any(|(n, _)| n == k)) => out.push((k.to_string(), was.clone())),
+                Err(_) => {} // the part raises if it asks
+            }
+        }
+        Ok(Value::Object(out))
     }
 
     /// The answer to one helper by its key in the snapshot.

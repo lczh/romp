@@ -703,7 +703,7 @@ fn layer2_dump(dir: &Path, plant: Option<Plant2>) -> Result<bool, String> {
         if sess["sid"].as_str() != Some(sid.as_str()) {
             return Err(format!("layer2.json's sessions are out of order at {sid}"));
         }
-        let store: Option<&GoalStore> = facts.get(sid).and_then(|f| f.store.as_ref()).and_then(Option::as_ref);
+        let store: Option<&GoalStore> = facts.get(sid).and_then(|f| f.store.as_ref()).and_then(Option::as_deref);
         cov.seams += store
             .and_then(|s| s.seams.as_ref())
             .and_then(Option::as_ref)
@@ -973,7 +973,7 @@ fn layer3_dump(dir: &Path, plant: Option<Plant3>) -> Result<bool, String> {
         if sess["sid"].as_str() != Some(sid.as_str()) {
             return Err(format!("layer3.json's sessions are out of order at {sid}"));
         }
-        let store: Option<&GoalStore> = facts.get(sid).and_then(|f| f.store.as_ref()).and_then(Option::as_ref);
+        let store: Option<&GoalStore> = facts.get(sid).and_then(|f| f.store.as_ref()).and_then(Option::as_deref);
         let turns: &[Turn] = tree.as_ref().and_then(|t| t.turns.as_deref()).unwrap_or_default();
         n_turns += turns.len();
         let w = layer3::feed_seg_walk(tree.as_ref().map(|_| turns), store);
@@ -1135,7 +1135,7 @@ fn layer4_dump(dir: &Path, plant: Option<Plant4>) -> Result<bool, String> {
             return Err(format!("layer4.json's sessions are out of order at {sid}"));
         }
         let f = facts.get(sid).ok_or_else(|| format!("snapshot.json: no facts for {sid}"))?;
-        let store: Option<&GoalStore> = f.store.as_ref().and_then(Option::as_ref);
+        let store: Option<&GoalStore> = f.store.as_ref().and_then(Option::as_deref);
         let rec = f.recorded.as_ref().ok_or_else(|| format!("snapshot.json: no recorded answers for {sid}"))?;
         let turns: &[Turn] = tree.as_ref().and_then(|t| t.turns.as_deref()).unwrap_or_default();
         let w = layer3::feed_seg_walk(tree.as_ref().map(|_| turns), store);
@@ -1315,7 +1315,7 @@ fn layer5_dump(dir: &Path, plant: Option<Plant5>) -> Result<bool, String> {
             return Err(format!("layer5.json's sessions are out of order at {sid}"));
         }
         let f = facts.get(sid).ok_or_else(|| format!("snapshot.json: no facts for {sid}"))?;
-        let store: Option<&GoalStore> = f.store.as_ref().and_then(Option::as_ref);
+        let store: Option<&GoalStore> = f.store.as_ref().and_then(Option::as_deref);
         let rec = f.recorded.as_ref().ok_or_else(|| format!("snapshot.json: no recorded answers for {sid}"))?;
         n_nodes += store.and_then(|s| s.nodes.as_ref()).map_or(0, OMap::len);
         n_turns += tree.as_ref().and_then(|t| t.turns.as_ref()).map_or(0, Vec::len);
@@ -1327,7 +1327,7 @@ fn layer5_dump(dir: &Path, plant: Option<Plant5>) -> Result<bool, String> {
             live: live.is_some_and(|m| m.get(sid).is_some()),
             tree: tree.as_ref(),
             store,
-            captions: f.captions.as_ref().and_then(Option::as_ref),
+            captions: f.captions.as_ref().and_then(Option::as_deref),
             cleared: &cleared,
             healed: rec.heal_session_tops.as_ref().unwrap_or(&empty_heal),
         };

@@ -135,8 +135,9 @@ class On(_Shadowed):
         self.assertEqual({m["sid"] for m in asked}, set(fm.SIDS))
         for m in asked:
             self.assertEqual(len(m["seen"]), len(m["files"]) + 1)
-            self.assertEqual(json.loads(m["want"])["sid"] if "sid" in json.loads(m["want"]) else m["sid"], m["sid"])
-            self.assertEqual(set(m["case"]["snapshot"]["sessions"]), {m["sid"]})
+            self.assertEqual((m["ask"], m["want"]), (True, None), "it is asked for the part, not shown it")
+            self.assertEqual(m["case"]["snapshot"]["sessions"], {m["sid"]: {"leafOk": True}}, "and handed nothing it can read")
+            self.assertEqual(m["case"]["snapshot"]["peers"], {})
         self.assertEqual(self.sh.report()["heldBytes"], 7)
 
     def test_a_part_derived_before_any_parse_is_skipped(self):
@@ -653,6 +654,14 @@ class BackgroundWorkAsRustReadsIt(_Shadowed):
 
 
 class Reasons(unittest.TestCase):
+    def test_a_difference_is_named_by_its_place(self):
+        a = {"x": [1, {"y": "secret"}], "z": 1}
+        self.assertIsNone(rsh.differ(a, json.loads(json.dumps(a)), "$"))
+        for b, at in (({"x": [1, {"y": "other"}], "z": 1}, "$.x[1].y"), ({"x": [1], "z": 1}, "$.x: 2 items"), ({"z": 1, "x": []}, "$: keys"),
+                      ({"x": [True, {"y": "secret"}], "z": 1}, "$.x[0]"), ({"x": [1.0, {"y": "secret"}], "z": 1}, "$.x[0]")):
+            got = rsh.differ(a, b, "$")
+            self.assertTrue(got.startswith(at), got); self.assertNotIn("secret", got)
+
     def test_equal_causes_read_the_same(self):
         self.assertEqual(rsh.generic("a[12].b[x-y].c: 41 against 7"), rsh.generic("a[3].b[z].c: 9 against 100"))
         self.assertNotEqual(rsh.generic("a[1].b"), rsh.generic("a[1].c"))
@@ -660,7 +669,33 @@ class Reasons(unittest.TestCase):
 
 @unittest.skipUnless(REAL.exists(), "scripts/build-rust-ext.sh was not run")
 class TheRealProgram(_Shadowed):
+    def test_the_part_it_makes_is_pythons_to_the_letter(self):
+        with mock.patch.dict(os.environ, {"ROMP_READ_BIN": str(REAL)}):
+            self.word("on"); self.feed(); n = self.sh.n
+            self.assertTrue(until(lambda: n["answered"] == 3), dict(n))
+            self.assertEqual((n["tree same"], n["entry same"]), (3, 3), self.sh.report())
+            f = jd.GOALDIR / (fm.SIDS[0] + ".json")          # its own reading: a store changed behind the kernel's back is a difference, by place
+            real = self.sh.message
+
+            def later(*a, since=0):
+                m = real(*a)
+                if m["sid"] == fm.SIDS[0]:
+                    st = json.loads(f.read_text()); next(iter(st["nodes"].values()))["text"] = "another %d" % since; f.write_text(json.dumps(st))
+                m["own"]["since"] += since
+                return m
+            with mock.patch.object(self.sh, "message", side_effect=later):
+                self.feed()
+            self.assertTrue(until(lambda: n["answered"] == 6))
+            self.assertEqual((n["entry raced"], n["entry diff"]), (1, 0), "a store saved since is another version, no difference: %r" % self.sh.report())
+            with mock.patch.object(self.sh, "message", side_effect=lambda *a: later(*a, since=3600)):
+                self.feed()
+            self.assertTrue(until(lambda: n["answered"] == 9))
+            self.assertEqual(n["entry diff"], 1, self.sh.report())
+            self.assertTrue(any(".text" in w or "title" in w for w in self.sh.reasons), self.sh.report())
+            self.assertNotIn("another", (jd.STATE / rsh.LOG).read_text())
+
     def test_it_agrees_with_python_and_a_planted_change_is_caught(self):
+        self.sh.ask = False                                  # every input handed over, and each compared
         with mock.patch.dict(os.environ, {"ROMP_READ_BIN": str(REAL)}):
             self.word("on"); self.feed()
             n = self.sh.n
