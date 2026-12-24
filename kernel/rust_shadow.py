@@ -1,0 +1,349 @@
+"""The Rust read side's shadow (rust/SPIKE.md, M2.5). While STATE/rust-shadow says `on`, each session part of the feed the kernel
+derives (_feed_session_entry, on a memo miss) is handed to a small Rust process, rust/crates/romp-read, with the versions of the
+files it was derived from and the inputs that process does not read itself yet. It parses the transcript, derives the same part and
+says whether the two are the same. Nothing it answers is served: it is counted on /perf (memos.rustShadow), and a difference is
+written to STATE/rust-shadow.jsonl by its place, never by its text.
+
+Off (no file, or anything but `on`) nothing here runs but one stat a second. On, the feed's thread pays for the recording and one
+JSON dump per derived part; the process runs at the lowest priority, one part at a time, behind a short queue that drops the oldest."""
+import collections
+import json
+import os
+import queue
+import subprocess
+import sys
+import threading
+import time
+from pathlib import Path
+
+SETTING = "rust-shadow"
+LOG = "rust-shadow.jsonl"
+LOG_MAX = 1 << 20
+QUEUE = 32
+ANSWER_S = 60.0
+# the kernel's helpers whose answers the port reads from the snapshot: name -> (its key there, where its session id stands:
+# an argument's index, "path" for a transcript path, "row" for a session row). tools/rust-spike/dump_world.py has the same table.
+RECORDED = {"_closer_pending": ("closerPending", 0), "_interrupting": ("interrupting", 0), "_session_retrying": ("sessionRetrying", 0),
+            "_session_awaiting": ("sessionAwaiting", 0), "_bg_live_norm": ("bgLive", 0), "_api_error": ("apiError", "path"),
+            "_interrupted_by": ("interruptedBy", 1), "_peer_answered": ("peerAnswered", 0), "_heal_session_tops": ("healSessionTops", "path"),
+            "_awaiting_task_descs": ("awaitingTaskDescs", 0), "_warm_wanted": ("warmWanted", "row"), "_cap_switch_offer": ("capSwitchOffer", 0),
+            "_bg_owner_tops": ("bgOwnerTops", 0), "_bg_service_descs": ("bgServiceDescs", 0)}
+STORE_TRANSIENT = ("_unread", "_relayPending")
+
+
+def _plain(o):
+    if isinstance(o, (set, frozenset)):
+        return sorted(o)
+    return str(o)
+
+
+class Shadow:
+    def __init__(self, km):
+        self.km, self.jd, self.em = km, km.jd, km.em
+        self.key, self.on, self.looked = (), False, -9.0
+        self.tl = threading.local()
+        self.saved = []
+        self.q = queue.Queue(QUEUE)                         # a fresh one per install: its thread ends with it
+        self.stopped = False                                # its thread gave up: the next look removes the recorders
+        self.why = ""
+        self.n = collections.Counter()
+        self.reasons = collections.Counter()
+        self.ms = [0.0, 0.0]
+        self.held = 0
+        self.seq = 0
+
+    # ── the setting ──
+    def binary(self):
+        over = os.environ.get("ROMP_READ_BIN")
+        return Path(over) if over else Path(__file__).resolve().parent.parent / "rust" / "target" / "ext" / "romp-read"
+
+    def enabled(self):
+        """Read at most once a second; a flip installs or removes the recorders."""
+        if time.monotonic() - self.looked < 1.0:
+            return self.on
+        self.looked = time.monotonic()
+        if self.stopped and self.on:
+            self.uninstall()
+        p = self.jd.STATE / SETTING
+        try:
+            st = os.stat(p)
+            key = (st.st_mtime_ns, st.st_size, st.st_ino)
+        except OSError:
+            key = None
+        if key != self.key:
+            self.key = key
+            try:
+                want = key is not None and p.read_text().strip().lower() == "on"
+            except (OSError, ValueError):
+                want = False
+            if want and not self.binary().exists():
+                self.why = "no romp-read: scripts/build-rust-ext.sh builds it"
+                want = False
+            elif want:
+                self.why = ""
+            self.stopped = False
+            if want != self.on:
+                self.install() if want else self.uninstall()
+        return self.on
+
+    def install(self):
+        km, jd, tl = self.km, self.jd, self.tl
+
+        def patch(mod, name, make):
+            real = getattr(mod, name)
+            self.saved.append((mod, name, real))
+            setattr(mod, name, make(real))
+
+        def recorder(name, key, where):
+            def make(real):
+                def call(*a, **k):
+                    r = real(*a, **k)
+                    rec = getattr(tl, "rec", None)
+                    if rec is not None:
+                        try:
+                            rec.answer(name, key, where, a, k, r)
+                        except Exception:                # noqa: BLE001 - what is recorded never changes what is answered
+                            rec.bad = "recording " + name
+                    return r
+                return call
+            return make
+        for name, (key, where) in RECORDED.items():
+            patch(km, name, recorder(name, key, where))
+
+        def reader(real):
+            def call(sid, *a, **k):
+                r = real(sid, *a, **k)
+                rec = getattr(tl, "rec", None)
+                if rec is not None and rec.body:
+                    rec.peers.setdefault(str(sid), r[0] if isinstance(r, tuple) else r)
+                return r
+            return call
+        for name in ("load_goals_shared_or_fault", "load_goals_shared", "load_goals"):
+            patch(jd, name, reader)
+
+        def caps(real):
+            def call(fsid, *a, **k):
+                r = real(fsid, *a, **k)
+                rec = getattr(tl, "rec", None)
+                if rec is not None and rec.body and str(fsid) == rec.sid:
+                    rec.captions = dict(r) if r is not None else None
+                return r
+            return call
+        patch(km, "_captions", caps)
+        self.on, self.q = True, queue.Queue(QUEUE)
+        threading.Thread(target=self.loop, args=(self.q,), daemon=True, name="rust-shadow").start()
+
+    def uninstall(self):
+        self.on = False
+        for mod, name, real in reversed(self.saved):
+            setattr(mod, name, real)
+        self.saved = []
+        q, self.q = self.q, queue.Queue(QUEUE)              # the thread sees its queue replaced, or this word if it is waiting
+        try:
+            q.put_nowait(None)
+        except queue.Full:
+            pass
+
+    # ── one session's derivation, on the feed's thread ──
+    def begin(self, s):
+        self.tl.rec = Record(s) if self.enabled() else None
+
+    def body(self):
+        """The key is taken and a derivation follows: from here the stores read are the body's."""
+        rec = getattr(self.tl, "rec", None)
+        if rec is not None:
+            rec.body = True
+
+    def end(self):
+        self.tl.rec = None
+
+    def offer(self, s, ctx, entry):
+        rec = getattr(self.tl, "rec", None)
+        if rec is None:
+            return
+        self.tl.rec = None                                  # what follows reads for itself
+        self.n["derived"] += 1
+        try:
+            msg = self.message(rec, s, ctx, entry)
+        except Exception as e:                              # noqa: BLE001 - counted, never the feed's problem
+            self.n["unsent"] += 1
+            self.reasons["unsent: %s" % type(e).__name__] += 1
+            return
+        if isinstance(msg, str):
+            self.n["skipped"] += 1
+            self.reasons["skipped: " + msg] += 1
+            return
+        self.seq += 1
+        msg["id"] = self.seq
+        line = json.dumps(msg, default=_plain)
+        while True:
+            try:
+                return self.q.put_nowait((self.seq, rec.sid, line))
+            except queue.Full:
+                try:
+                    self.q.get_nowait()
+                    self.n["dropped"] += 1
+                except queue.Empty:
+                    pass
+
+    def message(self, rec, s, ctx, entry):
+        """The line for romp-read, or a word for why this derivation is not one it can be asked."""
+        km, jd = self.km, self.jd
+        if rec.bad:
+            return rec.bad
+        if entry is None:
+            return "hidden"
+        if (entry or {}).get("faults"):
+            return "a faulted derivation"
+        sid, ps, path = rec.sid, ctx["ps"], str(s.get("path") or "")
+        ent = jd.parse_entry_for_leaf(path) if path else None
+        if ps is None or ent is None or len(ent) < 5 or not isinstance(ent[0], (tuple, list)):
+            return "no parse"
+        merged = ps is not ent[1]                           # live messages merged ahead of the disk: this side has no such tree
+        (fileset, cut), sdk = ent[0], ent[3]
+        states = str(jd.STATE / "states" / (sid + ".jsonl"))
+        files = jd._judge_candidates(sid, [path])
+        here = len(fileset) == len(files) + 1               # the key names the states log only where there is one (jd._parse_key_files)
+        if not here and len(fileset) != len(files):
+            return "another file set"
+        rows = [[p, m, n] for p, (m, n) in zip(sorted([*files, states] if here else files), fileset)]
+        if not here:
+            rows.append([states, None, None])               # and it must still be absent over there
+        turns = None if merged else [[t["id"], t["t"], t["end"], t["ended"], len(t["atoms"])] for t in ps["turns"]]
+        # the clock the tree was parsed at: it shows only as the end of an idle span still open then, and that end is the latest of all
+        now = max((t.get("end") or 0 for t in ent[1].get("turns") or ()), default=0) or None
+        msg = {"sid": sid, "leaf": path, "files": files, "sdk": bool(sdk), "cut": cut or None, "now": now, "states": states,
+               "postal": str(jd.MESSAGES), "seen": rows, "turns": turns, "case": None, "want": None}
+        if merged:
+            self.n["live"] += 1
+            return "live messages ahead of the disk"
+        peers = {}
+        for p, st in rec.peers.items():
+            if p != sid:
+                peers[p] = {"names": km._names_parts(p), "flags": km._session_flags().get(p), "store": strip(st)}
+        for p in entry.get("peers") or ():
+            if p not in peers and p != sid:
+                peers[p] = {"names": km._names_parts(p), "flags": km._session_flags().get(p), "store": strip(jd.load_goals_shared(p))}
+        dbg = ctx["dbg_rows"]
+        snap = {"schema": "romp-spike-snapshot/1", "world": {"now": ctx["now"]},
+                "alive": [{"sid": sid, "name": s["name"], "anchor": s.get("anchor"), "mtime": s.get("mtime"), "tree": "sent apart", "transcript": ""}],
+                "liveMap": {k: v for k, v in ctx["live_map"].items() if v is not None},
+                "board": {"cleared": sorted(ctx["cleared"] or ()), "jactive": sorted(x for x in ctx["jactive"] or () if x), "jauth": ctx["jauth_map"],
+                          "wmap": ctx["wmap"], "stalls": ctx["stalls"], "nudgeRecords": ctx.get("nudge_records"), "nudgeTimes": ctx.get("nudge_times"),
+                          "debug": dbg is not None, "debugRows": dbg, "notifyCards": {}, "downtime": list(km._downtime)},
+                "sessions": {sid: {"names": km._names_parts(sid), "flags": km._session_flags().get(sid), "leafOk": ctx["leaf_ok"],
+                                   "store": strip(ctx["store"]), "captions": rec.captions, "recorded": rec.answers}},
+                "peers": peers, "frameKeys": [], "frame": {}}
+        msg["case"], msg["want"] = {"snapshot": snap}, json.dumps(entry, default=str)
+        return msg
+
+    # ── the process, on its own thread ──
+    def spawn(self):
+        argv = [str(self.binary())]
+        if os.path.exists("/usr/bin/nice"):
+            argv = ["/usr/bin/nice", "-n", "19"] + argv
+        self.n["spawned"] += 1
+        return subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, start_new_session=True)
+
+    def loop(self, q):
+        proc, fails = None, 0
+        try:
+            while self.q is q:
+                item = q.get()
+                if item is None or self.q is not q:
+                    break
+                seq, sid, line = item
+                try:
+                    if proc is None or proc.poll() is not None:
+                        proc = self.spawn()
+                    watch = threading.Timer(ANSWER_S, proc.kill)       # an answer that never comes ends the process, not this thread
+                    watch.start()
+                    try:
+                        proc.stdin.write(line.encode() + b"\n"); proc.stdin.flush()
+                        back = proc.stdout.readline()
+                    finally:
+                        watch.cancel()
+                    if not back:
+                        raise OSError("the process ended")
+                    self.take(sid, json.loads(back))
+                    fails = 0
+                except Exception as e:                      # noqa: BLE001 - counted; the next part starts a fresh process
+                    self.n["lost"] += 1
+                    self.reasons["lost: %s" % type(e).__name__] += 1
+                    if proc is not None:
+                        proc.kill(); proc.wait()
+                    proc, fails = None, fails + 1
+                    if fails >= 5:
+                        self.why, self.stopped = "stopped after five failures in a row; write the setting again to retry", True
+                        break
+        finally:
+            if proc is not None:
+                proc.kill(); proc.wait()
+
+    def take(self, sid, a):
+        self.n["answered"] += 1
+        for part in ("tree", "entry"):
+            self.n["%s %s" % (part, a.get(part))] += 1
+        self.ms[0] += (a.get("ms") or [0, 0])[0]; self.ms[1] += (a.get("ms") or [0, 0])[1]
+        self.held = a.get("held") or 0
+        if "diff" in (a.get("tree"), a.get("entry")) or "refused" in (a.get("tree"), a.get("entry")):
+            why = str(a.get("why") or "")
+            self.reasons[generic(why)] += 1
+            p = self.jd.STATE / LOG
+            try:
+                if p.exists() and p.stat().st_size > LOG_MAX:
+                    os.replace(p, str(p) + ".1")
+                with open(p, "a", encoding="utf-8") as f:
+                    f.write(json.dumps({"t": int(time.time()), "sid": sid, "tree": a.get("tree"), "entry": a.get("entry"), "why": why}) + "\n")
+            except OSError:
+                pass
+
+    def report(self):
+        return {"on": self.on, "why": self.why, "queued": self.q.qsize(), "parseMs": round(self.ms[0], 1), "deriveMs": round(self.ms[1], 1),
+                "heldBytes": self.held, "counts": dict(self.n), "reasons": dict(self.reasons.most_common(12))}
+
+
+def generic(why):
+    """A reason without its indexes and ids, so equal causes count together."""
+    out, depth = [], 0
+    for ch in why:
+        if ch == "[":
+            depth += 1
+            out.append("[")
+        elif ch == "]":
+            depth = max(0, depth - 1)
+            out.append("]")
+        elif not depth:
+            out.append("#" if ch.isdigit() else ch)
+    s = "".join(out)
+    while "##" in s:
+        s = s.replace("##", "#")
+    return s[:160]
+
+
+def strip(st):
+    return None if st is None else {k: v for k, v in dict(st).items() if not str(k).startswith("_base") and k not in STORE_TRANSIENT}
+
+
+class Record:
+    """What one session's key and body asked the helpers, and which stores they read."""
+
+    def __init__(self, s):
+        self.sid, self.path = str(s["sid"]), str(s.get("path") or "")
+        self.answers, self.peers, self.captions, self.body, self.bad = {}, {}, None, False, ""
+
+    def answer(self, name, key, where, a, k, r):
+        if where == "path":
+            mine = str(a[0]) == self.path
+        elif where == "row":
+            mine = str(a[0]["sid"]) == self.sid
+        else:
+            mine = str(a[where]) == self.sid
+        if not mine:
+            return
+        if name == "_session_awaiting":
+            idle = a[2] if len(a) > 2 else k.get("idle")
+            stamp = a[3] if len(a) > 3 else k.get("stamp", False)
+            self.answers.setdefault(key, {})["idle=%s%s" % (json.dumps(bool(idle)), ",stamp=true" if stamp else "")] = r
+        else:
+            self.answers[key] = r

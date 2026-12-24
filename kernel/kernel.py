@@ -56,6 +56,7 @@ cm = load_source("romp_colormap", HERE / "colormap.py")  # age → recency tint
 pal = load_source("romp_palette", HERE / "palette.py")  # session-identity palettes (selectable)
 sb = load_source("romp_session_backend", HERE / "session_backend.py")  # the SessionBackend ABC
 lg = load_source("romp_logins", HERE / "logins.py")  # stored Claude logins (T346): the registry beside the machine's own login
+rsh = load_source("romp_rust_shadow", HERE / "rust_shadow.py")   # the Rust read side's shadow (STATE/rust-shadow, off by default)
 gcf = load_source("romp_gc_freeze", HERE / "gc_freeze.py")  # Road B for #1735: freeze the loaded decoded heap out of the collector's walk
 cpr = load_source("romp_cli_prices", HERE / "cli_prices.py")  # Claude Code's own per-call prices: the one table that prices tokens
 # the progress-note store (2026-11-06): the SDK backend files the marks, the chat build reads them; one module object
@@ -1487,6 +1488,7 @@ class _PerfStats:
         memos["quietPace"] = {"paceS": _quiet_pace(), "rests": _QUIET["rests"], "streak": _QUIET["streak"],
                               "stood": _BOARD["stood"], "pushes": _BOARD["full"], "tabStood": _BOARD["tabStood"], "late": _BOARD["late"],
                               "tabLate": dict(_BOARD["tabLate"])}   # STATE/quiet-pace
+        memos["rustShadow"] = _rust_shadow().report()
         memos["convergeDeclined"] = _CONVERGE_DECLINED[0]   # converges that asked no restart because this kernel was leaving
         memos["sessionsListing"] = {k: (dict(v) if isinstance(v, dict) else v) for k, v in _SESSIONS_LISTING.items()   # the
                                     if k in ("built", "threadsBuilt", "claimsBuilt", "served", "byFsidServed", "requestBuilt",   # cycle's
@@ -57269,6 +57271,29 @@ def _feed_fold_session(sid, entry_json, dec, now, cmap, bells, name, asks, worki
 _FEED_FRAME_LISTS = ("items", "asks", "working", "awaiting", "stateUnknown", "order", "sessions", "ledgers", "hosts", "pendingHosts", "pendingDead")
 
 
+class _KernelSelf:
+    """This module's globals as attributes, for the shadow: it is loaded under many names, and not always from sys.modules."""
+
+    def __getattr__(self, name):
+        try:
+            return globals()[name]
+        except KeyError:
+            raise AttributeError(name) from None
+
+    def __setattr__(self, name, value):
+        globals()[name] = value
+
+
+_RUST_SHADOW = [None]
+
+
+def _rust_shadow():
+    """The process's one shadow (rust_shadow.Shadow), made when first asked for."""
+    if _RUST_SHADOW[0] is None:
+        _RUST_SHADOW[0] = rsh.Shadow(_KernelSelf())
+    return _RUST_SHADOW[0]
+
+
 def build_feed(now, live_map=None):
     """The {type:"feed"} message the tuned feed.js bundle consumes (ui-parity.md: feed = ADAPT).
     Goals map onto the AskItem/AskTreeNode shape the render already speaks: the goal tree IS the
@@ -57347,14 +57372,17 @@ def build_feed(now, live_map=None):
             #                                                          warm-to-stale re-read reads its parse component
             #                                                          (2026-09-18). Set for EVERY session, None when cold:
             #                                                          ctx is one dict across the loop (the peer_facts idiom)
+            _rust_shadow().begin(s)                      # records what the key and the body ask, when the shadow is on
             key = _feed_session_key(s, tm, ctx, prev)
             if ent is not None and ent[0] == key:
                 _feed_memo_count("hit")
             else:
                 _feed_memo_miss(ent[0] if ent is not None else None, key)
                 _feed_memo_count("derived")
+                _rust_shadow().body()
                 with _feed_sub_reads() as sub_reads:     # what the derivation reads of the subagents trees (2026-10-23)
                     entry = _feed_session_entry(s, ctx)
+                _rust_shadow().offer(s, ctx, entry)      # before the entry takes what this loop adds to it
                 ctx["sub_reads"] = sub_reads
                 sub_rec = _feed_sub_record(sub_reads)
                 if entry is not None and sub_rec is not None:
@@ -57366,6 +57394,7 @@ def build_feed(now, live_map=None):
                 js, dec = js_new, None                   # the fold's objects come from the string on a miss too, so a hit and
                 #                                          a miss hand the board the same shapes, byte for byte
         except Exception as e:
+            _rust_shadow().end()
             _feed_derive_complain(fsid, s["name"], e, prev is not None)
             if prev is None:
                 if ent is not None:
@@ -57383,6 +57412,7 @@ def build_feed(now, live_map=None):
         heal_total += _heal
         hidden_total += _hid
         cold_parse = cold_parse or _cold
+    _rust_shadow().end()
     _feed_memo_forget({s["sid"] for s in alive})     # a departed session's entry drops with it
     _feed_fold_forget()                              # ...and the fold's record of it, or of a string the memo let go
     with _feed_memo_lock:

@@ -65,6 +65,7 @@ EXPECTED_NEUTRALIZED = {
     "km._warm_fleet_bg", "km._system_notify", "km._push_notify", "km._push_forward",
     "km._badge_push", "km._repo_index_spawn",   # the repo listing's refresh thread, run inline (2026-10-07)
     "romp_kernel_perf_bench.subprocess", "romp_judge.subprocess", "romp_sdk_backend.subprocess",
+    "romp_rust_shadow.subprocess",   # the Rust shadow's process (STATE/rust-shadow, off by default)
     "romp_credentials.subprocess",   # loaded by sdk_backend; its credential helper runs as a subprocess (review find, 2026-09-08)
     "km._atomic_write (shadowed)", "km._read_state_json (shadow overlay)", "km._order_audit_path (shadowed)",
     "em.set_checkpoint_dir (shadowed)",   # the event model's checkpoint directory provider, pointed at the shadow

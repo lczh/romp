@@ -3646,6 +3646,19 @@ The snapshot's fields, all plain numbers (`ms` is milliseconds of wall time):
   sent something under a print that had not moved, and `tabLate` the
   signature components the print missed, by name: a component that shows
   there often belongs in the print.
+- `memos.rustShadow`: the Rust read side's shadow, off unless the file
+  `rust-shadow` under the state directory says `on` (read at most once a
+  second; it needs `scripts/build-rust-ext.sh` run once). On, each session's
+  part of the feed that the kernel derives is also derived by a separate
+  low-priority process, `romp-read`, from the session's transcript, and the
+  two are compared. Nothing it answers is shown anywhere. `counts` holds
+  `derived` (parts the kernel derived), `answered`, `tree same`/`tree diff`
+  and `entry same`/`entry diff` (the parsed transcript and the part),
+  `refused` (the port says why it cannot answer), `raced` (a file moved in
+  between), `skipped` (nothing to compare, by reason), `dropped` (its queue
+  of 32 was full) and `lost` (the process failed; five in a row stop it).
+  `reasons` counts the causes, and each difference is a row in
+  `rust-shadow.jsonl`, named by its place in the part and never by its text.
 - `jobs.gate`: the event-driven jobs pass, stage one, which observes and
   skips nothing. The jobs loop rests half a second after a pass and then
   runs every job again, whether or not anything a job reads changed, so a
