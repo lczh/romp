@@ -243,7 +243,7 @@ class Shadow:
                       "flags": str(jd.STATE / "session-flags.json"), "since": rec.since - SINCE_S}
         # what the helpers know that no file says (helpers.rs)
         msg["mem"] = {"clicked": rec.clicked, "boot": km._STARTED, "closerOn": bool(jd.CLOSER_ON), "keyPresent": bool(km._auth_key_present()),
-                      "usage": str(jd.STATE / "usage.json")}
+                      "usage": str(jd.STATE / "usage.json"), "state": str(jd.STATE)}
         msg["case"], msg["want"] = {"snapshot": snap}, json.dumps(entry, default=str)
         return msg
 

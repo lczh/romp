@@ -2,6 +2,8 @@
 //! row (kernel.py; kernel/rust_shadow.py RECORDED has their list). The few facts that are nowhere but in the kernel's memory come
 //! with the message as plain values ("mem"). Each answer is compared with the one Python gave and used where they agree; the ones
 //! not here yet stay Python's.
+use crate::background::{self, Tasks};
+use crate::waits::Waits;
 use crate::{get, int, list, s, text, truthy};
 use romp_events::author::author_of;
 use romp_events::pytime::{parse_us, parse_z};
@@ -11,10 +13,12 @@ use romp_json::Value;
 use romp_transcript::{Entry, Store};
 use romp_views::pystr::strip;
 use romp_views::record::Num;
-use std::path::Path;
+use std::cell::RefCell;
+use std::path::{Path, PathBuf};
 
 /// What the helpers read, for one session.
 pub struct World<'a> {
+    pub sid: &'a str,
     pub leaf: &'a str,
     /// The live row (`live_map[sid]`), null without one.
     pub live: &'a Value,
@@ -26,6 +30,10 @@ pub struct World<'a> {
     pub files: &'a Store,
     pub states_path: &'a str,
     pub goal_path: String,
+    /// The state directory.
+    pub state: PathBuf,
+    pub waits: Result<&'a Waits, &'a String>,
+    pub tasks: RefCell<&'a mut Tasks>,
 }
 
 type Answer = Result<Value, String>;
@@ -182,6 +190,10 @@ impl World<'_> {
             Value::Object(o) => o.iter().find(|(n, _)| n == k).map(|(_, v)| v).ok_or_else(|| format!("no {k} in the message")),
             _ => Err("no facts from the kernel".into()),
         }
+    }
+
+    fn entry(&self) -> Option<&Entry> {
+        self.files.get(Path::new(self.leaf))
     }
 
     fn users(&self) -> impl Iterator<Item = &Atom> {
@@ -395,6 +407,9 @@ impl World<'_> {
             "apiError" => self.api_error(),
             "capSwitchOffer" => self.cap_switch_offer(),
             "interruptedBy" => self.interrupted_by(),
+            "peerAnswered" => self.waits.map(|w| w.answered(self.sid)).map_err(String::clone),
+            "bgLive" => background::live(self.sid, self.live, &self.state, self.entry(), &mut self.tasks.borrow_mut()),
+            "healSessionTops" => background::session_tops(self.store, self.entry(), &mut self.tasks.borrow_mut()),
             _ => return None,
         })
     }

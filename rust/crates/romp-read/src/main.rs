@@ -14,18 +14,23 @@
 //! `inputs` is whether the files read here say what the kernel handed over. The part is derived over them where they do.
 //! `tree`, `inputs` and `entry` are "same", "diff", "refused", "raced" (a file moved on since Python read it) or "none" (not asked).
 
+mod background;
 mod helpers;
 mod inputs;
+mod waits;
 
+use background::Tasks;
 use helpers::World;
 use inputs::{Own, Read, moved};
 use romp_events::author::Postal;
+use waits::Waits;
 use romp_events::live::Live;
 use romp_events::tree::{Parse, Tree, postal_index};
 use romp_json::{Value, dumps};
 use romp_transcript::{Store, decode, py_mtime};
 use romp_views::record::Num;
 use romp_views::{layer6, load};
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::io::{BufRead, Write};
 use std::path::Path;
@@ -37,15 +42,16 @@ const KEEP: usize = 6;
 const KEEP_BYTES: usize = 400 << 20;
 
 struct Session {
+    tasks: Tasks,
     store: Store,
     live: Live,
     used: u64,
 }
 
-#[derive(Default)]
 struct Mail {
     store: Option<Store>,
     index: Postal,
+    waits: Result<Waits, String>,
     read: (u64, usize),
     version: u64,
 }
@@ -123,6 +129,12 @@ fn rows(store: &mut Store, path: &str) -> Result<Vec<Value>, String> {
     e.lines().map(|l| l.decode().map_err(|e| e.reason().to_string())).collect()
 }
 
+impl Default for Mail {
+    fn default() -> Mail {
+        Mail { store: None, index: Postal::default(), waits: Ok(Waits::default()), read: (0, 0), version: 0 }
+    }
+}
+
 impl Mail {
     fn bring(&mut self, path: &str) -> Result<(), String> {
         let store = self.store.get_or_insert_with(Store::new);
@@ -131,6 +143,7 @@ impl Mail {
         if now != self.read {
             let rows = rows(store, path)?;
             self.index = postal_index(&rows).map_err(|e| e.0.to_string())?;
+            self.waits = Waits::of(&rows);
             self.read = now;
             self.version += 1;
         }
@@ -169,6 +182,19 @@ fn differ(a: &Value, b: &Value, at: &str) -> Option<String> {
             };
             Some(format!("{at}: {} against {}", kind(a), kind(b)))
         }
+    }
+}
+
+/// The value with the keys of its dicts in order.
+fn sorted(v: &Value) -> Value {
+    match v {
+        Value::Array(a) => Value::Array(a.iter().map(sorted).collect()),
+        Value::Object(o) => {
+            let mut o: Vec<_> = o.iter().map(|(k, v)| (k.clone(), sorted(v))).collect();
+            o.sort_by(|a, b| a.0.cmp(&b.0));
+            Value::Object(o)
+        }
+        v => v.clone(),
     }
 }
 
@@ -297,7 +323,7 @@ fn answer(msg: &Value, sessions: &mut HashMap<String, Session>, mail: &mut Mail,
     if let Err(e) = mail.bring(text(get(msg, "postal")).unwrap_or("")) {
         return refuse(a, format!("the postal log: {e}"));
     }
-    let own = sessions.entry(sid.clone()).or_insert_with(|| Session { store: Store::new(), live: Live::default(), used: 0 });
+    let own = sessions.entry(sid.clone()).or_insert_with(|| Session { tasks: Tasks::default(), store: Store::new(), live: Live::default(), used: 0 });
     own.used = tick;
     let states = match rows(&mut Store::new(), text(get(msg, "states")).unwrap_or("")) {
         Ok(r) => r,
@@ -342,8 +368,13 @@ fn answer(msg: &Value, sessions: &mut HashMap<String, Session>, mail: &mut Mail,
     let snapped = |k: &str| get(&snap, k);
     let facts = get(snapped("sessions"), &sid);
     let transcripts = &own.store;
+    let world_state = text(get(get(msg, "mem"), "state")).unwrap_or("");
     let paths = get(msg, "own");
     let world = World {
+        sid: &sid,
+        state: Path::new(world_state).to_path_buf(),
+        waits: mail.waits.as_ref(),
+        tasks: RefCell::new(&mut own.tasks),
         leaf: &leaf,
         live: get(snapped("liveMap"), &sid),
         mem: get(msg, "mem"),
@@ -360,7 +391,8 @@ fn answer(msg: &Value, sessions: &mut HashMap<String, Session>, mail: &mut Mail,
             let Some(got) = world.answer(key) else { continue };
             let (verdict, why) = match got {
                 Err(why) => ("refused", why),
-                Ok(v) => match differ(handed, &v, key) {
+                // a dict Python filled from a set has no order to hold it to
+                Ok(v) => match if key == "peerAnswered" { differ(&sorted(handed), &sorted(&v), key) } else { differ(handed, &v, key) } {
                     None => ("same", String::new()),
                     Some(at) => ("diff", at),
                 },

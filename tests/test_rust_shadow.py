@@ -411,6 +411,169 @@ class TheHelpersAsRustAnswersThem(_Shadowed):
             self.assertGreater(v, 4, "too few of %r to mean anything: %r" % (k, dict(seen)))
 
 
+@unittest.skipUnless(REAL.exists(), "scripts/build-rust-ext.sh was not run")
+class BackgroundWorkAsRustReadsIt(_Shadowed):
+    """The launches still out, the tops a session started itself, and who still waits on whom, against the kernel's over random
+    transcripts, stores and mail."""
+    WORDS = "review parser tests docs build index deploy audit fuzz notes schema launch agents report tidy".split()
+
+    def ask(self, msgs):
+        out = subprocess.run([str(REAL)], input="".join(json.dumps(m) + "\n" for m in msgs), capture_output=True, text=True, timeout=100).stdout
+        self.assertEqual(len(out.splitlines()), len(msgs))
+        return [json.loads(x) for x in out.splitlines()]
+
+    def msg(self, n, sid, leaf, mail, live, store, got):
+        return {"id": n, "sid": sid, "leaf": str(leaf), "files": [str(leaf)], "sdk": False, "cut": None, "now": NOW, "states": str(leaf) + ".none",
+                "postal": str(mail), "seen": [], "turns": None, "want": None, "own": None, "mem": {"state": str(jd.STATE)},
+                "case": {"snapshot": {"world": {"now": NOW}, "liveMap": {sid: live}, "peers": {}, "sessions": {sid: {"store": store, "recorded": got}}}}}
+
+    def words(self, r, n=6):
+        return " ".join(r.sample(self.WORDS, r.randrange(1, n)))
+
+    def transcript(self, r):
+        out, ids = [], ["t%d" % i for i in range(7)]
+        note = lambda tid, status, result="": "<task-notification>\n<tool-use-id>%s</tool-use-id>%s<summary>%s</summary><output-file>/o</output-file>%s</task-notification>" % (   # noqa: E731
+            tid, "<status>%s</status>" % status if status else "", r.choice(("", self.words(r))), result)
+        t = int(time.time()) - r.choice((100, 5000))
+        for i in range(r.randrange(2, 16)):
+            t += r.randrange(0, 9); tid, k = r.choice(ids), r.randrange(12)
+            o = {"uuid": "u%d" % i, "timestamp": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(t))}
+            if k < 6:
+                name = r.choice(("Agent", "Task", "Workflow", "Bash", "Monitor"))
+                inp = {}
+                if r.random() < .7:
+                    inp["description"] = r.choice(("", " ", "Running ")) + self.words(r)
+                if name == "Workflow" and r.random() < .8:
+                    inp["script"] = r.choice(("export const meta = {name: 'n%d', phases: [{title: 'x'}], description: \"%s\"}\nx" % (i, self.words(r)),
+                                              "export  const meta={ name :'%s' } ; const y = {description: 'not me'}" % self.words(r), "no meta here"))
+                if name == "Workflow" and r.random() < .3:
+                    inp["scriptPath"] = r.choice(("/a/b.c/audit.run.js", "/x/.hidden", "plain"))
+                if r.random() < .5:
+                    inp["run_in_background"] = r.random() < .8
+                if name == "Monitor":
+                    inp.update(r.choice(({}, {"persistent": True}, {"timeout_ms": 5}, {"timeout_ms": 9e9}, {"timeout_ms": 60000.0})))
+                o.update(type="assistant", message={"content": [{"type": "text", "text": "x"}, {"type": "tool_use", "id": tid, "name": name, "input": inp}]})
+            elif k < 9:
+                tur = r.choice(({}, {}, "text", {"isAsync": True, "agentId": "a" + "0" * 16, "description": self.words(r)}, {"status": "async_launched"},
+                                {"status": "async_launched", "taskType": "local_workflow", "workflowName": "wf"}, {"isAsync": True, "summary": self.words(r)}))
+                c = r.choice(("ok", note(tid, r.choice(("completed", "failed", "", "Killed"))), [{"type": "text", "text": note(tid, "completed")}]))
+                o.update(type="user", toolUseResult=tur, message={"content": [{"type": "tool_result", "tool_use_id": tid, "content": c,
+                                                                               **({"is_error": True} if r.random() < .3 else {})}]})
+            elif k == 9:
+                o.update(type="user", message={"content": note(tid, r.choice(("completed", "", "running")), "<result>r</result>")})
+            elif k == 10:
+                o.update(type="queue-operation", operation=r.choice(("enqueue", "remove")), content=note(tid, "stopped"))
+            else:
+                o.update(type="user", message={"content": "plain"})
+            out.append(o)
+        return out
+
+    def goals(self, r, sid):
+        nodes = {}
+        for i in range(r.randrange(1, 9)):
+            nid = "%s:g%d" % (sid, i)
+            nd = nodes[nid] = {"id": nid, "text": self.words(r, 9).title(), "t": r.randrange(5), "parentId": r.choice([None, None, None] + list(nodes)),
+                               "blocked": r.random() < .2, "cleared": r.random() < .1, "log": []}
+            for _ in range(r.randrange(3)):
+                nd["log"].append({"kind": r.choice(("block", "done")), "src": r.choice(("nudge", "closer", "interrupt", "planner"))})
+            nd["askAnchor"] = r.choice(("machine", "machine", "human", None))
+            nd.update(r.choice(({}, {}, {"born": {"kind": "x"}}, {"handoff": {"peer": "p"}}, {"origin": {"peer": "p"}, "userAsk": {"t": 1}}, {"origin": {"peer": "p"}})))
+            nd.update(r.choice(({}, {"promptUuid": "p1"}, {"promptUuid": "p2"}, {"followupAt": 3}, {"clearWrap": True})))
+            if r.random() < .3:
+                nd["askAnchorRecord"] = r.choice(({"kind": "skill-load", "skill": "tidy"}, {"kind": "skill-load"}, {"kind": "mail"}))
+        return {"nodes": nodes, "status": {k: r.choice(("blocked", "working", "completed")) for k in nodes if r.random() < .5}}
+
+    def test_tasks_and_the_tops_a_session_started(self):
+        r, d = random.Random(3), Path(self.td.name) / "tasks"
+        d.mkdir(); (jd.STATE / "sdk").mkdir(exist_ok=True); (jd.STATE / "gone").mkdir(exist_ok=True)
+        mail = d / "none"; msgs, want, seen = [], [], collections.Counter()
+        for n in range(3000):
+            sid = "%08d-abab-4444-8888-ffffffffffff" % n
+            leaf = d / (sid + ".jsonl"); recs = self.transcript(r)
+            leaf.write_text("".join(json.dumps(o) + "\n" for o in recs))
+            now = int(time.time()); reg = {}
+            if r.random() < .5:
+                reg["spawnedAt"] = now - r.choice((60, 3000, 90000))
+            if r.random() < .5:
+                reg["bgLedger"] = [{"toolUseId": "t%d" % i, "deadlineEpoch": r.choice((None, now + 500, now - 500)), "agentId": r.choice((None, "helper"))} for i in range(4)]
+            (jd.STATE / "sdk" / (sid + ".json")).write_text(json.dumps(reg))
+            if r.random() < .2:
+                (jd.STATE / "gone" / (sid + ".json")).write_text(json.dumps({"t": now - r.choice((50, 4000))}))
+            live = r.choice((None, {"state": "idle"}, {"state": "idle"}, {"bgTasks": [
+                {"toolUseId": "t%d" % i, "taskId": r.choice(("a" + "1f" * 8, "b1", None)), "desc": r.choice(("Running it", "x ", None)), "since": r.choice((5, 6.5, None)),
+                 "type": r.choice(("local_agent", "shell", "local_workflow", None))} for i in range(r.randrange(4))]}))
+            store = self.goals(r, sid)
+            with mock.patch.object(km, "_live_map", lambda: {sid: live} if live is not None else {}):
+                got = {"bgLive": km._bg_live_norm(sid, str(leaf)), "healSessionTops": km._heal_session_tops(str(leaf), store["nodes"], store["status"])}
+            got = json.loads(json.dumps(got))
+            for k, v in got.items():
+                seen[k] += bool(v)
+            for parent, born in got["healSessionTops"].values():
+                seen["nested" if parent else "alone"] += 1; seen["via " + born["via"]] += 1; seen["hidden"] += bool(born.get("hidden"))
+            seen["from the transcript"] += bool(got["bgLive"]) and "bgTasks" not in live
+            msgs.append(self.msg(n, sid, leaf, mail, live, store, got)); want.append(got)
+        bad = [(m["id"], a["helpers"], a["why"][:400]) for a, m in zip(self.ask(msgs), msgs) if set(a["helpers"].values()) != {"same"} or len(a["helpers"]) != 2]
+        self.assertEqual(bad[:4], [], "%d of %d" % (len(bad), len(msgs)))
+        for k, v in seen.items():
+            self.assertGreater(v, 8, dict(seen))
+
+    def test_a_transcript_that_grows_is_paired_as_one_read_whole(self):
+        r, d = random.Random(8), Path(self.td.name) / "grow"
+        d.mkdir(); msgs = []
+        for n in range(60):
+            sid = "%08d-cdcd-4444-8888-ffffffffffff" % n; recs = self.transcript(r) + self.transcript(r); leaf = d / (sid + ".jsonl")
+            store = self.goals(r, sid)
+            for upto in sorted(r.sample(range(1, len(recs) + 1), 3)):
+                leaf.write_text("".join(json.dumps(o) + "\n" for o in recs[:upto]))
+                with mock.patch.object(km, "_live_map", lambda: {sid: {"state": "idle"}}):
+                    got = json.loads(json.dumps({"bgLive": km._bg_live_norm(sid, str(leaf)), "healSessionTops": km._heal_session_tops(str(leaf), store["nodes"], store["status"])}))
+                msgs.append((leaf, recs[:upto], self.msg(len(msgs), sid, leaf, d / "none", {"state": "idle"}, store, got)))
+        p = subprocess.Popen([str(REAL)], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+        self.addCleanup(p.stdout.close); self.addCleanup(p.wait, 10); self.addCleanup(p.stdin.close)
+        last = None
+        for leaf, recs, m in msgs:                        # one process: each file grows between two questions about it
+            text = "".join(json.dumps(o) + "\n" for o in recs)
+            if last != leaf:
+                leaf.write_text("")
+            with open(leaf, "a") as f:
+                f.write(text[leaf.stat().st_size:])
+            last = leaf
+            p.stdin.write(json.dumps(m) + "\n"); p.stdin.flush()
+            a = json.loads(p.stdout.readline())
+            self.assertEqual(set(a["helpers"].values()), {"same"}, a)
+
+    def test_who_still_waits_on_whom(self):
+        r, d, msgs, seen = random.Random(4), Path(self.td.name) / "mail", [], collections.Counter()
+        d.mkdir(); leaf = d / "leaf.jsonl"; leaf.write_text("")
+        for n in range(700):
+            who, rows = ["s%d" % i for i in range(4)], []
+            for i in range(r.randrange(1, 14)):
+                f, t = r.sample(who, 2); ts = r.choice((r.randrange(1, 30), r.randrange(1, 30) + 0.5)); k = r.randrange(10)
+                if k < 6:
+                    o = {"id": r.choice(("m%d", "m%d", "px-m%d")) % i, "from_id": f, "to_id": t, "t": ts, "body": r.choice(("QUESTION: x", " ask why", "Quit", "q", "hello", ""))}
+                    if r.random() < .7:
+                        o["kind"] = r.choice(("question", "delegate", "coordinate"))
+                    if r.random() < .35:
+                        o.update(to_id="peer:far", toName=r.choice(("far:web", "far:api", "far:gone")))
+                        if r.random() < .4:
+                            o["to_sid"] = t
+                elif k < 8:
+                    o = {"from_host": "far", "from": r.choice(("web", "api")), "from_id": f, "to_id": t, "t": ts, "kind": "coordinate"}
+                else:
+                    o = {"ev": r.choice(("bounced", "recall", "relayed")), "id": r.choice(("m%d", "px-m%d")) % r.randrange(14), "t": ts}
+                rows.append(o)
+            mail = d / ("m%d.jsonl" % n); mail.write_text("".join(json.dumps(o) + "\n" for o in rows))
+            with mock.patch.object(jd, "MESSAGES", mail), mock.patch.object(km, "_messages_rows", lambda path=None, rows=rows: rows):
+                km._POSTAL_WAIT_CACHE[:] = [None, None]
+                for sid in who:
+                    got = json.loads(json.dumps({"peerAnswered": km._peer_answered(sid)})); seen[len(got["peerAnswered"][1])] += 1
+                    msgs.append(self.msg(len(msgs), sid, leaf, mail, {"state": "idle"}, {"nodes": {}}, got))
+        km._POSTAL_WAIT_CACHE[:] = [None, None]
+        bad = [(m["id"], a["why"][:300]) for a, m in zip(self.ask(msgs), msgs) if a["helpers"] != {"peerAnswered": "same"}]
+        self.assertEqual(bad[:4], [], "%d of %d" % (len(bad), len(msgs)))
+        self.assertGreater(seen[1], 60, seen); self.assertGreater(seen[2], 10, seen)
+
+
 class Reasons(unittest.TestCase):
     def test_equal_causes_read_the_same(self):
         self.assertEqual(rsh.generic("a[12].b[x-y].c: 41 against 7"), rsh.generic("a[3].b[z].c: 9 against 100"))
