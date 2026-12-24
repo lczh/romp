@@ -1505,7 +1505,7 @@ impl<'a, 'b> Derive<'a, 'b> {
                 }),
                 None => nlog.iter().any(|e| s2(&e.src) == Some("user")),
             };
-            let nudge_failed = nrec.is_some_and(|r| flag(&r.failed))
+            let nudge_failed = nrec.is_some_and(|r| flag(&r.failed.flatten()))
                 && !story_moved
                 && (col == "working" || (col == "blocked" && lastblk == Some("nudge")));
             let is_jauth = jauth_top.as_deref() == Some(nid.as_str());
@@ -1626,7 +1626,7 @@ impl<'a, 'b> Derive<'a, 'b> {
             card.push(("failLog", jor_none(&nd.fail_log)));
             card.push((
                 "nudged",
-                match nrec.and_then(|r| r.count).filter(|c| c.truthy()) {
+                match nrec.and_then(|r| r.count.flatten()).filter(|c| c.truthy()) {
                     Some(c) => obj(vec![
                         ("count", py_int_out(c)),
                         (
