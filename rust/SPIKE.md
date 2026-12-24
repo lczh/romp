@@ -4167,8 +4167,15 @@ is caught. On a copy of a real state directory with the real transcripts, 11 ses
 the same. The first run on real data refused every entry: a nudge record's `count` can be null there and never is in the
 synthetic worlds, so `NudgeRecord.count` and `.failed` now accept it.
 
-**What it does not show.** The helpers' answers are Python's, so an error in those is common to both sides. Replacing each of
-these inputs by the port's own read is the next step, checked the same way.
+**The files it reads itself (`inputs.rs`).** The goal stores, captions, names and flags of the session and of the peers its part
+names were handed over at first. The process now reads them too, compares each with what was handed, and derives over its own. The
+goal store is the one with rules: Python replays the journal of the user's gestures onto it at every load. On all 14 real stores
+that replay changes nothing, because the save beside each gesture survived, so the port proves that row by row and refuses a
+journal that would change the store. Over 1,500 random stores and journals every store it answered was Python's to the letter and
+every one Python changed was refused. The 22 real parts: inputs, trees and entries all the same.
+
+**What it does not show.** Fourteen helpers' answers are still Python's, so an error in those is common to both sides. They are the
+next step, checked the same way.
 
 ## H1: the session host in Rust (2026-12-24)
 

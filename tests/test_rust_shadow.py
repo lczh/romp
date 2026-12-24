@@ -3,8 +3,11 @@
 derived part of the feed to a process and counts the answers, and whatever that process does the feed's bytes are the same. The
 process here is a script that answers as told; the real one is compared by tools/rust-spike/check_shadow.py, and by the last class
 where it is built."""
+import io
 import json
 import os
+import random
+import subprocess
 import sys
 import tempfile
 import threading
@@ -230,6 +233,68 @@ class WhateverTheProcessDoes(_Shadowed):
         self.assertEqual(self.sh.n["unsent"], 3)
 
 
+@unittest.skipUnless(REAL.exists(), "scripts/build-rust-ext.sh was not run")
+class TheStoreAsRustReadsIt(_Shadowed):
+    """romp-read's own reading of a goal store and its journal, against jd.load_goals over random ones. It may refuse a journal that
+    changes the store; what it does answer must be Python's store to the letter, and it must refuse whenever Python wrote."""
+    OPS = ("resolve", "followup", "move", "unclear", "clear", "block", "redistill", "restore", "other")
+
+    def store(self, r, sid):
+        nodes = {}
+        for i in range(r.randrange(1, 6)):
+            nid = "%s:g%d" % (sid, i)
+            log = [{"src": r.choice(("user", "user", "planner", "nudge", "closer")), "kind": r.choice(("done", "reopen", "clear", "block")),
+                    "ev_t": r.randrange(1, 5), "at": r.choice((r.randrange(1, 5), r.randrange(1, 5) + 0.5)),
+                    **({"undo": True} if r.random() < .3 else {}), **({"msg": True} if r.random() < .4 else {})} for _ in range(r.randrange(5))]
+            nodes[nid] = {"id": nid, "text": "goal \u00e9 %d" % i, "t": 1, "mt": 2, "trail": [], "log": log,
+                          "parentId": r.choice([None] + list(nodes)), "nodeComplete": r.random() < .3, "blocked": False, "cleared": r.random() < .3,
+                          "summary": r.choice(("", None, "line")), "distilledMt": r.choice((None, 3)),
+                          "warns": r.choice(([], [{"kind": "summary-failed", "t": r.randrange(5)}], [{"kind": "stall-failed", "t": 2.5}, "x"]))}
+        return {"rompUuid": sid, "seq": 9, "placementsV": jd.PLACEMENTS_V, "nodes": nodes, "placements": {}, "status": {}, "rev": 3}
+
+    def journal(self, r, sid, store):
+        rows = []
+        for _ in range(r.randrange(5)):
+            op, node = r.choice(self.OPS), "%s:g%d" % (sid, r.randrange(7))
+            row = {"op": op, "node": node, "t": r.choice((r.randrange(1, 6), r.randrange(1, 5) + 0.25))}
+            if op == "restore":
+                row = {"op": op, "t": 2, "nodes": {node: dict(r.choice(list(store["nodes"].values())), id=node)}}
+            if op == "block" and r.random() < .5:
+                row["src"] = r.choice(("nudge", "planner"))
+            rows.append(json.dumps(row))
+        return rows + (["not json"] if r.random() < .2 else [])
+
+    def test_every_answer_is_pythons_store_and_every_write_is_refused(self):
+        r = random.Random(11)
+        want, kept = {}, 0
+        jd.GOALDIR.mkdir(exist_ok=True); jd._overrides_dir().mkdir(exist_ok=True)
+
+        def clean(st):
+            return {k: v for k, v in dict(st).items() if not k.startswith("_")}
+        with mock.patch.object(sys, "stderr", io.StringIO()):
+            for n in range(1500):
+                sid = "%08d-aaaa-bbbb-cccc-dddddddddddd" % n
+                st = self.store(r, sid); f, j = jd.GOALDIR / (sid + ".json"), jd._overrides_dir() / (sid + ".jsonl")
+                f.write_text(json.dumps(st)); j.write_text("".join(x + "\n" for x in self.journal(r, sid, st)))
+                got = clean(jd.load_goals(sid))
+                if n % 2:                                 # as a save leaves it: the journal's effects are in the file already
+                    f.write_text(json.dumps(got)); st, got = json.loads(json.dumps(got)), clean(jd.load_goals(sid))
+                want[sid] = (json.dumps(got), json.dumps(got) != json.dumps(st))
+        want["%08d-aaaa-bbbb-cccc-dddddddddddd" % 9999] = (json.dumps(clean(jd.load_goals("%08d-aaaa-bbbb-cccc-dddddddddddd" % 9999))), False)
+        out = subprocess.run([str(REAL), "--stores", str(jd.GOALDIR), str(jd._overrides_dir())], input="\n".join(want) + "\n",
+                             capture_output=True, text=True, timeout=60).stdout.split("\n")
+        seen = {"kept": 0, "refused": 0, "refused idle": 0}
+        for (sid, (text, wrote)), line in zip(want.items(), out):
+            if line.startswith("refused "):
+                seen["refused" if wrote else "refused idle"] += 1
+                continue
+            seen["kept"] += 1
+            self.assertFalse(wrote, "%s: Python changed the store and Rust said nothing would" % sid)
+            self.assertEqual(json.dumps(json.loads(line)), text, sid)
+        self.assertGreater(seen["kept"], 600, seen); self.assertGreater(seen["refused"], 200, seen)
+        self.assertLess(seen["refused idle"], 60, seen)
+
+
 class Reasons(unittest.TestCase):
     def test_equal_causes_read_the_same(self):
         self.assertEqual(rsh.generic("a[12].b[x-y].c: 41 against 7"), rsh.generic("a[3].b[z].c: 9 against 100"))
@@ -254,6 +319,18 @@ class TheRealProgram(_Shadowed):
                 self.feed()
             self.assertTrue(until(lambda: n["answered"] == 6))
             self.assertEqual(n["entry diff"], 3, self.sh.report())
+            self.assertEqual((n["inputs same"], n["inputs diff"]), (6, 0), self.sh.report())
+            for what, change in (("store", lambda f: f["store"]["nodes"][next(iter(f["store"]["nodes"]))].update(text="another")),
+                                 ("names", lambda f: f["names"].__setitem__(0, "another")), ("flags", lambda f: f.update(flags={"x": 1}))):
+                def handed(*a):
+                    m = json.loads(json.dumps(real(*a), default=rsh._plain))      # its own copy: the store is the shared, frozen one
+                    change(m["case"]["snapshot"]["sessions"][m["sid"]]); m["own"]["since"] += 3600    # these files are seconds old
+                    return m
+                was = n["inputs diff"]
+                with mock.patch.object(self.sh, "message", side_effect=handed):
+                    self.feed()
+                self.assertTrue(until(lambda: n["inputs diff"] == was + 3), (what, self.sh.report()))
+                self.assertTrue(any(w.startswith(what) for w in self.sh.reasons), (what, self.sh.report()))
 
 
 if __name__ == "__main__":

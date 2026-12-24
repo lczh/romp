@@ -21,6 +21,7 @@ LOG = "rust-shadow.jsonl"
 LOG_MAX = 1 << 20
 QUEUE = 32
 ANSWER_S = 60.0
+SINCE_S = 5.0
 # the kernel's helpers whose answers the port reads from the snapshot: name -> (its key there, where its session id stands:
 # an argument's index, "path" for a transcript path, "row" for a session row). tools/rust-spike/dump_world.py has the same table.
 RECORDED = {"_closer_pending": ("closerPending", 0), "_interrupting": ("interrupting", 0), "_session_retrying": ("sessionRetrying", 0),
@@ -234,6 +235,10 @@ class Shadow:
                 "sessions": {sid: {"names": km._names_parts(sid), "flags": km._session_flags().get(sid), "leafOk": ctx["leaf_ok"],
                                    "store": strip(ctx["store"]), "captions": rec.captions, "recorded": rec.answers}},
                 "peers": peers, "frameKeys": [], "frame": {}}
+        # the files behind the stores, captions, names and flags above, for that side to read too. One changed after this session's
+        # derivation began (or in the seconds before, the names being the cycle's own snapshot) may be another version than Python's
+        msg["own"] = {"goals": str(jd.GOALDIR), "overrides": str(jd._overrides_dir()), "captions": str(jd.CAPDIR), "names": str(km.NAMES),
+                      "flags": str(jd.STATE / "session-flags.json"), "since": rec.since - SINCE_S}
         msg["case"], msg["want"] = {"snapshot": snap}, json.dumps(entry, default=str)
         return msg
 
@@ -282,11 +287,12 @@ class Shadow:
 
     def take(self, sid, a):
         self.n["answered"] += 1
-        for part in ("tree", "entry"):
-            self.n["%s %s" % (part, a.get(part))] += 1
+        parts = [p for p in ("tree", "inputs", "entry") if a.get(p)]
+        for part in parts:
+            self.n["%s %s" % (part, a[part])] += 1
         self.ms[0] += (a.get("ms") or [0, 0])[0]; self.ms[1] += (a.get("ms") or [0, 0])[1]
         self.held = a.get("held") or 0
-        if "diff" in (a.get("tree"), a.get("entry")) or "refused" in (a.get("tree"), a.get("entry")):
+        if any(a[p] in ("diff", "refused") for p in parts):
             why = str(a.get("why") or "")
             self.reasons[generic(why)] += 1
             p = self.jd.STATE / LOG
@@ -294,7 +300,7 @@ class Shadow:
                 if p.exists() and p.stat().st_size > LOG_MAX:
                     os.replace(p, str(p) + ".1")
                 with open(p, "a", encoding="utf-8") as f:
-                    f.write(json.dumps({"t": int(time.time()), "sid": sid, "tree": a.get("tree"), "entry": a.get("entry"), "why": why}) + "\n")
+                    f.write(json.dumps({"t": int(time.time()), "sid": sid, **{p: a[p] for p in parts}, "why": why}) + "\n")
             except OSError:
                 pass
 
@@ -331,6 +337,7 @@ class Record:
     def __init__(self, s):
         self.sid, self.path = str(s["sid"]), str(s.get("path") or "")
         self.answers, self.peers, self.captions, self.body, self.bad = {}, {}, None, False, ""
+        self.since = time.time()
 
     def answer(self, name, key, where, a, k, r):
         if where == "path":

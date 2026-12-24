@@ -3661,8 +3661,10 @@ The snapshot's fields, all plain numbers (`ms` is milliseconds of wall time):
   part of the feed that the kernel derives is also derived by a separate
   low-priority process, `romp-read`, from the session's transcript, and the
   two are compared. Nothing it answers is shown anywhere. `counts` holds
-  `derived` (parts the kernel derived), `answered`, `tree same`/`tree diff`
-  and `entry same`/`entry diff` (the parsed transcript and the part),
+  `derived` (parts the kernel derived), `answered`, and `same`/`diff` for the
+  `tree` (the parsed transcript), the `inputs` (the goal stores, captions,
+  names and flags, which it reads from their files too) and the `entry` (the
+  part),
   `refused` (the port says why it cannot answer), `raced` (a file moved in
   between), `skipped` (nothing to compare, by reason), `dropped` (its queue
   of 32 was full) and `lost` (the process failed; five in a row stop it).
