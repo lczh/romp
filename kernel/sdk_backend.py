@@ -16526,7 +16526,8 @@ class SdkBackend:
                 raise CLIConnectionErrorLike("a host spawn for this session is already in flight; not starting a second")
             self._host_spawning.add(sess.sid)
         try:
-            spec = ht.spawn_spec(opts, sess.sid, sess.name, self.state_dir, self.code_version, ht.session_host_grace_s(self.state_dir))
+            spec = ht.spawn_spec(opts, sess.sid, sess.name, self.state_dir, self.code_version, ht.session_host_grace_s(self.state_dir),
+                                 **({"rust_host": self._rust_host()} if self._rust_host() else {}))
             spec["login"] = str(getattr(sess, "_options_login", "") or "")   # the login IDENTIFIER this launch bills, echoed
             #   in every hello as cli.login, so the kernel that first sees the CLI stamps the login the launch used (never a
             #   token or key: those ride the env overlay, and the hello never carries them)
@@ -16603,8 +16604,23 @@ class SdkBackend:
             return
         self._log("host (%s): fault %s: %s" % (sess.name, f.get("kind"), f.get("text")), problem=True)
 
+    def _rust_host(self) -> str:
+        """The Rust session host's path when this kernel's sessions run on it (host_transport.rust_host), else ""."""
+        try:
+            return _ht().rust_host(self.state_dir, log=lambda m: self._log(m, problem=True))
+        except Exception:                                   # noqa: BLE001 - no Rust host is the Python host
+            return ""
+
+    def _host_code_is_ours(self, lease, rust=None) -> bool:
+        """Whether the lease's host runs what this kernel's hosts run: its code version, and the program (the Python host, or the
+        Rust one while STATE/rust-host is on; `rust`, when given, is the program a handover under way was asked for)."""
+        rust = bool(self._rust_host()) if rust is None else rust
+        holder = (lease or {}).get("holder")
+        impl = str((holder if isinstance(holder, dict) else {}).get("impl") or "python")
+        return str((lease or {}).get("version") or "") == self.code_version and (impl == "rust") == rust
+
     async def _host_reexec_on_skew(self, sess, lease):
-        """A live host on another code version than this kernel's: ask it to re-exec into this kernel's code before the
+        """A live host on another code version than this kernel's, or on the other program (_host_code_is_ours): ask it to re-exec into this kernel's code before the
         attach (docs/reference.md, the per-session hosts: a host upgrades itself in place). The spec's version is rewritten
         first, so the re-executed host reads the version it now runs. The host answers `now` (its CLI idle: this waits,
         bounded, for the lease to carry the new version and returns the fresh lease, the same holder pid and start since
@@ -16619,9 +16635,9 @@ class SdkBackend:
             ht = _ht()
             closed, sess._host_reexec_closed = getattr(sess, "_host_reexec_closed", False), False
             was = str((lease or {}).get("version") or "")
-            if not self.code_version or was == self.code_version:
-                return None
-            if closed:
+            if not self.code_version or (not closed and self._host_code_is_ours(lease)):
+                return None                 # after a turn-end handover the lease alone is no answer: the setting may have flipped
+            if closed:                      # back since, and the old host's lease then reads as ours with nobody listening
                 # the host closed this kernel's socket for its turn-end handover and the lease still reads the old version
                 # until the re-executed host serves and rewrites it (a few hundred milliseconds): wait for that host. Asking
                 # again went to a closed listener, a false host.reexec-refused row, and an attach into nobody that the
@@ -16637,7 +16653,9 @@ class SdkBackend:
                 self._log("host (%s): the spawn spec could not be rewritten for the re-exec (%s); attaching as is" % (sess.name, type(e).__name__))
                 return None
             launcher = str(Path(__file__).resolve().parent.parent / "bin" / "romp-session-host")
-            ans = await ht.request_reexec(ht.host_sock(self.state_dir, sess.sid), sys.executable, launcher, self.code_version)
+            rust = self._rust_host()
+            sess._host_reexec_rust = bool(rust)             # the program this handover goes to, whatever the setting says later
+            ans = await ht.request_reexec(ht.host_sock(self.state_dir, sess.sid), rust or sys.executable, launcher, self.code_version)
             if not ans.get("ok") and ans.get("reason") == ht.sh.REEXEC_REFUSED_ENDING:
                 # the host is ending its CLI (an earlier `end`, a previous kernel's reconnect, closed its stdin): nothing to
                 # hand over, and nothing wrong with the host, so no host.reexec-refused row (2026-11-25). The attach that
@@ -16686,7 +16704,7 @@ class SdkBackend:
             # the new version under the same holder pid AND a listener that accepts: the host serves its socket before it
             # writes the lease, and the path alone proves nothing (the old process's path can outlive its listener and
             # refuse every connect; round two of the review: the attach then went into nobody and read as a launch failure)
-            if fresh and str(fresh.get("version") or "") == self.code_version and fh.get("pid") == holder.get("pid") \
+            if fresh and self._host_code_is_ours(fresh, getattr(sess, "_host_reexec_rust", None)) and fh.get("pid") == holder.get("pid") \
                     and await self._host_socket_accepts(ht.host_sock(self.state_dir, sess.sid)):
                 self._log("host (%s): re-executed into this kernel's code (%s from %s), the same host pid %s and CLI"
                           % (sess.name, self.code_version, was or "unknown", fh.get("pid")))

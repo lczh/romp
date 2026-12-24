@@ -97,6 +97,7 @@ SPEC_FIELDS = ("cli_path", "cwd", "env", "permission_mode", "permission_prompt_t
 # Spec keys that are the host's own, not option fields
 SPEC_HOST_KEYS = ("sid", "name", "version", "hook_timeout_s", "hook_self_answer_s", "unattached_grace_s",
                   "state_dir", "protocol", "reader_behind_records",
+                  "rust_host",   # the Rust host this one hands its CLI to as soon as it is spawned (STATE/rust-host)
                   "login",    # the IDENTIFIER of the stored login the launch bills ("" = the machine's own), echoed in the
 #                               hello's cli.login so an attaching kernel stamps the login the launch USED, not the one
 #                               today's availability would pick (2026-09-14); never a token, key or other credential value
@@ -1020,18 +1021,7 @@ class SessionHost:
                     written.append(off)
             if self._read_count != self.journal.next_offset:
                 raise RuntimeError("count")
-            handoff = {"cli_pid": int(self.cli_pid), "cli_start": self.cli_start, "cli_spawned_at": self.cli_spawned_at, "fsid": self.fsid,
-                       "fds": fds, "read_count": self._read_count, "inflight": self.inflight, "main_turns": self.main_turns,
-                       "acked": self.journal.acked,
-                       "parked": [{"offset": v["offset"], "t": v["t"], "record": v["record"]} for v in self.parked.open.values()],
-                       "answered": sorted(self.parked.answered), "self_answered": list(self.parked.self_answered),
-                       "version_from": self.version, "t": self.now()}
-            hpath = self.dir / "reexec.json"
-            fd = os.open(str(hpath), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-            with os.fdopen(fd, "w") as f:
-                json.dump(handoff, f)
-            for fdn in fds.values():
-                os.set_inheritable(int(fdn), True)
+            hpath = self._write_handoff(fds)
             buffered = None
             if w is not None and self.attached is w:
                 told = True
@@ -1078,6 +1068,46 @@ class SessionHost:
                     pass
             if self._reader_hold is not None:
                 self._reader_hold.set()
+
+    def _write_handoff(self, fds: dict) -> Path:
+        """The state the next program of this process goes on from, in reexec.json, and the CLI's descriptors kept across the exec."""
+        handoff = {"cli_pid": int(self.cli_pid), "cli_start": self.cli_start, "cli_spawned_at": self.cli_spawned_at, "fsid": self.fsid,
+                   "fds": fds, "read_count": self._read_count, "inflight": self.inflight, "main_turns": self.main_turns,
+                   "acked": self.journal.acked,
+                   "parked": [{"offset": v["offset"], "t": v["t"], "record": v["record"]} for v in self.parked.open.values()],
+                   "answered": sorted(self.parked.answered), "self_answered": list(self.parked.self_answered),
+                   "version_from": self.version, "t": self.now()}
+        hpath = self.dir / "reexec.json"
+        fd = os.open(str(hpath), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w") as f:
+            json.dump(handoff, f)
+        for fdn in fds.values():
+            os.set_inheritable(int(fdn), True)
+        return hpath
+
+    def _hand_to_rust(self) -> None:
+        """A spec that names the Rust host (`rust_host`): the CLI just spawned is handed to it before anything is served, so no
+        kernel ever meets this program. It returns only when it could not; this host then serves the session as ever. No await
+        here: what the CLI wrote since the spawn is still in its pipe, or the buffer says otherwise and this host stays."""
+        rust = str(self.spec.get("rust_host") or "")
+        if not rust:
+            return
+        try:
+            if not os.access(rust, os.X_OK):
+                raise FileNotFoundError(rust)
+            fds = cli_pipe_fds(self.transport)
+            if fds is None or self._stdout_pending_bytes():
+                raise RuntimeError("descriptors")
+            launcher = Path(__file__).resolve().parent.parent / "bin" / "romp-session-host"
+            hpath = self._write_handoff(fds)
+            self.log("reexec", python=rust, launcher=str(launcher), journalNext=self.journal.next_offset)
+            os.execv(rust, [rust, str(launcher), str(self.spec_path), "--reexec", str(hpath)])
+        except Exception as e:
+            self.log("rust-host-unused", error=type(e).__name__, at=self._where(e))
+            try:
+                os.unlink(str(self.dir / "reexec.json"))
+            except OSError:
+                pass
 
     def _defer(self, python: str, launcher: str, reason: str, **fields) -> None:
         """The handover waits for the next result (the event) and the reader runs on meanwhile: output arriving (a turn
@@ -1511,6 +1541,7 @@ class SessionHost:
                 await self._adopt()
             else:
                 await self._spawn()
+                self._hand_to_rust()
         except Exception as e:
             self.log("cli-adopt-failed" if self.reexec else "cli-spawn-failed", error=type(e).__name__, at=self._where(e))
             self.exit_info = {"t": "exit", "code": None, "signal": None, "cause": "spawn-failed", "error": type(e).__name__}

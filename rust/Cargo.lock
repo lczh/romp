@@ -77,6 +77,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "romp-host"
+version = "0.0.0"
+
+[[package]]
 name = "romp-json"
 version = "0.0.0"
 

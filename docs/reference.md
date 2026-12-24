@@ -2743,6 +2743,22 @@ sweep stops a dead host's scope by its lease and the kernel's state tag in the
 scope's description. On macOS the host is a plain
 detached process and everything else is the same.
 
+The host can also run as a small Rust program, `romp-host`
+(`rust/crates/romp-host`), which holds a session in 1.4 MB of memory where the
+Python host takes about 25 MB on macOS. It is off by default: run
+`scripts/build-rust-ext.sh` once and write `on` to the file `rust-host` under
+the state directory. The Python host still spawns the CLI, through the SDK, and
+then becomes the Rust program by the re-exec described below, before it serves
+anything: one process id, the CLI's pipes held across. The setting is read at
+each connect. A session already running moves to the other program when a kernel
+next attaches to it, at a restart for example, in either direction and without
+losing its CLI or its turn. The kernel asks the program for its protocol before
+it trusts it with a session, and where the program is missing or answers wrong
+the Python host serves and a problem row says so. Both programs read and write
+the same journal, lease, log and handover file, and
+`tests/test_session_host.py` runs its process tests on both. A hello and a
+lease from the Rust host carry `impl: "rust"`.
+
 A host upgrades itself in place when the kernel that attaches runs newer code.
 Until 2026-09-18 a host kept the code it started with for as long as its
 session lived, so a host bug outlived every kernel deploy (the lease census

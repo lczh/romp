@@ -5,7 +5,7 @@
 # 14% of fractional times below 2e9 came back one ULP off (rust/SPIKE.md, S4.1).
 [workspace]
 resolver = "3"
-members = ["crates/romp-json", "crates/romp-transcript", "crates/romp-views", "crates/romp-spike", "crates/romp-ext", "crates/romp-events"]
+members = ["crates/romp-json", "crates/romp-transcript", "crates/romp-views", "crates/romp-spike", "crates/romp-ext", "crates/romp-events", "crates/romp-host"]
 
 [workspace.package]
 edition = "2024"

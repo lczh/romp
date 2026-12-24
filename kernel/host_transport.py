@@ -15,6 +15,7 @@ import collections
 import json
 import os
 import re
+import subprocess
 import time
 from pathlib import Path
 
@@ -100,6 +101,36 @@ def session_hosts_on(state_dir) -> bool:
     return session_hosts_read(state_dir)[0]
 
 
+RUST_HOST_SETTING = "rust-host"
+_RUST_HOST_PROBED: dict = {}      # (path, mtime, size) -> whether it answered as a host of this protocol
+
+
+def rust_host(state_dir, log=None) -> str:
+    """The Rust session host's path when STATE/rust-host says on (off with no file), it is built (scripts/build-rust-ext.sh) and
+    it answers for this protocol; else "", the Python host. Asked at each connect, so a flip reaches a running session at its next
+    attach, either way: the host re-executes itself into the other program (rust/crates/romp-host)."""
+    if _setting(state_dir, RUST_HOST_SETTING, "off").lower() not in SESSION_HOSTS_ON_WORDS:
+        return ""
+    p = Path(os.environ.get("ROMP_HOST_BIN") or _HERE.parent / "rust" / "target" / "ext" / "romp-host")
+    try:
+        st = p.stat()
+        key = (str(p), st.st_mtime_ns, st.st_size)
+    except OSError:
+        key = (str(p), 0, 0)
+    if key not in _RUST_HOST_PROBED:
+        try:
+            out = subprocess.run([str(p), "--probe"], capture_output=True, text=True, timeout=3).stdout.strip()
+        except subprocess.TimeoutExpired:
+            return ""                                       # a machine too busy to answer is no verdict: asked again next time
+        except (OSError, subprocess.SubprocessError, ValueError):
+            out = ""
+        _RUST_HOST_PROBED[key] = out == "romp-host %d" % sh.PROTOCOL_VERSION
+        if not _RUST_HOST_PROBED[key] and log is not None:
+            log("the rust-host setting is on and %s %s; sessions run on the Python host (scripts/build-rust-ext.sh builds it)"
+                % (p, "is not there" if key[1] == 0 else "does not answer as a host of this protocol"))
+    return str(p) if _RUST_HOST_PROBED[key] else ""
+
+
 def session_host_grace_s(state_dir) -> float:
     try:
         v = float(_setting(state_dir, SESSION_HOST_GRACE_SETTING, str(sh.UNATTACHED_GRACE_DEFAULT_S)))
@@ -137,7 +168,7 @@ def host_scope_units(list_lines: list[str], sids) -> dict[str, str]:
 
 
 # ── the spawn specification ────────────────────────────────────────────────────────────────────
-def spawn_spec(opts, sid: str, name: str, state_dir, version: str, grace_s: float) -> dict:
+def spawn_spec(opts, sid: str, name: str, state_dir, version: str, grace_s: float, rust_host: str = "") -> dict:
     """The plain-data fields of a ClaudeAgentOptions the host rebuilds it from (sh.SPEC_FIELDS), plus the
     host's own keys. `permission_prompt_tool_name` is set to "stdio" when the kernel has a can_use_tool
     (the SDK client would set it from the callback; the host has no callback). Paths become strings."""
@@ -161,6 +192,8 @@ def spawn_spec(opts, sid: str, name: str, state_dir, version: str, grace_s: floa
     spec.update({"sid": str(sid), "name": str(name), "version": str(version or ""), "state_dir": str(state_dir),
                  "protocol": sh.PROTOCOL_VERSION, "hook_timeout_s": sh.HOOK_TIMEOUT_S,
                  "hook_self_answer_s": sh.HOOK_SELF_ANSWER_S, "unattached_grace_s": float(grace_s)})
+    if rust_host:
+        spec["rust_host"] = str(rust_host)
     return spec
 
 

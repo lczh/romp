@@ -5,5 +5,5 @@
 set -euo pipefail
 cd "$(dirname "$0")/../rust"
 CARGO="${CARGO:-$(command -v cargo || echo "$HOME/.cargo/bin/cargo")}"
-CARGO_TARGET_DIR="$PWD/target" "$CARGO" build --offline --locked -j "${JOBS:-4}" --profile ext -p romp-ext
+CARGO_TARGET_DIR="$PWD/target" "$CARGO" build --offline --locked -j "${JOBS:-4}" --profile ext -p romp-ext -p romp-host
 ls -l target/ext/libromp_ext.*

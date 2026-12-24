@@ -4148,3 +4148,24 @@ than Rust's first parse (19 to 74 ms against 91 to 262), since it reads only the
     CPU, another process state). Fair run 1's 5.89 and 6.08 marked as inflated in the position-cost bullet.
   - Reworded: "dearer" to American usage, the predecessor flag glossed, the table's header broadened to its large4 and
     small row, the odd-round estimate within 3.5% (4.12 came from the 9384X).
+
+## H1: the session host in Rust (2026-12-24)
+
+**What it is.** The first part of romp that Rust runs whole. Each session has a host process that holds its Claude Code CLI while
+kernels come and go (`kernel/session_host.py`): it journals what the CLI says, serves the kernel over one socket, parks open
+requests, keeps the lease. `romp-host` (`rust/crates/romp-host`, no crates beyond the standard library) is that program again,
+behind `STATE/rust-host`.
+
+**The one difference.** It never starts a CLI. The SDK builds the command line and the environment, so the Python host spawns and
+then hands over by the re-exec that upgrades hosts in place. The way back is the same handover. Records pass through as the CLI's
+own bytes: nothing is re-encoded, so no number or string can change.
+
+**Why to believe it.** The existing process tests drive a host from outside, over its socket; they run on both programs (48 on the
+Rust one with those added here). Random CLI output (broken lines, cut emoji, 600 KB lines, chunks split anywhere) with kernels
+attaching and leaving at random gave the same records, journal, counts and exit from both hosts. An independent review then found
+six defects those tests did not: a gap no file recorded ended the next host, a failed exec left a write to a closed pipe fatal, a
+line half written was cut at a handover, a setting flipped mid-turn sent the kernel to a closed socket, one slow probe was
+remembered as a no, and a kernel never told of a handover was cut off. Each has a test that fails on the program as it was.
+
+**What it saves.** Measured on macOS: 1.4 MB against 25 MB for each live session, and no measurable CPU at rest against about
+0.15% of a core.
