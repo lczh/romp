@@ -148,6 +148,8 @@ class Shadow:
     # ── one session's derivation, on the feed's thread ──
     def begin(self, s):
         self.tl.rec = Record(s) if self.enabled() else None
+        if self.tl.rec is not None:                          # before the key asks: _interrupting forgets a click it finds settled
+            self.tl.rec.clicked = self.km._interrupt_clicked.get(self.tl.rec.sid)
 
     def body(self):
         """The key is taken and a derivation follows: from here the stores read are the body's."""
@@ -239,6 +241,9 @@ class Shadow:
         # derivation began (or in the seconds before, the names being the cycle's own snapshot) may be another version than Python's
         msg["own"] = {"goals": str(jd.GOALDIR), "overrides": str(jd._overrides_dir()), "captions": str(jd.CAPDIR), "names": str(km.NAMES),
                       "flags": str(jd.STATE / "session-flags.json"), "since": rec.since - SINCE_S}
+        # what the helpers know that no file says (helpers.rs)
+        msg["mem"] = {"clicked": rec.clicked, "boot": km._STARTED, "closerOn": bool(jd.CLOSER_ON), "keyPresent": bool(km._auth_key_present()),
+                      "usage": str(jd.STATE / "usage.json")}
         msg["case"], msg["want"] = {"snapshot": snap}, json.dumps(entry, default=str)
         return msg
 
@@ -290,9 +295,12 @@ class Shadow:
         parts = [p for p in ("tree", "inputs", "entry") if a.get(p)]
         for part in parts:
             self.n["%s %s" % (part, a[part])] += 1
+        helped = a.get("helpers") or {}
+        for key, verdict in helped.items():
+            self.n["%s %s" % (key, verdict)] += 1
         self.ms[0] += (a.get("ms") or [0, 0])[0]; self.ms[1] += (a.get("ms") or [0, 0])[1]
         self.held = a.get("held") or 0
-        if any(a[p] in ("diff", "refused") for p in parts):
+        if any(v in ("diff", "refused") for v in [*(a[p] for p in parts), *helped.values()]):
             why = str(a.get("why") or "")
             self.reasons[generic(why)] += 1
             p = self.jd.STATE / LOG
@@ -300,7 +308,8 @@ class Shadow:
                 if p.exists() and p.stat().st_size > LOG_MAX:
                     os.replace(p, str(p) + ".1")
                 with open(p, "a", encoding="utf-8") as f:
-                    f.write(json.dumps({"t": int(time.time()), "sid": sid, **{p: a[p] for p in parts}, "why": why}) + "\n")
+                    f.write(json.dumps({"t": int(time.time()), "sid": sid, **{p: a[p] for p in parts}, **{k: v for k, v in helped.items() if v != "same"},
+                                        "why": why}) + "\n")
             except OSError:
                 pass
 
@@ -337,7 +346,7 @@ class Record:
     def __init__(self, s):
         self.sid, self.path = str(s["sid"]), str(s.get("path") or "")
         self.answers, self.peers, self.captions, self.body, self.bad = {}, {}, None, False, ""
-        self.since = time.time()
+        self.since, self.clicked = time.time(), None
 
     def answer(self, name, key, where, a, k, r):
         if where == "path":

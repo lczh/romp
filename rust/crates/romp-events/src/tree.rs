@@ -222,6 +222,25 @@ impl Atom {
         self.t
     }
 
+    pub fn is_user(&self) -> bool {
+        self.user
+    }
+
+    /// `is_interrupt_record`.
+    pub fn interrupts(&self) -> bool {
+        self.interrupt
+    }
+
+    /// The `author` member, None when the atom has none.
+    pub fn author(&self) -> Option<&Value> {
+        get(&self.rec, "author")
+    }
+
+    /// `_text_of(_content(message))`.
+    pub fn text(&self) -> Result<std::borrow::Cow<'_, str>, Refused> {
+        text(&self.rec)
+    }
+
     fn stop(&self) -> Num {
         self.end.unwrap_or(self.t)
     }

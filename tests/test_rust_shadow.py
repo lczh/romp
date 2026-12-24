@@ -3,6 +3,7 @@
 derived part of the feed to a process and counts the answers, and whatever that process does the feed's bytes are the same. The
 process here is a script that answers as told; the real one is compared by tools/rust-spike/check_shadow.py, and by the last class
 where it is built."""
+import collections
 import io
 import json
 import os
@@ -21,7 +22,7 @@ from romp_load import load_source
 os.environ["XDG_STATE_HOME"] = tempfile.mkdtemp()   # before the load: the kernel resolves its state root at import time
 os.environ.pop("ROMP_STATE_DIR", None)
 fm = load_source("rust_shadow_board", os.path.join(os.path.dirname(os.path.realpath(__file__)), "test_feed_session_memo.py"))   # its board
-km, jd, NOW = fm.km, fm.jd, fm.NOW
+km, jd, NOW, T0 = fm.km, fm.jd, fm.NOW, fm.T0
 rsh = km.rsh
 REAL = Path(__file__).resolve().parent.parent / "rust" / "target" / "ext" / "romp-read"
 FAKE = '''#!%s
@@ -293,6 +294,121 @@ class TheStoreAsRustReadsIt(_Shadowed):
             self.assertEqual(json.dumps(json.loads(line)), text, sid)
         self.assertGreater(seen["kept"], 600, seen); self.assertGreater(seen["refused"], 200, seen)
         self.assertLess(seen["refused idle"], 60, seen)
+
+
+@unittest.skipUnless(REAL.exists(), "scripts/build-rust-ext.sh was not run")
+class TheHelpersAsRustAnswersThem(_Shadowed):
+    """Each helper romp-read answers for itself, against the kernel's own over random sessions where things go wrong: API errors of
+    every kind, retries, refusals, stops, restarts, the spend guard's cuts, retry storms, turns the closer has or has not judged."""
+    ERRORS = ("API Error: 500 server_error", "Request timed out", "Prompt is too long", "You hit your spend limit", "raise it at settings/usage",
+              "You've reached your Fable 5 limit. Run /usage-credits", "Not logged in \u00b7 Please run /login", "OAuth token expired",
+              "The model's safeguards flagged this message", "Rate limit reached", "")
+    PROMPTS = ("do the thing", km.RETRY_MSG, "a notice\n\n" + km.RETRY_MSG, "nudge\n\n<!-- romp-injected -->", "[Request interrupted by user]",
+               "[Request interrupted by user for tool use]", "The kernel restarted and cut your turn.\n\n<!-- romp-injected -->",
+               "Your process died mid-turn.\n\n<!-- romp-injected -->", "<task-notification>done</task-notification>", "  ", "\u00e9 \U0001f600")
+
+    def session(self, r, n):
+        """One random transcript, states log and store on disk."""
+        sid, t, prev, out = "%08d-eeee-4444-8888-ffffffffffff" % n, T0, None, []
+        storm = n % 2                                    # a cap, romp's retries of it, and what comes between
+        for i in range(r.randrange(1, 14)):
+            t += r.choice((0, 1, 1, 7, 60)); u = "u%d-%d" % (n, i)
+            o = {"uuid": u, "parentUuid": prev, "sessionId": sid, "isSidechain": False,
+                 "timestamp": time.strftime("%Y-%m-%dT%H:%M:%S", time.gmtime(t)) + r.choice(("Z", ".123Z", ".000Z", ".999999Z"))}
+            k = r.randrange(12)
+            if k < 5:
+                text = r.choice(self.PROMPTS[:5] if storm else self.PROMPTS)
+                o.update(type="user", message={"role": "user", "content": text if r.random() < .5 else [{"type": "text", "text": text}]})
+                if r.random() < .3:
+                    o["promptSource"] = r.choice(("sdk", "typed", "system"))
+                if r.random() < .1:
+                    o["isMeta"] = True
+            elif k == 5:
+                o.update(type="user", message={"role": "user", "content": [{"type": "tool_result", "tool_use_id": "x", "content": "ok"}]})
+            elif k < 9:
+                o.update(type="assistant", isApiErrorMessage=True, error=r.choice(("server_error", "", None)), apiErrorStatus=r.choice((500, None)),
+                         message={"role": "assistant", "model": "<synthetic>", "id": "m" + u, "content": [{"type": "text", "text": r.choice(self.ERRORS[3:5] if storm else self.ERRORS)}]})
+                if r.random() < .1:
+                    o["rompNoRetry"] = True
+            elif k < 11:
+                o.update(type="assistant", message={"role": "assistant", "model": r.choice(("claude-x", "claude-x", "<synthetic>")), "id": "m" + u,
+                                                    "stop_reason": r.choice(("end_turn", None)),
+                                                    "content": r.choice(([{"type": "text", "text": "Done."}], [{"type": "thinking", "thinking": "hm"}], []))})
+            else:
+                o.update(type="system", subtype=r.choice(("model_refusal_no_fallback", "model_refusal_fallback", "other")))
+                o["parentUuid"] = r.choice([prev] + [x["parentUuid"] for x in out[-2:]])
+            if r.random() < (.35 if storm else .07) and k >= 5:
+                o["isSidechain"] = True
+            out.append(o)
+            if not o["isSidechain"] and o["type"] != "system":
+                prev = u
+        rows = []
+        for _ in range(r.randrange(6)):
+            at = r.choice((r.randrange(T0, t + 5), r.randrange(T0, t + 5) + 0.5))
+            rows.append(r.choice(({"t": at, "state": "retrying"}, {"t": at, "state": "retrying"}, {"t": at, "state": "working"}, {"t": at, "overlay": 1},
+                                  {"t": at, "machineCut": r.choice(("restart", "crash"))}, {"t": at, "spendCut": {"rate": "9"}})))
+        rows.sort(key=lambda x: x["t"])
+        return sid, t, out, rows
+
+    def test_every_answer_is_the_kernels_over_sessions_where_things_go_wrong(self):
+        r, d = random.Random(5), Path(self.td.name) / "wild"
+        d.mkdir(); (jd.STATE / "states").mkdir(exist_ok=True)
+        (jd.STATE / "usage.json").write_text(json.dumps({"five_hour": {"pct": 100, "resets_at": NOW + 50.5}, "seven_day": {"pct": 100, "resets_at": NOW + 900}}))
+        msgs, want, seen = [], [], collections.Counter()
+        mail = d / "mail.jsonl"; mail.write_text("")
+        with mock.patch.object(km, "_auth_key_present", lambda: True), mock.patch.object(km, "_live_map", lambda: self.live):
+            for n in range(1600):
+                sid, end, recs, rows = self.session(r, n)
+                leaf, st = d / (sid + ".jsonl"), jd.STATE / "states" / (sid + ".jsonl")
+                leaf.write_text("".join(json.dumps(o) + "\n" for o in recs)); st.write_text("".join(json.dumps(o) + "\n" for o in rows))
+                tree = jd.parsed_session(sid, [str(leaf)], NOW, states=str(st), sdk_human=False)
+                turns, last = tree["turns"], (tree["turns"] or [None])[-1]
+                store = {"nodes": {}, "status": {}}
+                if last and r.random() < .7:
+                    store["closedTurns"] = [x["id"] for x in turns if r.random() < .8]
+                    store["closedSig"] = {last["id"]: len(last["atoms"]) + r.choice((0, 0, 1))} if r.random() < .8 else {}
+                live = self.live[sid] = dict(self._row(), state=r.choice(("idle", "retrying", "working")), retryCount=r.choice((None, 3, 2.0)),
+                                             retryInfo=r.choice((None, {"max": 10, "status": 529, "networkDown": False})),
+                                             authLive=r.choice(("login", "", "key")), auth=r.choice(("login", "key")), authPending=r.random() < .2)
+                if r.random() < .5:
+                    live["interrupting"] = r.random() < .5
+                clicked = r.choice((None, end - 1.5, end + 0.5, NOW - 119.0, NOW - 121.0))
+                if r.random() < .3:
+                    live["snapT"] = (clicked or end) + r.choice((-1, 1))
+                boot = r.choice((0.0, time.time() + 1e6))
+                if clicked is not None:
+                    km._interrupt_clicked[sid] = clicked
+                km._intr_marks_memo.clear()
+                err = km._api_error(str(leaf))
+                with mock.patch.object(km, "_STARTED", boot):
+                    got = {"interrupting": km._interrupting(sid, tree, NOW, live), "sessionRetrying": km._session_retrying(sid, live),
+                           "apiError": err, "closerPending": km._closer_pending(sid, str(leaf), NOW, store),
+                           "interruptedBy": km._interrupted_by(turns, sid), "capSwitchOffer": km._cap_switch_offer(sid, err, NOW),
+                           "warmWanted": km._warm_wanted({"sid": sid, "path": str(leaf)}, live)}
+                km._interrupt_clicked.pop(sid, None)
+                want.append(got)
+                for k, v in got.items():
+                    seen["%s %s" % (k, "yes" if v else "no")] += 1
+                for k in ("tooLong", "spendLimit", "modelLimit", "authErr", "refusal", "noRetry", "afterRetry"):
+                    seen[k] += bool((err or {}).get(k))
+                seen["spend"] += got["interruptedBy"] == "spend"
+                msgs.append({"id": n, "sid": sid, "leaf": str(leaf), "files": [str(leaf)], "sdk": False, "cut": None, "now": NOW, "states": str(st),
+                             "postal": str(mail), "seen": [], "turns": None, "want": None, "own": {"goals": str(jd.GOALDIR)},
+                             "mem": {"clicked": clicked, "boot": boot, "closerOn": True, "keyPresent": True, "usage": str(jd.STATE / "usage.json")},
+                             "case": {"snapshot": {"world": {"now": NOW}, "liveMap": {sid: live}, "peers": {},
+                                                   "sessions": {sid: {"store": None, "recorded": got}}}}, "judged": store})
+        for m in msgs:                                    # the store the closer is read against, handed as the snapshot's
+            m["case"]["snapshot"]["sessions"][m["sid"]]["store"] = m.pop("judged"); m["own"] = None
+        out = subprocess.run([str(REAL)], input="".join(json.dumps(m) + "\n" for m in msgs), capture_output=True, text=True, timeout=100).stdout
+        bad = []
+        for line, m, got in zip(out.splitlines(), msgs, want):
+            a = json.loads(line)
+            self.assertEqual(set(a["helpers"]), set(got), a)
+            bad += [(m["id"], k, v, a["why"][:300], got[k]) for k, v in a["helpers"].items() if v != "same"]
+        self.assertEqual(len(out.splitlines()), len(msgs))
+        self.assertEqual(bad[:6], [], "%d of %d differ" % (len(bad), 7 * len(msgs)))
+        for k, v in seen.items():
+            self.assertGreater(v, 4, "too few of %r to mean anything: %r" % (k, dict(seen)))
 
 
 class Reasons(unittest.TestCase):

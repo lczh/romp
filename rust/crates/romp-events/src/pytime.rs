@@ -9,8 +9,13 @@ use romp_views::pystr;
 
 const WHY: Refused = Refused("a timestamp in a spelling not ported");
 
-/// `parse_z(s)` for a string.
+/// `parse_z(s)` for a string: `int()` truncates toward zero.
 pub fn parse_z(s: &str) -> Result<Option<i64>, Refused> {
+    Ok(parse_us(s)?.map(|us| us / 1_000_000))
+}
+
+/// The same instant in microseconds, what `datetime` holds.
+pub fn parse_us(s: &str) -> Result<Option<i64>, Refused> {
     let s = pystr::strip(s);
     if !s.chars().any(char::is_numeric) {
         return Ok(None);
@@ -75,8 +80,7 @@ pub fn parse_z(s: &str) -> Result<Option<i64>, Refused> {
     let yoe = yy - era * 400;
     let doe = yoe * 365 + yoe / 4 - yoe / 100 + (153 * mm + 2) / 5 + d - 1;
     let days = era * 146_097 + doe - 719_468;
-    let t = days * 86400 + h * 3600 + mi * 60 + sec - off;
-    Ok(Some(if t < 0 && us > 0 { t + 1 } else { t })) // int() truncates toward zero
+    Ok(Some((days * 86400 + h * 3600 + mi * 60 + sec - off) * 1_000_000 + us))
 }
 
 #[cfg(test)]

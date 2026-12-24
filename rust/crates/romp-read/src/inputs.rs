@@ -5,7 +5,7 @@
 //! The journal of the user's gestures is replayed onto the store at every load, and nearly always changes nothing: the save it
 //! was written beside survived. That much is decided here, row by row (judge._replay_overrides); a row that WOULD change the
 //! store is refused by name, because what follows it (the verdict fold, the rollup) is not ported.
-use crate::{get, list, s, text};
+use crate::{get, int, list, s, text, truthy};
 use romp_json::{Value, dumps};
 use romp_transcript::decode;
 use std::collections::HashMap;
@@ -34,29 +34,6 @@ fn bytes(p: &PathBuf) -> Result<Option<Vec<u8>>, String> {
         Ok(b) => Ok(Some(b)),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(e) => Err(e.kind().to_string()),
-    }
-}
-
-fn truthy(v: &Value) -> bool {
-    match v {
-        Value::Null | Value::Bool(false) | Value::Int(0) => false,
-        Value::Float(f) => *f != 0.0,
-        Value::Str(t) => !t.is_empty(),
-        Value::Array(a) => !a.is_empty(),
-        Value::Object(o) => !o.is_empty(),
-        _ => true,
-    }
-}
-
-/// `int(v or 0)`.
-fn int(v: &Value) -> Result<i64, String> {
-    match v {
-        Value::Null => Ok(0),
-        Value::Bool(b) => Ok(*b as i64),
-        Value::Int(i) => Ok(*i),
-        Value::Float(f) if f.is_finite() => Ok(*f as i64),
-        v if !truthy(v) => Ok(0),
-        _ => Err("a time that is no number".into()),
     }
 }
 
