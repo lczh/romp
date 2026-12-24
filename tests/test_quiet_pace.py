@@ -136,9 +136,132 @@ class TheRests(Base):
             self.assertAlmostEqual(time.monotonic() - t0, 0.5, delta=0.2)
         self.assertEqual(km._QUIET["rests"], 0)
 
+    def test_a_standing_board_rests_the_jobs_loop_too_though_a_session_works(self):
+        self.addCleanup(km._BOARD.__setitem__, "standing", False)
+        self.set("1.2"); km._quiet_note(True, {"s1": {"state": "working"}})
+        t0 = time.monotonic(); km._jobs_rest()
+        self.assertAlmostEqual(time.monotonic() - t0, 0.5, delta=0.2, msg="something moved: the half second")
+        km._BOARD["standing"] = True
+        t0 = time.monotonic(); km._jobs_rest()
+        self.assertAlmostEqual(time.monotonic() - t0, 1.2, delta=0.25)
+        self.set("4")
+        self.assertLess(self.ends_after(km._jobs_rest, lambda: km._BOARD.__setitem__("standing", False), at=0.6), 1.8, "it ends when the board moves")
+
     def test_the_loops_stop_ends_the_jobs_rest(self):
         self.addCleanup(km._LOOPS_STOP.clear)
         self.assertLess(self.ends_after(km._jobs_rest, km._LOOPS_STOP.set, at=0.6), 0.9)
+
+
+class TheStandingBoard(Base):
+    """A cycle no event started skips the push while nothing moved since a push that sent nothing (THE STANDING BOARD)."""
+
+    def setUp(self):
+        super().setUp()
+        self.set("0.5")
+        self.leaf = jd.STATE / "leaf.jsonl"; self.leaf.write_text("{}\n")
+        self.tabs = [{"sid": "s1", "path": str(self.leaf), "anchor": ""}, {"sid": "s2", "path": str(jd.STATE / "none.jsonl"), "anchor": ""}]
+        self.live, self.pushes, self.sends, self.listed = {k: dict(v) for k, v in RESTING.items()}, [], False, []
+        for name, value in (("_chat_tab_sessions", lambda now, live: self.tabs), ("_sessions_listing_refresh", lambda now, live: self.listed.append(1)),
+                            ("_push_all", self.push), ("_apply_pending_ops", lambda: None), ("_artifacts_signal", lambda now: None),
+                            ("_turn_notify_tick", lambda now, live: None), ("_boot_row_backstop", lambda now: None),
+                            ("_kernel_sample_tick", lambda now: None), ("_api_health_push", lambda f: None), ("_api_health_frame", lambda *a: {})):
+            p = mock.patch.object(km, name, value); p.start(); self.addCleanup(p.stop)
+        km._BOARD.update(print=None, at=0.0, standing=False, stood=0, full=0, tabStood=0, late=0, tabLate={}); km._TAB_CHECKED.clear()
+        km._QUIET["woke"] = False
+        self.addCleanup(km._QUIET.__setitem__, "woke", True)
+
+    def push(self, live_map=None):
+        self.pushes.append(getattr(km._live_scope, "board_print", None))
+        if self.sends:
+            km._PERF_STATS.pusher["sends"] += 1
+
+    def cycle(self, n=1, page=True):
+        before = len(self.pushes)
+        for _ in range(n):
+            km._pusher_cycle_jobs(int(time.time()), self.live, page)
+        return len(self.pushes) - before
+
+    def test_one_empty_push_stands_for_the_cycles_after_it(self):
+        self.assertEqual(self.cycle(6), 1)
+        self.assertEqual((km._BOARD["stood"], len(self.listed)), (5, 1), "and the listing with it")
+
+    def test_a_push_that_sent_something_is_followed_by_another(self):
+        self.sends = True
+        self.assertEqual(self.cycle(3), 3)
+
+    def test_with_the_pace_off_every_cycle_pushes(self):
+        self.set("off")
+        self.assertEqual(self.cycle(4), 4)
+
+    def test_an_events_cycle_and_a_pages_word_check_everything(self):
+        self.cycle(2)
+        km._QUIET["woke"] = True
+        self.assertEqual(self.cycle(2), 2)
+        km._QUIET["woke"] = False
+        self.assertEqual(self.cycle(3), 1)
+        km._quiet_touch()
+        self.assertEqual(self.cycle(2), 2)
+
+    def test_it_never_stands_past_its_floor(self):
+        self.cycle(2)
+        km._BOARD["at"] -= km.BOARD_STAND_S + 0.1
+        self.assertEqual(self.cycle(3), 1)
+
+    def test_everything_in_the_print_ends_it(self):
+        root = jd.STATE
+        moves = {"a transcript grows": lambda: self.leaf.open("a").write("{}\n"),
+                 "a session's state": lambda: self.live["s1"].update(state="working"),
+                 "a session goes": lambda: self.live.pop("s2"),
+                 "a tab opens": lambda: self.tabs.append({"sid": "s3", "path": "", "anchor": ""}),
+                 "a goal store lands": lambda: ((root / "goals").mkdir(exist_ok=True), (root / "goals" / "x.json").write_text("{}")),
+                 "a flag": lambda: (root / "session-flags.json").write_text("{}"),
+                 "mail": lambda: ((root / "timeline").mkdir(exist_ok=True), (root / "timeline" / "messages.jsonl").write_text("{}\n")),
+                 "the judges": lambda: km._judge_gen.__setitem__(0, km._judge_gen[0] + 1),
+                 "a dirty view": lambda: km._views_dirty.__setitem__(0, time.time()),
+                 "a parked op": lambda: km._pending_ops.__setitem__("s1", [("send", "x")]),
+                 "an interrupt click": lambda: km._interrupt_clicked.__setitem__("s1", time.time())}
+        self.addCleanup(km._pending_ops.pop, "s1", None); self.addCleanup(km._interrupt_clicked.pop, "s1", None)
+        for what, move in moves.items():
+            self.assertEqual(self.cycle(2) and self.cycle(1), 0, "standing before: " + what)
+            move()
+            self.assertEqual(self.cycle(3), 1, what)
+        n = self.cycle(1)
+        with mock.patch.object(km, "_clients", [{"app": "chat", "active": "s1"}]):
+            self.assertEqual((n, self.cycle(3)), (0, 1), "a page arrives, or looks at another tab")
+
+    def test_a_print_that_cannot_be_read_never_stands(self):
+        with mock.patch.object(km, "_chat_tab_sessions", side_effect=OSError("no")):
+            self.assertIsNone(km._board_print(self.live))
+            self.assertEqual(self.cycle(3), 3)
+
+    def test_what_the_floor_finds_under_a_still_print_is_counted(self):
+        self.cycle(2)
+        km._BOARD["at"] -= km.BOARD_STAND_S + 0.1
+        self.sends = True
+        self.cycle(1)
+        self.assertEqual(km._BOARD["late"], 1)
+
+    def test_a_tab_stands_on_its_own_part_alone(self):
+        self.addCleanup(setattr, km._live_scope, "board_print", None)
+        look = lambda: setattr(km._live_scope, "board_print", km._board_print(self.live))    # noqa: E731
+        look()
+        self.assertFalse(km._tab_stands("s1", False), "never checked")
+        km._tab_checked("s1", True); km._tab_checked("s2", True)
+        self.assertTrue(km._tab_stands("s1", False)); self.assertFalse(km._tab_stands("s1", True), "a page's first push checks it")
+        self.leaf.open("a").write("{}\n"); look()
+        self.assertFalse(km._tab_stands("s1", False)); self.assertTrue(km._tab_stands("s2", False), "the other session did not move")
+        km._TAB_CHECKED["s2"] = (time.monotonic() - km.BOARD_STAND_S - 1,) + km._TAB_CHECKED["s2"][1:]
+        self.assertFalse(km._tab_stands("s2", False), "its floor")
+        km._live_scope.board_print = None
+        self.assertFalse(km._tab_stands("s1", False), "an event's cycle has no print")
+
+    def test_a_component_the_print_missed_is_named(self):
+        self.addCleanup(setattr, km._live_scope, "board_print", None)
+        km._live_scope.board_print = km._board_print(self.live)
+        old = tuple(range(len(km._CHAT_SIG_LABELS))); new = old[:3] + ("moved",) + old[4:]
+        km._tab_checked("s1", True)
+        km._tab_checked("s1", False, old, new)
+        self.assertEqual(km._BOARD["tabLate"], {km._CHAT_SIG_LABELS[3]: 1})
 
 
 if __name__ == "__main__":

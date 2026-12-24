@@ -134,6 +134,7 @@ def main():
     ap.add_argument("--sessions", type=int, default=11); ap.add_argument("--turns", type=int, default=120)
     ap.add_argument("--window", type=float, default=20); ap.add_argument("--warm", type=int, default=45, help="how many two-second looks to wait for the boot to settle")
     ap.add_argument("--pace", help="write this into STATE/quiet-pace"); ap.add_argument("--who", action="store_true", help="name the busy threads")
+    ap.add_argument("--work", type=float, default=0, metavar="S", help="one session's transcript grows by a record every S seconds")
     ap.add_argument("--root", default=str(ROOT), help="another checkout's kernel, to compare")
     ap.add_argument("--profile", action="store_true"); ap.add_argument("--json")
     a = ap.parse_args()
@@ -169,6 +170,23 @@ def main():
             if steady >= 3:
                 break
         print("settled after %d s%s" % (2 * (i + 1), "" if steady >= 3 else " (NOT settled)"), file=sys.stderr)
+        if a.work:
+            leaf = sorted(Path(claude).rglob("*.jsonl"))[1]    # not the watched tab: another session at work
+            last = json.loads(leaf.read_bytes().splitlines()[-1])
+
+            def work():
+                nonlocal last
+                for i in range(10 ** 6):
+                    time.sleep(a.work)
+                    last = {"type": "assistant", "uuid": "w%06d" % i, "parentUuid": last["uuid"], "timestamp": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+                            "message": {"role": "assistant", "content": [{"type": "text", "text": "step %d " % i + "word " * 60}], "stop_reason": "tool_use"}}
+                    try:
+                        with open(leaf, "a") as f:
+                            f.write(json.dumps(last) + "\n")
+                    except OSError:
+                        return
+            threading.Thread(target=work, daemon=True).start()
+            time.sleep(4)
         perf = lambda: bbp._get(port, "tok", "/perf", timeout=20)          # noqa: E731
         if a.profile:
             k.send_signal(signal.SIGUSR2)
@@ -192,7 +210,8 @@ def main():
         st = {s: v - p0["stages_ms"].get(s, 0) for s, v in p1["stages_ms"].items() if isinstance(v, (int, float))}
         out = {"cpuPct": round((c1 - c0) / (t1 - t0) * 100, 2), "cycles": cyc, "passes": pas,
                "cycleCpuMs": round(ms("pusher", "cycle_cpu_ms_sum") / max(1, cyc), 2), "passCpuMs": round(ms("jobs", "pass_cpu_ms_sum") / max(1, pas), 2),
-               "idleCycles": ms("pusher", "idle_cycles"), "socketsOpen": sum(s.fileno() >= 0 for s in socks),
+               "idleCycles": ms("pusher", "idle_cycles"), "pusherPct": round(ms("pusher", "cycle_cpu_ms_sum") / (t1 - t0) / 10, 2),
+               "late": {k: (p1["memos"].get("quietPace") or {}).get(k) for k in ("late", "tabLate", "tabStood")}, "stood": (p1["memos"].get("quietPace") or {}).get("stood", 0) - (p0["memos"].get("quietPace") or {}).get("stood", 0), "socketsOpen": sum(s.fileno() >= 0 for s in socks),
                "stagesMs": {s: round(v / max(1, pas if s.startswith("jobs.") else cyc), 2) for s, v in sorted(st.items(), key=lambda x: -x[1])[:16]}}
         print(json.dumps(out, indent=None if a.json else 1))
         if a.json:
