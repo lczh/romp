@@ -6,6 +6,7 @@
 //! store order). The recorded helper answers stay JSON except where their shape is fixed: an absent key means Python
 //! never called that helper, and a port that reaches it must fail loudly rather than guess.
 
+use std::rc::Rc;
 use crate::record::{Num, OMap};
 
 /// The schema this loader reads.
@@ -132,10 +133,10 @@ record! {
         names: Option<Vec<String>> = "names",
         flags: serde_json::Value = "flags",
         leaf_ok: bool = "leafOk",
-        store: Option<Store> = "store",
+        store: Option<Rc<Store>> = "store",
         /// The captions `_captions(fsid)` answered (unit id to caption row), null when the build never read them: a port
         /// that reaches the read anyway must fail loudly (layer 5's provisional card).
-        captions: Option<OMap<CaptionRow>> = "captions",
+        captions: Option<Rc<OMap<CaptionRow>>> = "captions",
         recorded: Recorded = "recorded",
         /// The memo key's per-session recorded facts (memo.rs, S6.1): the in-memory revisions and records the key
         /// reads besides files (`cut`, `live`, `watch`, `postal`, `reg`, `anchors`, `userWrite`, `snapDone`, `hold`,
@@ -149,7 +150,7 @@ record! {
     pub struct PeerFacts {
         names: Option<Vec<String>> = "names",
         flags: serde_json::Value = "flags",
-        store: Option<Store> = "store",
+        store: Option<Rc<Store>> = "store",
     }
 }
 
@@ -385,12 +386,12 @@ impl Snapshot {
         let mut out = Vec::new();
         for (sid, s) in self.sessions.iter().flat_map(OMap::iter) {
             if let Some(Some(st)) = &s.store {
-                out.push((format!("sessions.{sid}"), sid.as_str(), st));
+                out.push((format!("sessions.{sid}"), sid.as_str(), &**st));
             }
         }
         for (sid, p) in self.peers.iter().flat_map(OMap::iter) {
             if let Some(Some(st)) = &p.store {
-                out.push((format!("peers.{sid}"), sid.as_str(), st));
+                out.push((format!("peers.{sid}"), sid.as_str(), &**st));
             }
         }
         out

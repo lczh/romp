@@ -175,6 +175,12 @@ impl ToJson for bool {
     }
 }
 
+impl<T: ToJson> ToJson for std::rc::Rc<T> {
+    fn to_json(&self) -> Out {
+        (**self).to_json()
+    }
+}
+
 impl<T: ToJson> ToJson for Option<T> {
     fn to_json(&self) -> Out {
         self.as_ref().map_or(Out::Null, ToJson::to_json)

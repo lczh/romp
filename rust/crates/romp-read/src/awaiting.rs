@@ -13,10 +13,6 @@ use romp_views::{layer1, layer2};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
-pub fn store_of(v: &Value) -> Result<Store, String> {
-    serde_json::from_slice(dumps(v).as_bytes()).map_err(|e| format!("the store: {e}"))
-}
-
 /// The top of a node's chain of parents, as Python walks it: a loop ends where it closes.
 fn top_of(store: &Value, nid: &str) -> String {
     let nodes = get(store, "nodes");
@@ -233,7 +229,7 @@ impl Launches {
             *h = (e.generation(), 0, HashSet::new());
         }
         for i in h.1..e.records() {
-            let Ok(o) = e.line(i).decode() else { continue };
+            let Some(o) = e.record(i) else { continue };
             if text(get(&o, "type")) != Some("assistant") {
                 continue;
             }
@@ -246,7 +242,9 @@ impl Launches {
             }
         }
         h.1 = e.records();
-        h.2.clone()
+        let out = h.2.clone();
+        self.files.release(&p, 0);
+        out
     }
 }
 

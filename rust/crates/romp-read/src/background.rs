@@ -334,13 +334,10 @@ impl Tasks {
         let held = v.as_ref().is_some_and(|(g, n, _)| *g == e.generation() && *n <= e.records());
         let (_, from, mut p) = if held { v.take().expect("held") } else { (0, 0, Pairing::new(all)) };
         for i in from..e.records() {
-            let l = e.line(i);
-            let raw = l.raw();
+            let raw = e.text(i).map_err(|e| e.to_string())?;
             // what no launch and no return is written in is not decoded
-            if has(raw, b"tool_use") || has(raw, b"task-notification") {
-                if let Ok(o) = l.decode() {
-                    p.step(&o)?;
-                }
+            if (has(&raw, b"tool_use") || has(&raw, b"task-notification")) && let Some(o) = e.record(i) {
+                p.step(&o)?;
             }
         }
         Ok(&v.insert((e.generation(), e.records(), p)).2)

@@ -51,6 +51,9 @@ type Seen = (String, bool, Option<(u64, usize)>);
 #[derive(Default)]
 pub struct Live {
     pub plant: Option<Plant>,
+    /// Keep of a message only what its readers in Rust read: of a tool call its id and name, of a result whose it is. Most of a
+    /// transcript is their inputs and outputs. The tree is then no longer Python's whole (`to_value`).
+    lean: bool,
     /// What the atoms are built for: the session's id and whether it is SDK-backed.
     whose: Option<(String, bool)>,
     files: Vec<Seen>,
@@ -81,9 +84,34 @@ pub struct Stats {
     pub atoms_made: u64,
 }
 
+fn lean(mut a: Value) -> Value {
+    fn keep(v: &mut Value, keys: &[&str]) {
+        if let Value::Object(o) = v {
+            o.retain(|(k, _)| keys.contains(&k.as_str()));
+            o.shrink_to_fit();
+        }
+    }
+    if let Value::Object(o) = &mut a
+        && let Some((_, m)) = o.iter_mut().find(|(k, _)| k == "message")
+    {
+        keep(m, &["role", "content", "model", "stop_reason"]);
+        if let Value::Object(m) = m
+            && let Some((_, Value::Array(blocks))) = m.iter_mut().find(|(k, _)| k == "content")
+        {
+            blocks.iter_mut().for_each(|b| keep(b, &["type", "text", "id", "name", "tool_use_id"]));
+        }
+    }
+    a
+}
+
 impl Live {
+    /// One that keeps of its messages only what is read here.
+    pub fn slim() -> Live {
+        Live { lean: true, ..Live::default() }
+    }
+
     fn start_over(&mut self) {
-        *self = Live { plant: self.plant, stats: self.stats, ..Live::default() };
+        *self = Live { plant: self.plant, lean: self.lean, stats: self.stats, ..Live::default() };
     }
 
     /// The tree of the files as they stand. `postal` is the index and `version` a number that changes whenever it does.
@@ -113,6 +141,12 @@ impl Live {
             self.start_over();
         }
         self.whose = whose;
+        let whole = |store: &mut Store| {
+            if files.iter().all(|f| store.whole(Path::new(f))) { Ok(()) } else { Err(Refused("a file changed since its read")) }
+        };
+        if self.g.is_none() {
+            whole(store)?;
+        }
         let mut fresh: FxMap<Id, Rec> = FxMap::default();
         let grew = self.g.is_none() || self.files != now;
         let cut = p.leaf_override.filter(|c| !c.is_empty());
@@ -121,6 +155,7 @@ impl Live {
                 self.start_over();
                 self.whose = Some((rompuuid.clone(), p.sdk_human));
                 fresh.clear();
+                whole(store)?;
                 self.take(store, &now, &mut fresh)?;
             }
             self.files = now;
@@ -197,8 +232,8 @@ impl Live {
         let reread = |u: Id| -> Result<Rec, Refused> {
             let (f, line) = source[u as usize];
             let e = store.get(Path::new(&files[f as usize].0)).ok_or(Refused("a file left the store"))?;
-            match e.line(line as usize).decode() {
-                Ok(Value::Object(r)) => Ok(r),
+            match e.record(line as usize) {
+                Some(Value::Object(r)) => Ok(r),
                 _ => Err(Refused("a record no longer decodes")),
             }
         };
@@ -238,7 +273,7 @@ impl Live {
                 };
                 let (atom, done) = e.emit(u, &mut r)?;
                 self.stats.atoms_made += u64::from(atom.is_some());
-                *slot = Some(Made { key, atom: atom.map(Atom::new).transpose()?.map(Rc::new), done });
+                *slot = Some(Made { key, atom: atom.map(|a| Atom::new(if self.lean { lean(a) } else { a })).transpose()?.map(Rc::new), done });
             }
             self.atoms.extend(slot.as_ref().and_then(|m| m.atom.clone()));
         }

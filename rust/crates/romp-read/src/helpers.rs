@@ -4,6 +4,7 @@
 //! not here yet stay Python's.
 use crate::awaiting::{self, Launches};
 use crate::background::{self, Tasks};
+use crate::inputs::Both;
 use crate::waits::Waits;
 use crate::{get, int, list, s, text, truthy};
 use romp_events::author::author_of;
@@ -11,13 +12,13 @@ use romp_events::pytime::{parse_us, parse_z};
 use romp_events::rec::Blocks;
 use romp_events::tree::{Atom, Tree};
 use romp_json::Value;
-use romp_transcript::{Entry, Store};
+use romp_transcript::{Entry, Store as Transcripts};
+use romp_views::snapshot::Store;
 use romp_views::pystr::strip;
 use romp_views::record::Num;
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::rc::Rc;
 
 /// What the helpers read, for one session.
 pub struct World<'a> {
@@ -28,9 +29,9 @@ pub struct World<'a> {
     pub mem: &'a Value,
     pub now: f64,
     pub tree: &'a Tree,
-    pub store: &'a Value,
+    pub store: Option<&'a Both<Store>>,
     pub states: &'a [Value],
-    pub files: &'a Store,
+    pub files: &'a Transcripts,
     pub states_path: &'a str,
     pub goal_path: String,
     /// The state directory.
@@ -38,11 +39,14 @@ pub struct World<'a> {
     pub waits: Result<&'a Waits, &'a String>,
     pub tasks: RefCell<&'a mut Tasks>,
     pub launches: RefCell<&'a mut Launches>,
-    /// The tree as romp-views has it, made when a helper asks and handed on to the part.
-    pub typed: &'a dyn Fn() -> Result<Rc<romp_views::tree::Tree>, String>,
+    /// The tree in romp-views' types.
+    pub typed: Result<&'a romp_views::tree::Tree, String>,
 }
 
 type Answer = Result<Value, String>;
+
+const KEYS: [&str; 14] = ["closerPending", "interrupting", "sessionRetrying", "sessionAwaiting", "bgLive", "apiError", "interruptedBy", "peerAnswered",
+                          "healSessionTops", "awaitingTaskDescs", "warmWanted", "capSwitchOffer", "bgOwnerTops", "bgServiceDescs"];
 
 fn float(v: &Value) -> Option<f64> {
     match v {
@@ -134,11 +138,12 @@ const RETRY: &str = "retry\n\n<!-- romp-injected -->";
 /// Records from the newest back, those the scan reads: ones that say `"type"` and are JSON.
 fn back(e: &Entry, from: usize) -> impl Iterator<Item = Result<(usize, Value), String>> + '_ {
     (0..from).rev().filter_map(move |i| {
-        let l = e.line(i);
-        if std::str::from_utf8(l.raw()).is_err() {
-            return Some(Err("a transcript line that is not UTF-8".to_string()));
+        match e.text(i) {
+            Err(x) => return Some(Err(x.to_string())),
+            Ok(raw) if std::str::from_utf8(&raw).is_err() => return Some(Err("a transcript line that is not UTF-8".to_string())),
+            _ => {}
         }
-        l.decode().ok().filter(|v| matches!(v, Value::Object(_))).map(|v| Ok((i, v)))
+        e.record(i).filter(|v| matches!(v, Value::Object(_))).map(|v| Ok((i, v)))
     })
 }
 
@@ -198,6 +203,14 @@ impl World<'_> {
         }
     }
 
+    fn store(&self) -> &Value {
+        self.store.map_or(&Value::Null, |b| &b.json)
+    }
+
+    fn typed_store(&self) -> Result<&Store, String> {
+        self.store.map(|b| &*b.typed).ok_or("no store".into())
+    }
+
     fn live_tasks(&self) -> Result<Vec<Value>, String> {
         match background::live(self.sid, self.live, &self.state, self.entry(), &mut self.tasks.borrow_mut())? {
             Value::Array(a) => Ok(a),
@@ -210,7 +223,10 @@ impl World<'_> {
         if ids.is_empty() {
             return Ok(HashMap::new());
         }
-        awaiting::placed_tops(&*(self.typed)()?, &awaiting::store_of(self.store)?, self.store, &ids)
+        if self.store.is_none() {
+            return Ok(HashMap::new());
+        }
+        awaiting::placed_tops(self.typed.clone()?, self.typed_store()?, self.store(), &ids)
     }
 
     /// kernel._awaiting_task_descs, or the services beside them.
@@ -220,7 +236,7 @@ impl World<'_> {
             return Ok(Value::Array(vec![]));
         }
         let answered = self.waits.map(|w| w.answered(self.sid)).map_err(String::clone)?;
-        let stamped = awaiting::stamped_tops(&awaiting::store_of(self.store)?, self.store, &answered)?;
+        let stamped = awaiting::stamped_tops(self.typed_store()?, self.store(), &answered)?;
         let (yes, no) = awaiting::split(&tasks, &self.placed(&tasks)?, &stamped);
         Ok(Value::Array(if awaited { yes } else { no }.into_iter().map(awaiting::described).collect()))
     }
@@ -308,9 +324,9 @@ impl World<'_> {
             return Ok(Value::Bool(false));
         }
         let Some(turn) = self.tree.turns.last() else { return Ok(Value::Bool(false)) };
-        let closed = Some(get(self.store, "closedTurns")).filter(|v| truthy(v)).unwrap_or(get(self.store, "sweptTurns"));
+        let closed = Some(get(self.store(), "closedTurns")).filter(|v| truthy(v)).unwrap_or(get(self.store(), "sweptTurns"));
         let settled = list(closed).iter().any(|c| text(c) == Some(&turn.id))
-            && match get(self.store, "closedSig") {
+            && match get(self.store(), "closedSig") {
                 Value::Object(sig) => sig.iter().find(|(k, _)| *k == turn.id).is_none_or(|(_, n)| float(n) == Some(turn.atoms.len() as f64)),
                 _ => true,
             };
@@ -451,7 +467,22 @@ impl World<'_> {
         Ok(Value::Bool(true))
     }
 
-    /// The answer to one helper by its key in the snapshot, or None while it is still Python's alone.
+    /// Every helper's answer from here, for the part to be derived over; the kernel's own, for one refused.
+    pub fn all(&self, handed: &Value) -> Value {
+        let both = Value::Object(vec![("idle=true".into(), Value::Null), ("idle=false".into(), Value::Null)]);
+        Value::Object(KEYS.iter().filter_map(|k| {
+            let was = get(handed, k);
+            let ask = if *k == "sessionAwaiting" { &both } else { was };
+            let v = match self.answer(k, ask)? {
+                Ok(v) => v,
+                Err(_) if matches!(handed, Value::Object(o) if o.iter().any(|(n, _)| n == k)) => was.clone(),
+                Err(_) => return None, // the part raises if it asks
+            };
+            Some((k.to_string(), v))
+        }).collect())
+    }
+
+    /// The answer to one helper by its key in the snapshot.
     pub fn answer(&self, key: &str, handed: &Value) -> Option<Answer> {
         Some(match key {
             "sessionRetrying" => self.session_retrying(),
@@ -467,7 +498,7 @@ impl World<'_> {
             "bgOwnerTops" => self.live_tasks().and_then(|t| awaiting::owner_tops(&t, &self.placed(&t)?)),
             "awaitingTaskDescs" => self.split(true),
             "bgServiceDescs" => self.split(false),
-            "healSessionTops" => background::session_tops(self.store, self.entry(), &mut self.tasks.borrow_mut()),
+            "healSessionTops" => background::session_tops(self.store(), self.entry(), &mut self.tasks.borrow_mut()),
             _ => return None,
         })
     }

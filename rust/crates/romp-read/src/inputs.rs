@@ -8,12 +8,66 @@
 use crate::{get, int, list, s, text, truthy};
 use romp_json::{Value, dumps};
 use romp_transcript::decode;
+use romp_views::record::OMap;
+use romp_views::snapshot::{CaptionRow, Store};
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::os::unix::fs::MetadataExt;
+use std::path::{Path, PathBuf};
+use std::rc::Rc;
 use std::time::UNIX_EPOCH;
 
 /// judge.PLACEMENTS_V, what a session without a store file is born with.
 const PLACEMENTS_V: i64 = 18;
+
+/// A file as last read.
+type Stamp = Option<(i64, i64, u64, u64)>;
+
+fn stamp(p: &Path) -> Stamp {
+    std::fs::metadata(p).ok().map(|m| (m.mtime(), m.mtime_nsec(), m.len(), m.ino()))
+}
+
+/// A reading in both its forms: as JSON, which the helpers walk, and in romp-views' types, which the part is derived over.
+pub struct Both<T> {
+    pub json: Rc<Value>,
+    pub typed: Rc<T>,
+}
+
+impl<T> Clone for Both<T> {
+    fn clone(&self) -> Self {
+        Both { json: self.json.clone(), typed: self.typed.clone() }
+    }
+}
+
+type Cache<T> = HashMap<String, (Vec<Stamp>, Result<Both<T>, String>)>;
+
+/// The files read, each kept until its stamp moves.
+#[derive(Default)]
+pub struct Files {
+    stores: Cache<Store>,
+    captions: Cache<OMap<CaptionRow>>,
+    flags: Option<(Stamp, Result<Rc<Value>, String>)>,
+}
+
+/// Sessions' readings kept; past it all are let go and read again as asked for.
+const MOST: usize = 256;
+
+fn kept<T: serde::de::DeserializeOwned>(cache: &mut Cache<T>, sid: &str, files: &[PathBuf], read: impl FnOnce() -> Result<Value, String>) -> Result<Both<T>, String> {
+    let now: Vec<Stamp> = files.iter().map(|p| stamp(p)).collect(); // before the read: what is read is that or newer
+    if let Some((_, got)) = cache.get(sid).filter(|(at, _)| *at == now) {
+        return got.clone();
+    }
+    let got = read().and_then(|v| {
+        let text = dumps(&v);
+        romp_views::load::refuse_big_ints(text.as_bytes())?;
+        let typed = serde_json::from_slice(text.as_bytes()).map_err(|e| e.to_string())?;
+        Ok(Both { json: Rc::new(v), typed: Rc::new(typed) })
+    });
+    if cache.len() >= MOST {
+        cache.clear();
+    }
+    cache.insert(sid.to_string(), (now, got.clone()));
+    got
+}
 
 pub struct Own<'a> {
     pub goals: &'a str,
@@ -21,12 +75,6 @@ pub struct Own<'a> {
     pub captions: &'a str,
     pub names: &'a str,
     pub flags: &'a str,
-}
-
-pub enum Read {
-    /// The value, and the files it stands on.
-    Is(Value, Vec<PathBuf>),
-    Refused(String),
 }
 
 fn bytes(p: &PathBuf) -> Result<Option<Vec<u8>>, String> {
@@ -142,14 +190,14 @@ pub fn idle(store: &Value, journal: &[Value]) -> Result<(), String> {
     Ok(())
 }
 
-fn refused(what: &str, why: String) -> Read {
-    Read::Refused(format!("{what}: {why}"))
-}
-
 impl Own<'_> {
-    pub fn store(&self, sid: &str) -> Read {
-        let (p, j) = (PathBuf::from(self.goals).join(format!("{sid}.json")), PathBuf::from(self.overrides).join(format!("{sid}.jsonl")));
-        let read = || -> Result<Value, String> {
+    pub fn store_files(&self, sid: &str) -> [PathBuf; 2] {
+        [PathBuf::from(self.goals).join(format!("{sid}.json")), PathBuf::from(self.overrides).join(format!("{sid}.jsonl"))]
+    }
+
+    pub fn store(&self, files: &mut Files, sid: &str) -> Result<Both<Store>, String> {
+        let [p, j] = self.store_files(sid);
+        kept(&mut files.stores, sid, &[p.clone(), j.clone()], || {
             let store = match bytes(&p)? {
                 Some(b) => decode(&b).map_err(|e| e.reason().to_string())?,
                 None => Value::Object(vec![("rompUuid".into(), s(sid)), ("seq".into(), Value::Int(0)), ("nodes".into(), Value::Object(vec![])),
@@ -165,17 +213,18 @@ impl Own<'_> {
                 idle(&store, &rows)?;
             }
             Ok(store)
-        };
-        match read() {
-            Ok(v) => Read::Is(v, vec![p, j]),
-            Err(e) => refused("store", e),
-        }
+        })
+        .map_err(|e| format!("store: {e}"))
     }
 
     /// The last row of each id, in the place of its first.
-    pub fn captions(&self, sid: &str) -> Read {
-        let p = PathBuf::from(self.captions).join(format!("{sid}.jsonl"));
-        let read = || -> Result<Value, String> {
+    pub fn captions_file(&self, sid: &str) -> PathBuf {
+        PathBuf::from(self.captions).join(format!("{sid}.jsonl"))
+    }
+
+    pub fn captions(&self, files: &mut Files, sid: &str) -> Result<Both<OMap<CaptionRow>>, String> {
+        let p = self.captions_file(sid);
+        kept(&mut files.captions, sid, std::slice::from_ref(&p), || {
             let (mut out, mut at): (Vec<(String, Value)>, HashMap<String, usize>) = Default::default();
             let b = bytes(&p)?.unwrap_or_default();
             for l in b.split(|c| *c == b'\n').filter(|l| !l.is_empty()) {
@@ -193,38 +242,35 @@ impl Own<'_> {
                 }
             }
             Ok(Value::Object(out))
-        };
-        match read() {
-            Ok(v) => Read::Is(v, vec![p]),
-            Err(e) => refused("captions", e),
-        }
+        })
+        .map_err(|e| format!("captions: {e}"))
     }
 
-    pub fn names(&self, sid: &str) -> Read {
-        let p = PathBuf::from(self.names).join(sid);
+    pub fn names(&self, sid: &str) -> Result<Value, String> {
         let read = || -> Result<Value, String> {
-            let Some(b) = bytes(&p)? else { return Ok(Value::Null) };
+            let Some(b) = bytes(&PathBuf::from(self.names).join(sid))? else { return Ok(Value::Null) };
             let t = String::from_utf8(b).map_err(|_| "not UTF-8".to_string())?;
             if t.contains('\r') {
                 return Err("another line break".into());
             }
             Ok(Value::Array(t.trim_end_matches('\n').split('\t').map(s).collect()))
         };
-        match read() {
-            Ok(v) => Read::Is(v, vec![p]),
-            Err(e) => refused("names", e),
-        }
+        read().map_err(|e| format!("names: {e}"))
     }
 
-    pub fn flags(&self, sid: &str) -> Read {
+    pub fn flags(&self, files: &mut Files, sid: &str) -> Result<Value, String> {
         let p = PathBuf::from(self.flags);
-        let read = || -> Result<Value, String> {
-            let Some(b) = bytes(&p)? else { return Ok(Value::Null) };
-            Ok(get(&decode(&b).map_err(|e| e.reason().to_string())?, sid).clone())
-        };
-        match read() {
-            Ok(v) => Read::Is(v, vec![p]),
-            Err(e) => refused("flags", e),
+        let now = stamp(&p);
+        if files.flags.as_ref().is_none_or(|(at, _)| *at != now) {
+            let read = || match bytes(&p)? {
+                Some(b) => decode(&b).map(Rc::new).map_err(|e| e.reason().to_string()),
+                None => Ok(Rc::new(Value::Null)),
+            };
+            files.flags = Some((now, read()));
+        }
+        match &files.flags.as_ref().expect("just read").1 {
+            Ok(v) => Ok(get(v, sid).clone()),
+            Err(e) => Err(format!("flags: {e}")),
         }
     }
 }

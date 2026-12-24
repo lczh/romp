@@ -311,7 +311,7 @@ fn walk_inputs<'a>(b: &Build<'a>, fsid: &str, facts: &'a SessionFacts) -> (Optio
     let tree = if hide { None } else { b.trees.get(fsid).copied() };
     let turns: Option<&'a [Turn]> = tree.map(|t| t.turns.as_deref().unwrap_or_default());
     let store = match facts.store.as_ref().expect("validated: every session has a store key") {
-        Some(st) => Some(st),
+        Some(st) => Some(&**st),
         None => None,
     };
     (turns, store, crate::memo::leaf_inode(b.snap, fsid, facts).is_some())
@@ -343,13 +343,13 @@ impl<'a> Build<'a> {
             }
         }
         for (sid, s) in snap.sessions.iter().flat_map(OMap::iter) {
-            stores.insert(sid.as_str(), s.store.as_ref().and_then(Option::as_ref));
+            stores.insert(sid.as_str(), s.store.as_ref().and_then(Option::as_deref));
             if let Some(f) = s.flags.as_ref().filter(|f| !f.is_null()) {
                 flags.insert(sid.as_str(), f);
             }
         }
         for (psid, p) in snap.peers.iter().flat_map(OMap::iter) {
-            stores.insert(psid.as_str(), p.store.as_ref().and_then(Option::as_ref));
+            stores.insert(psid.as_str(), p.store.as_ref().and_then(Option::as_deref));
         }
         let board = snap.board.as_ref().unwrap_or(&EMPTY_BOARD);
         Build {
@@ -567,7 +567,7 @@ impl<'a, 'b> Derive<'a, 'b> {
             && !jact
             && *rec.get("_closer_pending", &rec.rec().closer_pending)?;
         let (store, store_faulted) = match facts.store.as_ref().expect("validated: every session has a store key") {
-            Some(st) => (st, false),
+            Some(st) => (&**st, false),
             None => (&*EMPTY_STORE, true),
         };
         let nodes = store.nodes.as_ref().unwrap_or(&EMPTY_NODES);
@@ -1793,7 +1793,7 @@ impl<'a, 'b> Derive<'a, 'b> {
                         live,
                         tree: b.trees.get(fsid).copied(),
                         store: Some(store),
-                        captions: self.rec.facts.captions.as_ref().and_then(Option::as_ref),
+                        captions: self.rec.facts.captions.as_ref().and_then(Option::as_deref),
                         cleared: &b.cleared,
                     },
                     None,
