@@ -572,7 +572,8 @@ class Responsiveness(unittest.TestCase):
     def test_tick_wakes_the_pusher_and_short_backstop(self):
         with open(os.path.join(BIN, "romp-kernel")) as f:
             src = f.read()
-        self.assertIn("_pusher_wake.wait(0.5)", src)                  # short backstop poll
+        self.assertIn("LOOP_REST_S = 0.5\n", src)                     # short backstop poll (longer only by STATE/quiet-pace)
+        self.assertIn("_pusher_wake.wait(rest)", src)
         tick = src.split('u.path == "/tick"', 1)[1].split("return self._send", 1)[0]
         self.assertIn("_pusher_wake.set()", tick)                     # /tick wakes the pusher (a turn-end shows now)
 

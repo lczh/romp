@@ -5,7 +5,9 @@ feed cards (it stays on the timeline). These pin the storage helpers + the web b
 import os
 import pathlib
 import tempfile
+import time
 import unittest
+from unittest import mock
 from romp_load import load_source
 from pathlib import Path
 
@@ -285,6 +287,37 @@ class FlagsStoreUnreadableRefuses(unittest.TestCase):
         km._flags_cache.clear()
         self.assertEqual(km._mail_off_why_k(self.SID), "", "a missing file beside a RETIRED sidecar is a fresh install, not a hold")
         self.assertFalse(km._flags_quarantined(self._path()))
+
+    def test_a_missing_store_lists_its_directory_once_until_the_directory_moves(self):
+        # 2026-12-23: every flag read of every session listed the whole state directory when no flag was ever set
+        lists, real = [], Path.glob
+
+        def glob(path, pat, *a, **k):
+            lists.append(pat)
+            return real(path, pat, *a, **k)
+        self._path().unlink(missing_ok=True)
+        old = time.time() - 60
+        os.utime(jd.STATE, (old, old))
+        with mock.patch.object(Path, "glob", glob):
+            for _ in range(50):
+                self.assertEqual(km._mail_off_why_k(self.SID), "")
+            self.assertEqual(len(lists), 1, "one listing serves every read of the same directory")
+            (jd.STATE / "session-flags.json.corrupt-1").write_text("x")
+            self.assertEqual(km._mail_off_why_k(self.SID), "flags", "a sidecar's arrival is seen by the very next read")
+            os.utime(jd.STATE, (old, old))
+            self.assertEqual(km._mail_off_why_k(self.SID), "flags")
+            (jd.STATE / "session-flags.json.corrupt-1").unlink()
+            self.assertEqual(km._mail_off_why_k(self.SID), "", "and so is its going")
+
+    def test_a_directory_that_just_moved_is_listed_every_time(self):
+        # a coarse clock can stamp two renames alike: a young stamp proves nothing about the next one
+        self._path().unlink(missing_ok=True)
+        os.utime(jd.STATE)
+        self.assertFalse(km._flags_quarantined(self._path()))
+        st = os.stat(jd.STATE)
+        (jd.STATE / "session-flags.json.corrupt-2").write_text("x")
+        os.utime(jd.STATE, ns=(st.st_atime_ns, st.st_mtime_ns))
+        self.assertTrue(km._flags_quarantined(self._path()), "the same stamp, a new sidecar: mail stays held")
 
     def test_a_clean_write_primes_the_cache_so_a_process_that_only_wrote_holds_the_last_known_flags(self):
         # round three, low (b): the proved reader's warm path needed a prior DISPLAY read; a process that just wrote the

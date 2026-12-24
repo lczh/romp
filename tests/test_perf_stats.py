@@ -136,7 +136,7 @@ class Collector(unittest.TestCase):
         self.assertIn("cpu_ms_workers", snap["judge"])
         self.assertEqual(set(snap["goals"]), {"loads", "saves", "writes", "carryBase", "carryNoBase"}, "read through jd.goal_io_stats (the two carry counters since the field carry of 2026-09-23)")
         # the three identity memos' readers land here (review find, 2026-09-08: they had no consumer)
-        self.assertEqual(set(snap["memos"]), {"pass", "shared", "chain", "nudgeGate", "nudgeWalk", "convergeDeclined", "sessionsListing", "cleared", "courierSkip", "backref", "captions", "goalArchive", "plannerSkip", "ghostDropped",
+        self.assertEqual(set(snap["memos"]), {"pass", "shared", "chain", "nudgeGate", "nudgeWalk", "convergeDeclined", "quietPace", "sessionsListing", "cleared", "courierSkip", "backref", "captions", "goalArchive", "plannerSkip", "ghostDropped",
                                               "bgTops", "bgHold", "liftGate", "intrMarks", "deadWait", "tickSeen", "statesOverlay", "lanes", "spendTree", "summaryAnchor",
                                               "parkedHandoffs",   # the feed's parked-handoff fold over the postal log (2026-09-18)
                                               "judgingBand",   # the judging band's per-row memo and horizon cursor (2026-09-16)
@@ -1605,7 +1605,7 @@ class PushStages(unittest.TestCase):
                         "the feed's send between the feed and the timeline stages, the bars' after the timeline")
         self.assertIn("_PERF_STATS.judge_pass(", inspect.getsource(km._producer))
         loop = inspect.getsource(km._pusher)
-        self.assertIn("_woke = _pusher_wake.wait(0.5)", loop)
+        self.assertIn("_woke = _pusher_rest()", loop)
         self.assertIn("_PERF_STATS.wake_kind(_woke)", loop)
 
 
