@@ -2663,6 +2663,14 @@ restart monitors read. Two CLIs on one conversation is the boot sweep's own row
 there. The CLI takes no lock on a transcript it resumes, so the one writer per
 conversation is entirely the lease's to keep.
 
+On macOS a process's start time is the text `ps -o lstart=` prints, which is
+in the local time zone. The kernel writes the zone in force at its first boot
+to `start-zone` under the state directory, and it and every session host
+write start times in that zone from then on, so a Mac that changes its time
+zone still recognizes its running sessions. The time itself is read from the
+system directly, not by running `ps`. Deleting the file while sessions run
+undoes that protection for them.
+
 A boot reaps only what the booting kernel can prove it started. The unit list
 and the process table are machine-wide, and a session id is not a kernel's: two
 kernels with state directories of their own can hold the same session (a lab
@@ -2734,6 +2742,29 @@ before, so the CLI's own scope and its memory limits are unchanged; the boot
 sweep stops a dead host's scope by its lease and the kernel's state tag in the
 scope's description. On macOS the host is a plain
 detached process and everything else is the same.
+
+The host can also run as a small Rust program, `romp-host`
+(`rust/crates/romp-host`), which holds a session in 1.4 MB of memory where the
+Python host takes about 25 MB on macOS. It is off by default: run
+`scripts/build-rust-ext.sh` once and write `on` to the file `rust-host` under
+the state directory. The Python host still spawns the CLI, through the SDK, and
+then becomes the Rust program by the re-exec described below, before it serves
+anything: one process id, the CLI's pipes held across. The setting is read at
+each connect. A session already running moves to the other program when a kernel
+next attaches to it, at a restart for example, in either direction and without
+losing its CLI or its turn. The kernel asks the program for its protocol before
+it trusts it with a session, and where the program is missing or answers wrong
+the Python host serves and a problem row says so. Both programs read and write
+the same journal, lease, log and handover file, and
+`tests/test_session_host.py` runs its process tests on both. A hello and a
+lease from the Rust host carry `impl: "rust"`.
+
+The same setting lets each session's mail server (`romp-postal-service mcp`,
+which the CLI starts for the postal tools) rest: after a minute with no request
+it becomes `romp-host --rest`, 1.3 MB in place of 34, and turns back into the
+mail server when a request comes, which then takes about a tenth of a second
+longer. It is one process to the CLI throughout. A session whose presence still
+needs heartbeats (one on a machine without its own bus) does not rest.
 
 A host upgrades itself in place when the kernel that attaches runs newer code.
 Until 2026-09-18 a host kept the code it started with for as long as its
@@ -3619,9 +3650,24 @@ The snapshot's fields, all plain numbers (`ms` is milliseconds of wall time):
   signature of their last full check (`tabStood`). Everything is checked in
   full at least every three seconds, on every event's cycle, and for two
   seconds after a page's word. `late` counts the pushes where that check
-  sent something under a print that had not moved, and `tabLate` the
+  sent something under a print that had not moved (a pane's unchanged frame,
+  sent again once a minute, counts too), `lateBy` the frames sent then by
+  name, and `tabLate` the
   signature components the print missed, by name: a component that shows
   there often belongs in the print.
+- `memos.rustShadow`: the Rust read side's shadow, off unless the file
+  `rust-shadow` under the state directory says `on` (read at most once a
+  second; it needs `scripts/build-rust-ext.sh` run once). On, each session's
+  part of the feed that the kernel derives is also derived by a separate
+  low-priority process, `romp-read`, from the session's transcript, and the
+  two are compared. Nothing it answers is shown anywhere. `counts` holds
+  `derived` (parts the kernel derived), `answered`, `tree same`/`tree diff`
+  and `entry same`/`entry diff` (the parsed transcript and the part),
+  `refused` (the port says why it cannot answer), `raced` (a file moved in
+  between), `skipped` (nothing to compare, by reason), `dropped` (its queue
+  of 32 was full) and `lost` (the process failed; five in a row stop it).
+  `reasons` counts the causes, and each difference is a row in
+  `rust-shadow.jsonl`, named by its place in the part and never by its text.
 - `jobs.gate`: the event-driven jobs pass, stage one, which observes and
   skips nothing. The jobs loop rests half a second after a pass and then
   runs every job again, whether or not anything a job reads changed, so a

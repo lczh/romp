@@ -427,11 +427,11 @@ fn nudge_key(b: &Build<'_>, entry: Option<&Out>) -> KV {
             .map(|gid| {
                 let rec: Option<&NudgeRecord> = recs.and_then(|m| m.get(gid));
                 let fields = KV::Tuple(vec![
-                    KV::from_num(rec.and_then(|r| r.count)),
-                    rec.and_then(|r| r.failed).map_or(KV::None, KV::Bool),
+                    KV::from_num(rec.and_then(|r| r.count.flatten())),
+                    rec.and_then(|r| r.failed.flatten()).map_or(KV::None, KV::Bool),
                     KV::from_num(rec.and_then(|r| r.failed_at).flatten()),
                 ]);
-                let ts = match rec.and_then(|r| r.count).filter(|c| c.truthy()) {
+                let ts = match rec.and_then(|r| r.count.flatten()).filter(|c| c.truthy()) {
                     Some(_) => {
                         let all = times.and_then(|m| m.get(gid)).map_or(&[][..], Vec::as_slice);
                         KV::Tuple(all[all.len().saturating_sub(8)..].iter().map(|n| KV::from_num(Some(*n))).collect())

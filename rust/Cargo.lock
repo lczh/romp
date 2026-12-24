@@ -77,8 +77,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "romp-host"
+version = "0.0.0"
+
+[[package]]
 name = "romp-json"
 version = "0.0.0"
+
+[[package]]
+name = "romp-read"
+version = "0.0.0"
+dependencies = [
+ "romp-events",
+ "romp-json",
+ "romp-transcript",
+ "romp-views",
+ "serde",
+ "serde_json",
+]
 
 [[package]]
 name = "romp-spike"

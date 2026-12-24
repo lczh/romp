@@ -508,6 +508,60 @@ class HandoverGuards(unittest.TestCase):
     def _reconnects(self, s):
         return bool(s._reconnect) and bool(getattr(s, "_host_reexec_closed", False))
 
+    # ── the other program: STATE/rust-host (2026-12-24) ──
+    def _rust(self, on):
+        """The setting on over a program that answers the probe, or off."""
+        p = Path(self.state, "a-rust-host"); p.write_text("#!/bin/sh\necho romp-host %d\n" % ht.sh.PROTOCOL_VERSION); p.chmod(0o755)
+        Path(self.state, ht.RUST_HOST_SETTING).write_text("on" if on else "off")
+        env = mock.patch.dict(os.environ, {"ROMP_HOST_BIN": str(p)}); env.start(); self.addCleanup(env.stop)
+
+    def test_a_host_of_this_version_on_the_other_program_is_not_ours_either_way(self):
+        lease = dict(self._lease(self.me), version=NEW)
+        rust = dict(lease, holder=dict(lease["holder"], impl="rust"))
+        self._rust(False)
+        self.assertEqual((self.be._host_code_is_ours(lease), self.be._host_code_is_ours(rust)), (True, False))
+        self._rust(True)
+        self.assertEqual((self.be._host_code_is_ours(lease), self.be._host_code_is_ours(rust)), (False, True))
+        self.assertFalse(self.be._host_code_is_ours(dict(rust, version=OLD)))
+
+    def test_the_setting_flipped_back_during_a_handover_still_waits_for_the_host_that_was_asked_for(self):
+        """The handover to the Python host was asked, then the setting went on again before the turn ended. The old host's lease
+        then reads as ours, and the connect went at once into a socket nobody serves (the independent review's fourth)."""
+        self._rust(True)
+        lease = self._lease(self.me)
+        lease.update(version=NEW, holder=dict(lease["holder"], impl="rust"), t=time.time()); sb.write_lease(self.state, lease)
+        s = self._sess(_host_reexec_closed=True, _host_reexec_rust=False, _host_is_attach=False)
+        served = dict(lease, holder={k: v for k, v in lease["holder"].items() if k != "impl"}, t=time.time())
+        seen = []
+
+        async def accepts(sock):
+            seen.append(sb.read_lease(self.state, SID)["holder"].get("impl"))
+            return True
+        late = threading.Timer(0.4, sb.write_lease, (self.state, served)); late.start(); self.addCleanup(late.join)
+        with mock.patch.object(self.be, "_host_socket_accepts", accepts):
+            got = asyncio.run(self.be._host_reexec_on_skew(s, lease))
+        self.assertEqual((got["holder"].get("impl"), seen, self._rows()), (None, [None], []), self.logs)
+
+    def test_a_probe_that_times_out_is_asked_again_and_a_wrong_answer_is_not(self):
+        self._rust(True)
+        real, asked = ht.subprocess.run, []
+
+        def run(argv, **kw):
+            asked.append(argv)
+            if len(asked) == 1:
+                raise ht.subprocess.TimeoutExpired(argv, 3)
+            return real(argv, **kw)
+        with mock.patch.object(ht.subprocess, "run", run):
+            self.assertEqual([bool(ht.rust_host(self.state)) for _ in range(3)], [False, True, True])
+            self.assertEqual(len(asked), 2)
+            Path(self.state, "a-rust-host").write_text("#!/bin/sh\necho romp-host 0\n")
+            said = []
+            self.assertEqual([ht.rust_host(self.state, log=said.append) for _ in range(3)], ["", "", ""])
+            self.assertEqual((len(asked), len(said)), (3, 1), "asked once, said once")
+            os.environ["ROMP_HOST_BIN"] = os.path.join(self.state, "absent")
+            self.assertEqual(ht.rust_host(self.state, log=said.append), "")
+            self.assertIn("is not there", said[-1])
+
     # ── the lost-frame inference: _on_host_socket_lost ──
     def test_the_positive_control_a_live_holder_whose_log_records_the_exec_reconnects(self):
         self._lease(self.me)

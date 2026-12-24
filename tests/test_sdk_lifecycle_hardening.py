@@ -369,6 +369,45 @@ class LeaseRules(unittest.TestCase):
             self.assertEqual(ran, [["ps", "-o", "lstart=", "-p", "4242"]])
             self.assertIsNone(sb.proc_start(4243, run=lambda *a, **k: types.SimpleNamespace(stdout="")))
 
+    @unittest.skipUnless(sys.platform == "darwin", "macOS prints start times in the local zone; a procfs has none")
+    def test_a_start_time_outlives_a_change_of_time_zone(self):
+        """2026-12-24: `ps` prints the local time, so after a zone change every running session's lease named no live process."""
+        d = tempfile.mkdtemp()
+        self.addCleanup(setattr, sb, "_START_ZONE", sb._START_ZONE)
+        self.addCleanup(time.tzset)
+        env = mock.patch.dict(os.environ); env.start(); self.addCleanup(env.stop)
+        sb._START_ZONE = [None]
+        dead = subprocess.Popen(["true"]); self.addCleanup(dead.wait)
+        time.sleep(0.2)                                  # a zombie: it still holds its pid, and `ps` still names its start
+        pids = (os.getpid(), os.getppid(), dead.pid, 1)
+        was = [sb.proc_start(p) for p in pids]
+        self.assertTrue(all(was), was)
+        self.assertFalse(sb.pin_start_zone(d), "a host never makes the file")
+        self.assertTrue(sb.pin_start_zone(d, make=True))
+        self.assertEqual([sb.proc_start(p) for p in pids], was, "the very text `ps` printed")
+        self.assertIsNone(sb.proc_start(_P + 424242))
+        me = {"pid": os.getpid(), "start": was[0]}
+        lease = dict(me, sid=self.RSID, holder=me, t=100.0)
+        for tz in ("Asia/Tokyo", "America/Los_Angeles"):
+            os.environ["TZ"] = tz; time.tzset()
+            self.assertEqual([sb.proc_start(p) for p in pids], was, tz)
+            self.assertEqual(sb.lease_state(lease, 101.0), "valid")
+            sb._START_ZONE = [None]                      # another process, started after the move, reads the file
+            self.assertNotEqual(sb.proc_start(os.getpid()), was[0], "what it was")
+            self.assertTrue(sb.pin_start_zone(d))
+
+    @unittest.skipUnless(sys.platform == "darwin", "as above")
+    def test_the_zone_is_pinned_only_where_the_text_is_what_ps_prints(self):
+        d = tempfile.mkdtemp()
+        self.addCleanup(setattr, sb, "_START_ZONE", sb._START_ZONE)
+        sb._START_ZONE = [None]
+        with mock.patch.object(sb, "_start_text", lambda sec, zone: "jeu. 24 d\u00e9c."):
+            self.assertFalse(sb.pin_start_zone(d, make=True))
+        self.assertFalse(os.path.exists(os.path.join(d, sb.START_ZONE_FILE)))
+        Path(d, sb.START_ZONE_FILE).write_text("No/Such_Zone\n")
+        self.assertFalse(sb.pin_start_zone(d, make=True))
+        self.assertTrue(sb.proc_start(os.getpid()), "`ps` answers")
+
     def test_problem_row_is_the_log_line_the_ring_prose_and_the_ledger_row(self):
         d = tempfile.mkdtemp(); logs = []
         be = sb.SdkBackend(d, "/bin/true", lambda *a, **k: None, log=logs.append)

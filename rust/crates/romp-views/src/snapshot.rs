@@ -118,8 +118,9 @@ record! {
 
 record! {
     pub struct NudgeRecord {
-        count: Num = "count",
-        failed: bool = "failed",
+        /// The kernel hands the body these three fields of a ledger row by `get` (_FEED_NUDGE_FIELDS), so any may be null.
+        count: Option<Num> = "count",
+        failed: Option<bool> = "failed",
         failed_at: Option<Num> = "failedAt",
     }
 }

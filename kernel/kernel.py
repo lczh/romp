@@ -56,6 +56,7 @@ cm = load_source("romp_colormap", HERE / "colormap.py")  # age → recency tint
 pal = load_source("romp_palette", HERE / "palette.py")  # session-identity palettes (selectable)
 sb = load_source("romp_session_backend", HERE / "session_backend.py")  # the SessionBackend ABC
 lg = load_source("romp_logins", HERE / "logins.py")  # stored Claude logins (T346): the registry beside the machine's own login
+rsh = load_source("romp_rust_shadow", HERE / "rust_shadow.py")   # the Rust read side's shadow (STATE/rust-shadow, off by default)
 gcf = load_source("romp_gc_freeze", HERE / "gc_freeze.py")  # Road B for #1735: freeze the loaded decoded heap out of the collector's walk
 cpr = load_source("romp_cli_prices", HERE / "cli_prices.py")  # Claude Code's own per-call prices: the one table that prices tokens
 # the progress-note store (2026-11-06): the SDK backend files the marks, the chat build reads them; one module object
@@ -834,6 +835,16 @@ class _PerfStats:
         with self.lock:
             return (self.pusher["wakes"], self.pusher["sends"])
 
+    def sent_by_slot(self):
+        """{slot: frames that went to a client} so far, for a caller that compares two moments."""
+        with self.lock:
+            out = {}
+            for kind, d in self.sends.items():
+                if kind != "deduped":
+                    for slot, e in d.items():
+                        out[slot] = out.get(slot, 0) + e[0]
+            return out
+
     def cycle(self, dt, cpu_dt=0.0, idle=False):
         """dt: the cycle's wall seconds; cpu_dt: the pusher thread's own CPU seconds over it; idle: the cycle
         sent nothing and changed nothing (no wake set, no client payload, no goal-store save or write over
@@ -1485,8 +1496,9 @@ class _PerfStats:
         memos["ghostDropped"] = dict(_GHOST_DROPPED, restamped=dict(_GHOST_DROPPED["restamped"]))   # the spawned-at ghost
         #   floor's drops: bgTasks and agents (cumulative, once per build), and what a RE-STAMP dropped (2026-09-14)
         memos["quietPace"] = {"paceS": _quiet_pace(), "rests": _QUIET["rests"], "streak": _QUIET["streak"],
-                              "stood": _BOARD["stood"], "pushes": _BOARD["full"], "tabStood": _BOARD["tabStood"], "late": _BOARD["late"],
+                              "stood": _BOARD["stood"], "pushes": _BOARD["full"], "tabStood": _BOARD["tabStood"], "late": _BOARD["late"], "lateBy": dict(_BOARD["lateBy"]),
                               "tabLate": dict(_BOARD["tabLate"])}   # STATE/quiet-pace
+        memos["rustShadow"] = _rust_shadow().report()
         memos["convergeDeclined"] = _CONVERGE_DECLINED[0]   # converges that asked no restart because this kernel was leaving
         memos["sessionsListing"] = {k: (dict(v) if isinstance(v, dict) else v) for k, v in _SESSIONS_LISTING.items()   # the
                                     if k in ("built", "threadsBuilt", "claimsBuilt", "served", "byFsidServed", "requestBuilt",   # cycle's
@@ -57269,6 +57281,29 @@ def _feed_fold_session(sid, entry_json, dec, now, cmap, bells, name, asks, worki
 _FEED_FRAME_LISTS = ("items", "asks", "working", "awaiting", "stateUnknown", "order", "sessions", "ledgers", "hosts", "pendingHosts", "pendingDead")
 
 
+class _KernelSelf:
+    """This module's globals as attributes, for the shadow: it is loaded under many names, and not always from sys.modules."""
+
+    def __getattr__(self, name):
+        try:
+            return globals()[name]
+        except KeyError:
+            raise AttributeError(name) from None
+
+    def __setattr__(self, name, value):
+        globals()[name] = value
+
+
+_RUST_SHADOW = [None]
+
+
+def _rust_shadow():
+    """The process's one shadow (rust_shadow.Shadow), made when first asked for."""
+    if _RUST_SHADOW[0] is None:
+        _RUST_SHADOW[0] = rsh.Shadow(_KernelSelf())
+    return _RUST_SHADOW[0]
+
+
 def build_feed(now, live_map=None):
     """The {type:"feed"} message the tuned feed.js bundle consumes (ui-parity.md: feed = ADAPT).
     Goals map onto the AskItem/AskTreeNode shape the render already speaks: the goal tree IS the
@@ -57347,14 +57382,17 @@ def build_feed(now, live_map=None):
             #                                                          warm-to-stale re-read reads its parse component
             #                                                          (2026-09-18). Set for EVERY session, None when cold:
             #                                                          ctx is one dict across the loop (the peer_facts idiom)
+            _rust_shadow().begin(s)                      # records what the key and the body ask, when the shadow is on
             key = _feed_session_key(s, tm, ctx, prev)
             if ent is not None and ent[0] == key:
                 _feed_memo_count("hit")
             else:
                 _feed_memo_miss(ent[0] if ent is not None else None, key)
                 _feed_memo_count("derived")
+                _rust_shadow().body()
                 with _feed_sub_reads() as sub_reads:     # what the derivation reads of the subagents trees (2026-10-23)
                     entry = _feed_session_entry(s, ctx)
+                _rust_shadow().offer(s, ctx, entry)      # before the entry takes what this loop adds to it
                 ctx["sub_reads"] = sub_reads
                 sub_rec = _feed_sub_record(sub_reads)
                 if entry is not None and sub_rec is not None:
@@ -57366,6 +57404,7 @@ def build_feed(now, live_map=None):
                 js, dec = js_new, None                   # the fold's objects come from the string on a miss too, so a hit and
                 #                                          a miss hand the board the same shapes, byte for byte
         except Exception as e:
+            _rust_shadow().end()
             _feed_derive_complain(fsid, s["name"], e, prev is not None)
             if prev is None:
                 if ent is not None:
@@ -57383,6 +57422,7 @@ def build_feed(now, live_map=None):
         heal_total += _heal
         hidden_total += _hid
         cold_parse = cold_parse or _cold
+    _rust_shadow().end()
     _feed_memo_forget({s["sid"] for s in alive})     # a departed session's entry drops with it
     _feed_fold_forget()                              # ...and the fold's record of it, or of a string the memo let go
     with _feed_memo_lock:
@@ -67126,6 +67166,11 @@ _DELTA_SLOTS = {
     "bars": (("timelinebars",), {"turns": "dictlist:id", "judging": "dictlist:k", "messages": "byid"}),
     "feed": (("feed",), {"asks": "byid:itemId"}),   # a card's identity across builds is its itemId, not an id
 }
+# A page that dials with led=1 (2026-12-24) also takes the Outline's ledgers one session at a time. They were remainder, and the
+# remainder crosses whole when any of it changes: 446 KB of ledgers went with every change of the working dots, to both feed panes,
+# several times a minute. A client that does not say so (an extension, a hub's dial, a page an older kernel served) keeps the form
+# above. A ledger-less payload has no such collection, which a delta cannot say: that change goes as a whole frame.
+_DELTA_LED = {"feed": {"ledgers": "byid:sid"}}
 _DELTA_SEP = "\u001f"          # joins composite keys; never appears in an id or a sid
 _DELTA_MAX_FRACTION = 0.6      # a delta this large a fraction of the full payload is sent as the full instead
 _delta_parts_cache = {}        # frame type -> (payload object identity, parts) — one split per BUILD, shared by clients
@@ -67248,14 +67293,36 @@ def _delta_split(kind, value, memo_key=None):
     return ents, order
 
 
-def _delta_parts(ftype, payload):
+def _delta_kinds(ftype, led):
+    """The keyed collections of a slot for a client that takes the ledgers by session (`led`), or one that does not."""
+    return {**_DELTA_SLOTS[ftype][1], **(_DELTA_LED.get(ftype) or {} if led else {})}
+
+
+_LEDGER_ROWS = [()]            # the ledgers attached last, whole and by session: an equal row is the same object again
+
+
+def _ledgers_held(rows):
+    """The ledgers of this push, each row that equals the last push's being that very object (and the list too, when all do), so
+    the split above encodes only what changed. One tuple swap, never mutated: two pushes at once at worst encode a row twice."""
+    was = _LEDGER_ROWS[0]
+    old = {r["sid"]: r for r in was[0]} if was else {}
+    now = [o if (o := old.get(r["sid"])) == r else r for r in rows]
+    if was and len(now) == len(was[0]) and all(a is b for a, b in zip(now, was[0])):
+        return was[0]
+    _LEDGER_ROWS[0] = (now,)
+    return now
+
+
+def _delta_parts(ftype, payload, led=True):
     """The payload split into its keyed collections and the remainder, computed once per payload object — and each
     collection's split once per collection object (_delta_split_memo), so a payload that changed only its
     remainder re-encodes no entry."""
-    hit = _delta_parts_cache.get(ftype)
+    led = led and ftype in _DELTA_LED                  # the two forms of a slot that has only one are the same split
+    slot = ftype if led or ftype not in _DELTA_LED else (ftype, "whole ledgers")
+    hit = _delta_parts_cache.get(slot)
     if hit is not None and hit[0] is payload:
         return hit[1]
-    kinds = _DELTA_SLOTS[ftype][1]
+    kinds = {kk: v for kk, v in _delta_kinds(ftype, led).items() if kk in payload or kk in _DELTA_SLOTS[ftype][1]}
     try:
         colls = {}
         for name, kind in kinds.items():
@@ -67281,7 +67348,7 @@ def _delta_parts(ftype, payload):
         rest_sig = json.dumps({kk: v for kk, v in rest.items() if kk not in _DEDUP_VOLATILE}, sort_keys=True,
                               default=_wire_default_in("_delta_parts"))
         parts = (colls, rest, rest_sig)
-    _delta_parts_cache[ftype] = (payload, parts)
+    _delta_parts_cache[slot] = (payload, parts)
     return parts
 
 
@@ -67393,7 +67460,10 @@ def _send_slot_delta(c, key, ftype, payload, pre, sig, parts=None):
         rs.discard(ftype)                              # not hold): forget what we believe it holds; whole, re-based
         c.get("dstate", {}).pop(ftype, None)
         c.get("sent", {}).pop(key, None)
-    if parts is None:
+    led = bool(c.get("ledgers")) and ftype in _DELTA_LED
+    if not led and any(n in payload for n in _DELTA_LED.get(ftype) or ()):
+        parts = _delta_parts(ftype, payload, False)    # the caller's split is the led=1 form, which the signature is made of
+    elif parts is None:
         parts = _delta_parts(ftype, payload)
     states = c.setdefault("dstate", {})
     if parts is None:                                  # cannot be keyed: whole, and the client holds nothing
@@ -67402,7 +67472,9 @@ def _send_slot_delta(c, key, ftype, payload, pre, sig, parts=None):
         return
     colls, rest, rest_sig = parts
     st = states.get(ftype)
-    now = time.time()
+    if st is not None and led and any((n in colls) != (n in st["coll"]) and not (n in colls and colls[n][1]) for n in _DELTA_LED[ftype]):
+        st = None                                      # the ledgers left, or came empty: "none" and "no ledgers yet" are different to
+    now = time.time()                                  # the Outline, and only a whole frame tells them apart
     if st is None:                                     # nothing held → the full frame, and remember it
         # The full carries NO key list (T278c; it was 2.3 MB of a 12 MB bars frame): the shim derives every
         # key from the frame exactly as _delta_split minted it — a dictlist item's key is its lane, the
@@ -67434,12 +67506,13 @@ def _send_slot_delta(c, key, ftype, payload, pre, sig, parts=None):
     frame = {"type": "delta", "slot": ftype, "base": st["rev"], "rev": st["rev"] + 1, "coll": {}}
     changed = False
     if rest_sig != st["rest"]:
-        frame["rest"] = rest; frame["restAll"] = 1; changed = True    # the WHOLE remainder: keys it lacks are gone
+        frame["rest"] = rest; frame["restAll"] = 2 if led else 1   # the WHOLE remainder: keys it lacks are gone
+        changed = True                                 # (2: except the ledgers, which never ride in it for this client)
     else:
         for vk in _DEDUP_VOLATILE:                     # the clock fields still ride, so the pane's `now` advances
             if vk in rest:
                 frame.setdefault("rest", {})[vk] = rest[vk]
-    kinds = _DELTA_SLOTS[ftype][1]
+    kinds = _delta_kinds(ftype, led)
     next_order = {}
     for name, (ents, order) in colls.items():
         held = st["coll"].get(name, {})
@@ -73574,6 +73647,7 @@ def _push(targets, connect=False, live_map=None, only=None):
                 _bo = {s["sid"]: i for i, s in enumerate(build_order)}
                 if _prov_rows:   # the skipped tabs' provisional rows join in build order (plans/outline-pane-provisional-row.md)
                     feed["ledgers"] = sorted(feed["ledgers"] + _prov_rows, key=lambda r: _bo.get(r["sid"], len(_bo)))
+                feed["ledgers"] = _ledgers_held(feed["ledgers"])
                 _prov_ledger_memo_evict(_bo, _flagged_outline)   # at EVERY attach, not only with rows: no reader, an unlisted tab or a built one drops its entry (thread-safe: another push may be inserting)
             if feed.get("off"):                          # the chat's dots carry on while the feed is not built (T404 round two,
                 _dots_w, _dots_a = _chat_dots_off_cached(now, live_map, fsig)   # low 9): the same two signals, derived outside the feed build
@@ -81479,7 +81553,7 @@ def _job_stage(name, thunk):
 BOARD_STAND_S = 3.0
 BOARD_TOUCH_S = 2.0                                # after a page's word every cycle checks everything for this long
 _BOARD = {"print": None, "at": 0.0, "standing": False, "stood": 0, "full": 0,   # the last push that changed nothing: its print and when it was made
-          "tabStood": 0, "late": 0, "tabLate": {}}           # …and what the floor found under a print that had not moved: pushes that
+          "tabStood": 0, "late": 0, "lateBy": {}, "tabLate": {}}   # …and what the floor found under a print that had not moved: pushes that
 #                                                              sent something, and tabs by the signature component the print missed
 _TAB_CHECKED = {}                                  # sid -> (when its signature was last taken in full, its part of the print, the shared part)
 _BOARD_DIRS = ("names", "sdk", "goals", "goals-archive", "archive", "overrides", "gone", "working", "notices", "captions", "narration",
@@ -81595,6 +81669,7 @@ def _pusher_cycle_jobs(now, live_map, any_client):
         _BOARD["full"] += 1
         _floor = _print is not None and _print == _BOARD["print"]   # the same print, checked again because its time was up
         _BOARD["print"] = None
+        _slots = _PERF_STATS.sent_by_slot() if _floor else {}
         _m_push = (_PERF_STATS.marks(), jd._GOAL_IO["saves"], jd._GOAL_IO["writes"])
         _live_scope.board_print = _print
         try:
@@ -81602,7 +81677,10 @@ def _pusher_cycle_jobs(now, live_map, any_client):
             if (_PERF_STATS.marks(), jd._GOAL_IO["saves"], jd._GOAL_IO["writes"]) == _m_push:
                 _BOARD["print"], _BOARD["at"] = _print, _t_push   # it sent and wrote nothing: this print's push is an empty one
             elif _floor:
-                _BOARD["late"] += 1       # the floor found what the print had not seen move
+                _BOARD["late"] += 1       # the floor found what the print had not seen move, or a pane's minutely repost was due
+                for _k, _n in _PERF_STATS.sent_by_slot().items():
+                    if _n != _slots.get(_k, 0):
+                        _BOARD["lateBy"][_k] = _BOARD["lateBy"].get(_k, 0) + 1
         except Exception:                 # _push guards its build and its sends; anything escaping it rode
             #                               _pusher_cycle's finally into _pusher's while-True and ended the
             #                               pusher thread for the process's life (see _push's wire section)
@@ -82912,7 +82990,7 @@ dropRedial();   // this dial is the attempt any scheduled redial was waiting to 
 if(returnAt)returnRedialed=true;   // a dial inside a return window (whatever path led here) → the return-fresh row says so
 connT=Date.now();closingT=0;var proto=location.protocol==="https:"?"wss://":"ws://";
 var active="";try{var st0=JSON.parse(localStorage.getItem(SK)||"null");active=(st0&&st0.activeId)||"";}catch(e){}
-try{ws=new WebSocket(proto+location.host+"/ws?app=%s&delta=1&iid="+encodeURIComponent(IID)+(wid?"&wid="+encodeURIComponent(wid):"")+(APP==="chat"?"&rest=1":"")+(active?"&active="+encodeURIComponent(active):"")+((everConnected&&bundleReady&&readyAcked&&!readyQueued)?"&reconnect=1&proto="+readyProto:"")+(COL?"&col="+encodeURIComponent(COL):"")+((SKEL||RESTART_DIET)?"&skeleton=1":"")+(APP==="fleet"?"&provrows=1":""));}catch(e){dialRefused();return;}   // skeleton=1: a later chat column, or the main pane on every dial of every page load (RESTART_DIET, its redials included: 2026-10-11), served as a view of the session its ?active= names (above). reconnect=1: this page has held a socket before AND its bundle has said ready AND the kernel's caps frame has answered that ready AND the ready is not still waiting in the queue for this open, so it holds the sessions the kernel served it; the kernel skeletons the tabs it is not looking at (2026-09-07). A socket that opened and died before the bundle said ready held nothing for the page, and neither did one whose bundle said ready only after it died (the ready queued, and flushes onto this socket as the bundle's own); a ready that left on an open socket the kernel never answered (the socket died before its caps frame came back) served the page nothing either: all three redials dial as a fresh page (2026-09-10), the last until a caps frame answers: its onopen posts the bundle's ready again (below), so the kernel serves the socket whole and answers
+try{ws=new WebSocket(proto+location.host+"/ws?app=%s&delta=1&iid="+encodeURIComponent(IID)+(wid?"&wid="+encodeURIComponent(wid):"")+(APP==="chat"?"&rest=1":"")+((APP==="feed"||APP==="fleet")?"&led=1":"")+(active?"&active="+encodeURIComponent(active):"")+((everConnected&&bundleReady&&readyAcked&&!readyQueued)?"&reconnect=1&proto="+readyProto:"")+(COL?"&col="+encodeURIComponent(COL):"")+((SKEL||RESTART_DIET)?"&skeleton=1":"")+(APP==="fleet"?"&provrows=1":""));}catch(e){dialRefused();return;}   // skeleton=1: a later chat column, or the main pane on every dial of every page load (RESTART_DIET, its redials included: 2026-10-11), served as a view of the session its ?active= names (above). reconnect=1: this page has held a socket before AND its bundle has said ready AND the kernel's caps frame has answered that ready AND the ready is not still waiting in the queue for this open, so it holds the sessions the kernel served it; the kernel skeletons the tabs it is not looking at (2026-09-07). A socket that opened and died before the bundle said ready held nothing for the page, and neither did one whose bundle said ready only after it died (the ready queued, and flushes onto this socket as the bundle's own); a ready that left on an open socket the kernel never answered (the socket died before its caps frame came back) served the page nothing either: all three redials dial as a fresh page (2026-09-10), the last until a caps frame answers: its onopen posts the bundle's ready again (below), so the kernel serves the socket whole and answers
 // onopen: flush the queue; a RECONNECT (after a drop) also PROMPTS a reload — the fresh socket resyncs live via
 // the kernel's next push, and the banner offers a full reload for anything a live push doesn't cover. This
 // replaced the old silent location.reload() (the user 2026-07-05: don't foist a reload; let me click). Since T265
@@ -83036,13 +83114,18 @@ function deliver(m){if(window.__rompFed){window.__rompFed.inbound("",m);}else{wi
 // full message handed to the bundle, and per-collection maps {order:[keys], items:{key:value}}. A delta
 // builds a NEW message object (the bundle may still hold the previous one) reusing every unchanged part.
 // BEGIN VIEW DELTA DECODER: tests/extension_delta_fixture.py pins the rendered source for the extension (2026-09-16).
-var DELTA_KINDS={bars:{turns:"dictlist:id",judging:"dictlist:k",messages:"byid"},feed:{asks:"byid:itemId"}};var LAST={};var SEP="\u001f";
+var DELTA_KINDS={bars:{turns:"dictlist:id",judging:"dictlist:k",messages:"byid"},feed:{asks:"byid:itemId"}};var LAST={};
+// The dial's led=1: the feed's ledgers come by session too (the kernel's _DELTA_LED). An older kernel does not know the word and sends
+// them in the remainder, which its restAll 1 says; restAll 2 is a remainder that never holds them.
+var LED_KINDS={feed:{ledgers:"byid:sid"}};
+function kindsOf(slot){var o={},a=DELTA_KINDS[slot]||{},b=LED_KINDS[slot]||{},k;for(k in a)o[k]=a[k];for(k in b)o[k]=b[k];return o;}
+var SEP="\u001f";
 // KEYS ARE DERIVED HERE (T278c), not carried: the same rules as the kernel's _delta_split, item for item — a dictlist item is keyed
 // lane + SEP + its id field, a byid item by its id field, an item without one (or a duplicate) takes the positional "#n", and an
 // empty or non-list lane is one entry under its bare prefix. Every keyed field is a string on the wire, so String(v) spells it as
 // Python did. The old bykeys judging composite spelled floats and needed a carried key list; judging now keys by a kernel-minted k.
 function keyOf(kind,it,pre){if(!it||typeof it!=="object")return null;var f=kind==="byid"?"id":kind.slice(kind.indexOf(":")+1);var v=it[f];return(v===null||v===undefined||v==="")?null:(pre||"")+String(v);}
-function buildMaps(m){var kinds=DELTA_KINDS[m.type]||{},maps={};for(var name in kinds){var kind=kinds[name],v=m[name],order=[],items={};
+function buildMaps(m){var kinds=kindsOf(m.type),maps={};for(var name in kinds){var kind=kinds[name],v=m[name],order=[],items={};
 var put=function(kk,val,pre){if(kk===null||Object.prototype.hasOwnProperty.call(items,kk)){var n=order.length;for(;;){kk=(pre||"")+"#"+n;if(!Object.prototype.hasOwnProperty.call(items,kk))break;n++;}}items[kk]=val;order.push(kk);};
 if(kind==="dict"){if(v&&typeof v==="object"&&!Array.isArray(v))for(var dk in v)put(String(dk),v[dk],"");}
 else if(kind.indexOf("dictlist:")===0){if(v&&typeof v==="object"&&!Array.isArray(v))for(var lane in v){var pre=lane+SEP,lst=v[lane];if(!Array.isArray(lst)||!lst.length){put(pre,lst,"");continue;}for(var i=0;i<lst.length;i++)put(keyOf(kind,lst[i],pre),lst[i],pre);}}
@@ -83064,8 +83147,8 @@ if(prev&&touched&&!touched[dk]&&Object.prototype.hasOwnProperty.call(prev,dk)){i
 if(rest===""){d[dk]=map.items[kk];continue;}   // a bare-prefix entry: the lane's own (empty or non-list) value
 if(!d.hasOwnProperty(dk))d[dk]=[];d[dk].push(map.items[kk]);}return d;}
 var out=[];for(i=0;i<map.order.length;i++){kk=map.order[i];if(map.items.hasOwnProperty(kk))out.push(map.items[kk]);}return out;}
-function applyDelta(d){var last=LAST[d.slot];if(!last||last.rev!==d.base)return null;var kinds=DELTA_KINDS[d.slot]||{};var m={};for(var k0 in last.msg)m[k0]=last.msg[k0];
-if(d.rest){if(d.restAll){for(var k1 in m){if(!kinds[k1]&&!(k1 in d.rest))delete m[k1];}}for(var rk in d.rest)m[rk]=d.rest[rk];}
+function applyDelta(d){var last=LAST[d.slot];if(!last||last.rev!==d.base)return null;var kinds=kindsOf(d.slot),kept=d.restAll===2?kinds:DELTA_KINDS[d.slot]||{};var m={};for(var k0 in last.msg)m[k0]=last.msg[k0];
+if(d.rest){if(d.restAll){for(var k1 in m){if(!kept[k1]&&!(k1 in d.rest))delete m[k1];}}for(var rk in d.rest)m[rk]=d.rest[rk];}
 var coll=d.coll||{};for(var name in coll){var kind=kinds[name];if(!kind)continue;var c=coll[name],map=last.maps[name]||{order:[],items:{}};var items={};for(var ik in map.items)items[ik]=map.items[ik];var order=map.order.slice();
 if(c.del){for(var x=0;x<c.del.length;x++){delete items[c.del[x]];}}
 if(c.set){for(var sk in c.set){if(!items.hasOwnProperty(sk))order.push(sk);items[sk]=c.set[sk];}}
@@ -94662,6 +94745,7 @@ class Handler(BaseHTTPRequestHandler):
             em.asm_rebuild_prefer(str(active))         # …and a rebuild its document waits for goes first (2026-11-12)
         if (q.get("delta") or [""])[0] == "1":
             client["delta"] = True                     # the shim reassembles view deltas (see _send_slot)
+            client["ledgers"] = (q.get("led") or [""])[0] == "1"   # …and the ledgers by session (_DELTA_LED)
         if iid:
             client["iid"] = iid
         if reconnect:

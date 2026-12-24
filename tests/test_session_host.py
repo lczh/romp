@@ -40,6 +40,9 @@ SID = "11111111-2222-3333-4444-0000000000a1"          # the romp sid the lease i
 FSID = "11111111-2222-3333-4444-0000000000f1"         # the fake CLI's own conversation id (distinct on purpose)
 
 
+RUST_HOST = Path(os.environ.get("ROMP_HOST_BIN") or os.path.join(ROOT, "rust", "target", "ext", "romp-host"))
+
+
 class Frames(unittest.TestCase):
     def test_frames_round_trip_and_junk_is_dropped(self):
         fr = sh.FrameReader()
@@ -604,15 +607,19 @@ class HostProcess(unittest.TestCase):
         self.assertIsNone(host.poll(), "the host is running: " + open(os.path.join(self.state, "host.stderr")).read()[-800:])
         self.assertTrue(sock.exists(), "the socket exists")
         self.assertTrue(self._lease(), "the lease is written once the CLI has a pid")
+        self._started(str(sock))
         return host, str(sock), spec
+
+    def _started(self, sock):
+        """A host is up and nothing is attached (the Rust host's tests take it over here)."""
 
     @staticmethod
     def _kill_group(proc):
         if proc.poll() is None:
             try:
                 os.killpg(proc.pid, signal.SIGKILL)
-            except ProcessLookupError:
-                pass
+            except (ProcessLookupError, PermissionError):    # macOS answers EPERM for a group that is only exiting processes;
+                pass                                          # the wait below still insists that it ends
             proc.wait(timeout=10)
 
     def _lease(self):
@@ -1599,6 +1606,214 @@ class HostProcess(unittest.TestCase):
         k.send({"t": "end", "grace": 10})
         k.recv_until(lambda f: f.get("t") == "exit")
         k.close()
+
+
+# A CLI that does what the test tells it, a line of Python at a time over a socket of its own: when to write, read or close.
+TOLD_CLI = """#!%s
+import json, os, socket, threading, time
+got = []
+def out(o): os.write(1, (json.dumps(o) + chr(10)).encode())
+def read():
+    b = b""
+    while True:
+        c = os.read(0, 65536)
+        if not c: got.append("EOF"); return
+        b += c
+        while b.count(bytes([10])): l, b = b.split(bytes([10]), 1); got.append(len(l))
+def reader(): threading.Thread(target=read, daemon=True).start()
+s = socket.socket(socket.AF_UNIX); s.bind(os.environ["TOLD_SOCK"]); s.listen(5)
+while True:
+    c, _ = s.accept(); f = c.makefile("rw"); ret = None
+    exec(json.loads(f.readline()), globals()); f.write(json.dumps(ret) + chr(10)); f.flush(); c.close()
+""" % sys.executable
+
+
+@unittest.skipUnless(RUST_HOST.exists(), "scripts/build-rust-ext.sh was not run")
+class RustHostProcess(HostProcess):
+    """Every test above over the Rust host (rust/crates/romp-host, 2026-12-24): the Python host starts the CLI and hands it over
+    before the test begins, by the re-exec a newer kernel asks for. What a test then says is what both hosts promise."""
+
+    def _started(self, sock):
+        self._hand_to(sock, str(RUST_HOST))
+        self._taken = True
+
+    # ── what an independent review broke (2026-12-24), each with the CLI doing exactly what it takes ──
+    def _told(self, **over):
+        cli, ctl = os.path.join(self.state, "told"), os.path.join(self.state, "ctl")
+        Path(cli).write_text(TOLD_CLI); os.chmod(cli, 0o755)
+
+        def tell(src):
+            with socket.socket(socket.AF_UNIX) as c:
+                c.connect(ctl); f = c.makefile("rw"); f.write(json.dumps(src) + "\n"); f.flush()
+                return json.loads(f.readline())
+        host, sock, spec = self._start(cli_path=cli, env_extra={"TOLD_SOCK": ctl}, **over)
+        deadline = time.time() + 10
+        while not os.path.exists(ctl):                      # loop-ok: a bounded wait on the fake CLI's own start
+            self.assertLess(time.time(), deadline)
+            time.sleep(0.01)
+        return host, sock, tell
+
+    def _until(self, fn, why, timeout=15):
+        deadline = time.time() + timeout
+        while not fn():                                       # loop-ok: a bounded wait on the condition named
+            self.assertLess(time.time(), deadline, "%s: %r" % (why, self._hostlog()[-8:]))
+            time.sleep(0.01)
+
+    def _ask_reexec(self, sock, program=None):
+        k = KernelSide(sock)
+        k.send({"t": "reexec", "python": program or str(RUST_HOST), "launcher": os.path.join(BIN, "romp-session-host"), "version": "x"})
+        got = k.recv_until(lambda f: f.get("t") == "reexec")
+        k.close()
+        return got
+
+    def test_a_gap_the_disk_would_not_record_holds_the_handover_until_it_does(self):
+        """The record, its marker and gaps.json all refused (a full disk): only this process knows the numbering, so a host that
+        took over then counted one short and ended, and the CLI with it."""
+        host, sock, tell = self._told(_test_journal_fault_at=1, _test_journal_gap_fault=True)
+        d = Path(self.state) / "hosts" / SID
+        (d / "gaps.json.tmp").mkdir()                       # what refuses the write
+        tell("[out({'type': 'x', 'n': n}) for n in range(3)]")
+        self._until(lambda: len(list(sh.read_journal_dir(d))) == 2, "two of three records on disk")
+        self.assertTrue(self._ask_reexec(sock)["ok"])
+        self._until(lambda: "reexec-failed" in [r["kind"] for r in self._hostlog()], "the handover refused")
+        self.assertIsNone(host.poll())
+        (d / "gaps.json.tmp").rmdir()
+        self._hand_to(sock, str(RUST_HOST))
+        self.assertEqual(json.loads((d / "gaps.json").read_text()), [1])
+        tell("out({'type': 'x', 'n': 3})")
+        k, hello = self._attach(sock)
+        k.recv_until(lambda f: f.get("t") == "out" and f["data"]["n"] == 3)
+        self.assertEqual([(f["offset"], f["data"]["n"]) for f in k.outs()], [(0, 0), (2, 2), (3, 3)])
+        k.close()
+
+    def test_a_write_to_a_closed_cli_after_a_failed_exec_is_a_fault_not_the_hosts_end(self):
+        host, sock, tell = self._told()
+        k, _ = self._attach(sock)
+        broken = os.path.join(self.state, "no-interpreter")
+        Path(broken).write_text("#!/no/such/program\n"); os.chmod(broken, 0o755)
+        self.assertTrue(self._ask_reexec(sock, broken)["ok"])
+        self._until(lambda: "reexec-failed" in [r["kind"] for r in self._hostlog()], "the exec failed")
+        k.close()                                             # told of the handover: it reconnects
+        self._until(lambda: self._hostlog()[-1]["kind"] in ("kernel-lost", "reexec-failed"), "let go")
+        tell("os.close(0)")
+        k, _ = self._attach(sock)
+        k.send({"t": "in", "data": self._user("hello")})
+        self.assertEqual(k.recv_until(lambda f: f.get("t") == "fault")["text"], "BrokenPipeError")
+        self.assertIsNone(host.poll())
+        k.close()
+
+    def _behind(self):
+        """A handover waiting for an attached kernel that has 4 MB of records to read."""
+        host, sock, tell = self._told()
+        k, _ = self._attach(sock)
+        tell("threading.Thread(target=lambda: [out({'type': 'x', 'n': n, 'p': 'y' * 1000}) for n in range(4000)]).start()")
+        self._until(lambda: len(list(sh.read_journal_dir(Path(self.state) / "hosts" / SID))) == 4000, "all written")
+        self.assertEqual(self._ask_reexec(sock)["when"], "now")
+        return host, sock, tell, k
+
+    def test_a_long_line_that_comes_while_a_handover_waits_reaches_the_cli_whole(self):
+        host, sock, tell, k = self._behind()
+        line = json.dumps({"type": "user", "message": {"role": "user", "content": [{"type": "image", "source": {"data": "A" * 300000}}]}})
+        k.send({"t": "in", "data": line})
+        k.recv_until(lambda f: f.get("t") == "out" and f["data"].get("n") == 3999)
+        self.assertEqual(sum(r["kind"] == "reexeced" for r in self._hostlog()), 0, "not while half a line is written")
+        tell("reader()")
+        k.recv_until(lambda f: f.get("t") == "reexec-now")
+        k.close()
+        self._until(lambda: "reexeced" in [r["kind"] for r in self._hostlog()], "handed over")
+        k, _ = self._attach(sock, ack=3999)
+        k.send({"t": "in", "data": '{"type":"second"}'})
+        self._until(lambda: len(tell("ret = got")) == 2, "both lines")
+        self.assertEqual(tell("ret = got"), [len(line), len('{"type":"second"}')])
+        k.close()
+
+    def test_an_end_that_comes_while_a_handover_waits_is_seen_through_by_this_host(self):
+        host, sock, tell, k = self._behind()
+        k.send({"t": "end", "grace": 1})
+        exit_ = k.recv_until(lambda f: f.get("t") == "exit")
+        self.assertEqual((exit_["cause"], exit_["code"]), ("end-forced", -9), "the kernel stays and hears the exit")
+        self.assertEqual([f["offset"] for f in k.outs()], list(range(4000)))
+        kinds = [r["kind"] for r in self._hostlog()]
+        self.assertIn("reexec-dropped", kinds); self.assertNotIn("reexec-failed", kinds)
+        host.wait(timeout=10)
+        k.close()
+
+    def test_a_spec_that_names_the_rust_host_is_served_by_it_from_the_start(self):
+        """STATE/rust-host on: the Python host spawns the CLI and is the Rust host before it serves, one pid throughout."""
+        with mock.patch.object(type(self), "_started", lambda self, sock: self._wait_reexeced()):
+            host, sock, spec = self._start(rust_host=str(RUST_HOST))
+        lease = self._lease()
+        self.assertEqual((lease["holder"]["impl"], lease["holder"]["pid"]), ("rust", host.pid))
+        self.assertEqual(sb.lease_state(lease, time.time()), "valid")
+        self.assertEqual([r["kind"] for r in self._hostlog()],
+                         ["host-started", "cli-spawned", "reexec", "host-started", "socket-ready", "reexeced"], "nothing served before")
+        k, hello = self._attach(sock)
+        self.assertEqual((hello["host"]["impl"], hello["cli"]["pid"], hello["journal"]["next"]), ("rust", lease["pid"], 0))
+        k.send({"t": "in", "data": self._user("hello sleep=0")})
+        k.recv_until(lambda f: f.get("t") == "out" and f["data"].get("type") == "result", timeout=15)
+        self.assertEqual([f["offset"] for f in k.outs()], list(range(len(k.outs()))))
+        k.close()
+
+    def _wait_reexeced(self):
+        deadline = time.time() + 15
+        while not any(r["kind"] == "reexeced" for r in self._hostlog()):   # loop-ok: a bounded wait on the taking over
+            self.assertLess(time.time(), deadline, self._hostlog())
+            time.sleep(0.01)
+
+    def test_a_rust_host_that_cannot_run_leaves_the_python_host_serving(self):
+        broken = os.path.join(self.state, "not-a-program")
+        Path(broken).write_text("no\n"); os.chmod(broken, 0o755)
+        with mock.patch.object(type(self), "_started", lambda self, sock: None):
+            host, sock, spec = self._start(rust_host=broken)
+        self.assertIn("rust-host-unused", [r["kind"] for r in self._hostlog()])
+        k, hello = self._attach(sock)
+        self.assertIsNone(hello["host"].get("impl"))
+        k.send({"t": "in", "data": self._user("hello sleep=0")})
+        k.recv_until(lambda f: f.get("t") == "out" and f["data"].get("type") == "result", timeout=15)
+        k.close()
+
+    def test_a_session_goes_to_rust_and_back_with_its_records_whole(self):
+        """The setting on and off again under one running CLI: Python to Rust to Python to Rust, a turn on each, every record once."""
+        host, sock, spec = self._start()
+        cli = self._lease()["pid"]
+        ack, seen = -1, []
+        for n, program in enumerate((None, sys.executable, str(RUST_HOST))):
+            if program:
+                self._hand_to(sock, program)
+            k, hello = self._attach(sock, ack=ack)
+            self.assertEqual((hello["cli"]["pid"], hello["journal"]["next"], hello["inflight"]), (cli, len(seen), 0))
+            text = "turn %d \u00e9 \U0001f600 sleep=0" % n
+            k.send({"t": "in", "data": self._user(text)})
+            k.recv_until(lambda f: f.get("t") == "out" and f["data"].get("type") == "result", timeout=15)
+            seen += [f["data"] for f in k.outs()]
+            ack = len(seen) - 1
+            k.send({"t": "ack", "offset": ack})
+            self._journal_landed(len(seen))
+            k.send({"t": "detach"}); k.close()
+        self.assertEqual([r for _, r in sh.read_journal_dir(Path(self.state) / "hosts" / SID)], seen)
+
+    def _hostlog(self):
+        """The log without the taking over's own rows, so a test counts the handovers it asked for."""
+        rows, drop = super()._hostlog(), {"socket-ready", "reexec", "reexeced"} if getattr(self, "_taken", False) else set()
+        out = []
+        for r in rows:
+            if r["kind"] in drop:
+                drop.discard(r["kind"])
+            else:
+                out.append(r)
+        return out
+
+    def _hand_to(self, sock, program):
+        n = len([r for r in self._hostlog() if r["kind"] == "reexeced"])
+        k = KernelSide(sock)
+        k.send({"t": "reexec", "python": program, "launcher": os.path.join(BIN, "romp-session-host"), "version": "abc12345"})
+        self.assertTrue(k.recv_until(lambda f: f.get("t") == "reexec")["ok"])
+        k.close()
+        deadline = time.time() + 15
+        while len([r for r in self._hostlog() if r["kind"] == "reexeced"]) <= n:   # loop-ok: a bounded wait on the taking over
+            self.assertLess(time.time(), deadline, self._hostlog())
+            time.sleep(0.01)
+        self.assertEqual((self._lease()["holder"].get("impl") == "rust"), program == str(RUST_HOST))
 
 
 class LiveJournalReads(unittest.TestCase):
