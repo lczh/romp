@@ -2663,6 +2663,14 @@ restart monitors read. Two CLIs on one conversation is the boot sweep's own row
 there. The CLI takes no lock on a transcript it resumes, so the one writer per
 conversation is entirely the lease's to keep.
 
+On macOS a process's start time is the text `ps -o lstart=` prints, which is
+in the local time zone. The kernel writes the zone in force at its first boot
+to `start-zone` under the state directory, and it and every session host
+write start times in that zone from then on, so a Mac that changes its time
+zone still recognizes its running sessions. The time itself is read from the
+system directly, not by running `ps`. Deleting the file while sessions run
+undoes that protection for them.
+
 A boot reaps only what the booting kernel can prove it started. The unit list
 and the process table are machine-wide, and a session id is not a kernel's: two
 kernels with state directories of their own can hold the same session (a lab

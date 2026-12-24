@@ -757,7 +757,7 @@ class SessionHost:
         self.reader_behind_records = int(self.spec.get("reader_behind_records") or READER_BEHIND_RECORDS)
         self.version = str(self.spec.get("version") or "")
         self.now = now or time.time
-        self.lease_api = lease_api or _lease_api()
+        self.lease_api = lease_api or _lease_api(self.state_dir)
         self.transport = None
         self.cli_pid = None
         self._cli_pidfd = None          # a pidfd for the CLI, opened while it is known to be this host's unreaped child (Linux)
@@ -1561,7 +1561,7 @@ class SessionHost:
         return 0
 
 
-def _lease_api() -> dict:
+def _lease_api(state_dir=None) -> dict:
     """The stage 1 lease helpers from kernel/sdk_backend.py, loaded the kernel's way (a file-path load under
     a stable module name; the kernel's own copy when this runs inside the kernel)."""
     import importlib.util
@@ -1571,6 +1571,8 @@ def _lease_api() -> dict:
         spec = importlib.util.spec_from_file_location("romp_loadsource", str(here / "loadsource.py"))
         mod = importlib.util.module_from_spec(spec); spec.loader.exec_module(mod)
         sb = mod.load_source("romp_sdk_backend_hostside", here / "sdk_backend.py")
+    if state_dir is not None:
+        sb.pin_start_zone(state_dir)                 # start times in the kernel's zone (macOS), so the two always agree
     return {"write_lease": sb.write_lease, "remove_lease": sb.remove_lease, "proc_start": sb.proc_start}
 
 

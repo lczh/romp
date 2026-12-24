@@ -4729,16 +4729,78 @@ LEASE_ANOMALIES = ("lease.cli-without-lease",   # an SDK CLI of ours with no val
 # the boot sweep's own row (reconcile.duplicate-cli, duplicate_clis), filed once, not again here.
 
 
+START_ZONE_FILE = "start-zone"          # STATE's: the zone every start time of this state root is written in (macOS)
+_START_ZONE: list = [None]              # that zone (a ZoneInfo) once pinned in this process, else None: `ps` answers
+
+
+def _proc_start_s(pid: int):
+    """macOS: the second `pid` started, straight from the system (proc_pidinfo, a microsecond, where a `ps` run is several
+    milliseconds and a process of its own), a zombie's too, as `ps` has it; None when there is no such process, and -1 when it is another user's (`ps` may say)."""
+    import ctypes
+    lib = ctypes.CDLL("/usr/lib/libproc.dylib", use_errno=True)
+    buf = ctypes.create_string_buffer(136)                              # struct proc_bsdinfo: pbi_start_tvsec at byte 120
+    n = lib.proc_pidinfo(ctypes.c_int(int(pid)), ctypes.c_int(3), ctypes.c_uint64(1), buf, ctypes.c_int(136))
+    if n == 136:
+        return int.from_bytes(buf.raw[120:128], sys.byteorder)
+    return None if ctypes.get_errno() == errno.ESRCH else -1
+
+
+def _start_text(sec: int, zone) -> str:
+    """The second as `ps -o lstart=` prints it in `zone`."""
+    return _dt.datetime.fromtimestamp(sec, zone).strftime("%a %b %e %H:%M:%S %Y")
+
+
+def pin_start_zone(state_dir, make: bool = False) -> bool:
+    """macOS: fix the zone start times are written in, for this process, to the one STATE/start-zone names. `ps` prints the
+    LOCAL time, so a Mac that changed its time zone read another start time for the same process: every running session's
+    lease named "no live process" at the next kernel start, which reaps those (2026-12-24). The kernel makes the file (`make`),
+    with the zone in force then, which is the one the leases on disk were written in, and only where the text made here equals
+    what `ps` prints for this very process (another language's `ps` does not match, and `ps` stays). Hosts read it. True when
+    pinned."""
+    if sys.platform != "darwin" or os.path.isdir("/proc"):
+        return False
+    p = Path(state_dir) / START_ZONE_FILE
+    try:
+        import zoneinfo
+        try:
+            zone = zoneinfo.ZoneInfo(p.read_text().strip())
+        except FileNotFoundError:
+            if not make:
+                return False
+            name = os.path.realpath("/etc/localtime").split("/zoneinfo/", 1)[-1]
+            zone = zoneinfo.ZoneInfo(name)
+            sec = _proc_start_s(os.getpid())
+            if not sec or sec < 0 or _start_text(sec, zone) != proc_start(os.getpid(), run=subprocess.run):
+                return False
+            tmp = p.with_name("%s.%d.tmp" % (p.name, os.getpid()))
+            tmp.write_text(name + "\n")
+            os.replace(tmp, p)
+        _START_ZONE[0] = zone
+        return True
+    except Exception:                                                   # noqa: BLE001 - no pin: `ps`, as before
+        return False
+
+
 def proc_start(pid: int, run=None) -> str | None:
     """The process's start-time identity as text: /proc/<pid>/stat field 22 (clock ticks since boot)
-    where there is a procfs, else `ps -o lstart=` (macOS). None when the pid is gone. Writer and reader
+    where there is a procfs, else what `ps -o lstart=` prints (macOS), read from the system itself in the pinned
+    zone once there is one (pin_start_zone). None when the pid is gone. Writer and reader
     run on the same box, so the two forms never meet; a fake pid above pid_max reads None on both."""
     if os.path.isdir("/proc"):
         t = _read_starttime(pid)
         return None if t is None else str(t)
+    if run is None and _START_ZONE[0] is not None:
+        try:
+            sec = _proc_start_s(pid)
+            if sec is None or sec >= 0:
+                return None if sec is None else _start_text(sec, _START_ZONE[0])
+        except Exception:                                               # noqa: BLE001 - `ps` answers
+            pass
     run = run or subprocess.run
+    env = dict(os.environ, TZ=_START_ZONE[0].key) if _START_ZONE[0] is not None else None
     try:
-        out = run(["ps", "-o", "lstart=", "-p", str(int(pid))], capture_output=True, text=True, timeout=5).stdout
+        out = run(["ps", "-o", "lstart=", "-p", str(int(pid))], capture_output=True, text=True, timeout=5,
+                  **({"env": env} if env else {})).stdout
     except Exception:
         return None
     out = (out or "").strip()
@@ -15899,6 +15961,7 @@ class SdkBackend:
                  mcp_config: str | None = None, append_prompt_path: str | None = None,
                  log=None, reconcile: bool = False, boot_at=None, code_version=None, boot_phase=None):
         self.state_dir = Path(state_dir)
+        pin_start_zone(self.state_dir, make=True)       # before any lease is read or written (macOS)
         self.claude_bin = claude_bin
         self.code_version = str(code_version or "")   # the kernel's git sha, stamped on every lease this kernel
         #                                               writes (lease_census reports a skew as lease.version-skew)
