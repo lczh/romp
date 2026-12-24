@@ -835,6 +835,16 @@ class _PerfStats:
         with self.lock:
             return (self.pusher["wakes"], self.pusher["sends"])
 
+    def sent_by_slot(self):
+        """{slot: frames that went to a client} so far, for a caller that compares two moments."""
+        with self.lock:
+            out = {}
+            for kind, d in self.sends.items():
+                if kind != "deduped":
+                    for slot, e in d.items():
+                        out[slot] = out.get(slot, 0) + e[0]
+            return out
+
     def cycle(self, dt, cpu_dt=0.0, idle=False):
         """dt: the cycle's wall seconds; cpu_dt: the pusher thread's own CPU seconds over it; idle: the cycle
         sent nothing and changed nothing (no wake set, no client payload, no goal-store save or write over
@@ -1486,7 +1496,7 @@ class _PerfStats:
         memos["ghostDropped"] = dict(_GHOST_DROPPED, restamped=dict(_GHOST_DROPPED["restamped"]))   # the spawned-at ghost
         #   floor's drops: bgTasks and agents (cumulative, once per build), and what a RE-STAMP dropped (2026-09-14)
         memos["quietPace"] = {"paceS": _quiet_pace(), "rests": _QUIET["rests"], "streak": _QUIET["streak"],
-                              "stood": _BOARD["stood"], "pushes": _BOARD["full"], "tabStood": _BOARD["tabStood"], "late": _BOARD["late"],
+                              "stood": _BOARD["stood"], "pushes": _BOARD["full"], "tabStood": _BOARD["tabStood"], "late": _BOARD["late"], "lateBy": dict(_BOARD["lateBy"]),
                               "tabLate": dict(_BOARD["tabLate"])}   # STATE/quiet-pace
         memos["rustShadow"] = _rust_shadow().report()
         memos["convergeDeclined"] = _CONVERGE_DECLINED[0]   # converges that asked no restart because this kernel was leaving
@@ -81543,7 +81553,7 @@ def _job_stage(name, thunk):
 BOARD_STAND_S = 3.0
 BOARD_TOUCH_S = 2.0                                # after a page's word every cycle checks everything for this long
 _BOARD = {"print": None, "at": 0.0, "standing": False, "stood": 0, "full": 0,   # the last push that changed nothing: its print and when it was made
-          "tabStood": 0, "late": 0, "tabLate": {}}           # …and what the floor found under a print that had not moved: pushes that
+          "tabStood": 0, "late": 0, "lateBy": {}, "tabLate": {}}   # …and what the floor found under a print that had not moved: pushes that
 #                                                              sent something, and tabs by the signature component the print missed
 _TAB_CHECKED = {}                                  # sid -> (when its signature was last taken in full, its part of the print, the shared part)
 _BOARD_DIRS = ("names", "sdk", "goals", "goals-archive", "archive", "overrides", "gone", "working", "notices", "captions", "narration",
@@ -81659,6 +81669,7 @@ def _pusher_cycle_jobs(now, live_map, any_client):
         _BOARD["full"] += 1
         _floor = _print is not None and _print == _BOARD["print"]   # the same print, checked again because its time was up
         _BOARD["print"] = None
+        _slots = _PERF_STATS.sent_by_slot() if _floor else {}
         _m_push = (_PERF_STATS.marks(), jd._GOAL_IO["saves"], jd._GOAL_IO["writes"])
         _live_scope.board_print = _print
         try:
@@ -81666,7 +81677,10 @@ def _pusher_cycle_jobs(now, live_map, any_client):
             if (_PERF_STATS.marks(), jd._GOAL_IO["saves"], jd._GOAL_IO["writes"]) == _m_push:
                 _BOARD["print"], _BOARD["at"] = _print, _t_push   # it sent and wrote nothing: this print's push is an empty one
             elif _floor:
-                _BOARD["late"] += 1       # the floor found what the print had not seen move
+                _BOARD["late"] += 1       # the floor found what the print had not seen move, or a pane's minutely repost was due
+                for _k, _n in _PERF_STATS.sent_by_slot().items():
+                    if _n != _slots.get(_k, 0):
+                        _BOARD["lateBy"][_k] = _BOARD["lateBy"].get(_k, 0) + 1
         except Exception:                 # _push guards its build and its sends; anything escaping it rode
             #                               _pusher_cycle's finally into _pusher's while-True and ended the
             #                               pusher thread for the process's life (see _push's wire section)

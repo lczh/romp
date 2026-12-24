@@ -3650,7 +3650,9 @@ The snapshot's fields, all plain numbers (`ms` is milliseconds of wall time):
   signature of their last full check (`tabStood`). Everything is checked in
   full at least every three seconds, on every event's cycle, and for two
   seconds after a page's word. `late` counts the pushes where that check
-  sent something under a print that had not moved, and `tabLate` the
+  sent something under a print that had not moved (a pane's unchanged frame,
+  sent again once a minute, counts too), `lateBy` the frames sent then by
+  name, and `tabLate` the
   signature components the print missed, by name: a component that shows
   there often belongs in the print.
 - `memos.rustShadow`: the Rust read side's shadow, off unless the file

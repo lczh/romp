@@ -166,14 +166,14 @@ class TheStandingBoard(Base):
                             ("_turn_notify_tick", lambda now, live: None), ("_boot_row_backstop", lambda now: None),
                             ("_kernel_sample_tick", lambda now: None), ("_api_health_push", lambda f: None), ("_api_health_frame", lambda *a: {})):
             p = mock.patch.object(km, name, value); p.start(); self.addCleanup(p.stop)
-        km._BOARD.update(print=None, at=0.0, standing=False, stood=0, full=0, tabStood=0, late=0, tabLate={}); km._TAB_CHECKED.clear()
+        km._BOARD.update(print=None, at=0.0, standing=False, stood=0, full=0, tabStood=0, late=0, lateBy={}, tabLate={}); km._TAB_CHECKED.clear()
         km._QUIET["woke"] = False
         self.addCleanup(km._QUIET.__setitem__, "woke", True)
 
     def push(self, live_map=None):
         self.pushes.append(getattr(km._live_scope, "board_print", None))
         if self.sends:
-            km._PERF_STATS.pusher["sends"] += 1
+            km._PERF_STATS.send(("feed",), "delta", 10)
 
     def cycle(self, n=1, page=True):
         before = len(self.pushes)
@@ -239,7 +239,7 @@ class TheStandingBoard(Base):
         km._BOARD["at"] -= km.BOARD_STAND_S + 0.1
         self.sends = True
         self.cycle(1)
-        self.assertEqual(km._BOARD["late"], 1)
+        self.assertEqual((km._BOARD["late"], km._BOARD["lateBy"]), (1, {"feed": 1}), "and by what it was")
 
     def test_a_tab_stands_on_its_own_part_alone(self):
         self.addCleanup(setattr, km._live_scope, "board_print", None)
