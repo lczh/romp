@@ -379,7 +379,7 @@ test("wsclose bits, declared: the bundle said ready, the kernel answered, and th
   const h = FEED();
   h.ws.open(); h.bundleReady(); h.ws.msg({ type: "caps", caps: [] }); h.ws.msg({ type: "feed", asks: [] });
   h.ws.close(); h.runTimers();
-  assert.match(h.ws.url, /&reconnect=1&proto=1$/, "the redial declares itself, with the wire protocol its ready named");
+  assert.match(h.ws.url, /&reconnect=1&proto=1&led=1$/, "the redial declares itself, with the wire protocol its ready named");
   const n = h.sent.length; h.ws.open();
   assert.deepEqual(bits(h), [true, true, false], "ready sent and answered, none waiting");
   assert.deepEqual(carried(h, n), ["wsclose"], "the queued row flushes and nothing follows it");

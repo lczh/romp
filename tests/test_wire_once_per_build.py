@@ -69,8 +69,8 @@ def _bars_of(tl, warming=False):
 
 def _client(app, delta=True):
     """A ws client as _push sees it, its frames captured; `delta` is the ?delta=1 announcement every browser
-    pane makes — False is a pipe or a relay that takes whole frames."""
-    c = {"app": app, "alive": True, "wid": "w-" + app, "qbytes": 0, "sent": {}, "delta": delta, "frames": []}
+    pane makes (the feed panes with led=1) — False is a pipe or a relay that takes whole frames."""
+    c = {"app": app, "alive": True, "wid": "w-" + app, "qbytes": 0, "sent": {}, "delta": delta, "ledgers": delta, "frames": []}
     c["send"] = lambda s: c["frames"].append(json.loads(s))
     return c
 
@@ -233,25 +233,26 @@ class ALedgersOnlyRefillEncodesNoCard(unittest.TestCase):
         with mock.patch.object(km, "_delta_split", side_effect=lambda kind, v, **kw: splits.update([kind]) or real_split(kind, v, **kw)):
             s0 = dict(km._wire_stats)
             p1 = km._delta_parts("feed", first)
-            self.assertEqual(dict(splits), {"byid:itemId": 1}); self.assertEqual(_delta(km._wire_stats, s0), {"split_miss": 1})
+            self.assertEqual(dict(splits), {"byid:itemId": 1, "byid:sid": 1}); self.assertEqual(_delta(km._wire_stats, s0), {"split_miss": 2})
             splits.clear(); s0 = dict(km._wire_stats)
             p2 = km._delta_parts("feed", refill)
-            self.assertEqual(dict(splits), {}, "the asks list is the same object: no card encoded")
-            self.assertEqual(_delta(km._wire_stats, s0), {"split_hit": 1})
+            self.assertEqual(dict(splits), {"byid:sid": 1}, "the asks list is the same object: no card encoded, the ledgers alone")
+            self.assertEqual(_delta(km._wire_stats, s0), {"split_hit": 1, "split_miss": 1})
             self.assertIs(p2[0]["asks"], p1[0]["asks"], "the split is shared, not copied")
-            self.assertEqual(p2[1]["ledgers"], refill["ledgers"]); self.assertNotEqual(p2[2], p1[2], "the remainder was re-encoded")
+            self.assertEqual([e[0] for e in p2[0]["ledgers"][0].values()], refill["ledgers"])
+            self.assertEqual(p2[2], p1[2], "the ledgers are no part of the remainder (_DELTA_LED)"); self.assertNotIn("ledgers", p2[1])
             self.assertNotEqual(km._parts_sig(p1), km._parts_sig(p2), "and the signature moves with it")
             # a new asks object (a rebuild, or any copy) splits again, and the memo follows it
             rebuilt = dict(refill, asks=list(src["asks"]))
             splits.clear(); s0 = dict(km._wire_stats)
             p3 = km._delta_parts("feed", rebuilt)
-            self.assertEqual(dict(splits), {"byid:itemId": 1}); self.assertEqual(_delta(km._wire_stats, s0), {"split_miss": 1})
+            self.assertEqual(dict(splits), {"byid:itemId": 1}); self.assertEqual(_delta(km._wire_stats, s0), {"split_hit": 1, "split_miss": 1})
             self.assertEqual(km._parts_sig(p3), km._parts_sig(p2), "equal cards in a new list: an equal signature")
             self.assertIs(km._delta_split_memo[("feed", "asks")][0], rebuilt["asks"])
             splits.clear(); s0 = dict(km._wire_stats)
             km._delta_parts("feed", dict(rebuilt, now=NOW + 5))
-            self.assertEqual(dict(splits), {}); self.assertEqual(_delta(km._wire_stats, s0), {"split_hit": 1})
-            self.assertEqual(len(km._delta_split_memo), 1, "one entry per (frame type, collection): replaced, never grown")
+            self.assertEqual(dict(splits), {}); self.assertEqual(_delta(km._wire_stats, s0), {"split_hit": 2})
+            self.assertEqual(len(km._delta_split_memo), 2, "one entry per (frame type, collection): replaced, never grown")
 
     def test_through_push_a_refill_that_misses_the_wire_tuple_on_its_ledgers_re_encodes_no_card(self):
         w = _World(self, feed=_feed())
@@ -260,8 +261,8 @@ class ALedgersOnlyRefillEncodesNoCard(unittest.TestCase):
         with mock.patch.object(km, "_delta_split", side_effect=lambda kind, v, **kw: splits.update([kind]) or real_split(kind, v, **kw)):
             s0 = dict(km._wire_stats)
             km._push([board])                                     # an app="fleet" client: the cycle attaches ledgers to the copy
-            self.assertEqual(dict(splits), {"byid:itemId": 1}); self.assertEqual(km._feed_wire[1], [])
-            self.assertEqual(_delta(km._wire_stats, s0), {"feed_body": 1, "split_miss": 1})
+            self.assertEqual(dict(splits), {"byid:itemId": 1, "byid:sid": 1}); self.assertEqual(km._feed_wire[1], [])
+            self.assertEqual(_delta(km._wire_stats, s0), {"feed_body": 1, "split_miss": 2})
             splits.clear(); s0 = dict(km._wire_stats)
             km._push([dfeed])                                     # the same build without the attach: the wire tuple misses on its ledgers
             self.assertEqual(dict(splits), {}, "the refill served the cards from the memo")
@@ -786,7 +787,7 @@ class TheFeedLeavesBeforeTheTimelineBuild(unittest.TestCase):
         rows = outline.get("ledgers") or []
         self.assertEqual([(r["sid"], r["name"]) for r in rows], [(SID, "web")], "the Outline pane's frame carries the session's row")
         self.assertEqual({k: v for k, v in outline.items() if k != "ledgers"}, w.feed, "and is otherwise the whole build")
-        self.assertEqual(delta.get("rest", {}).get("ledgers"), rows, "the delta adds the same rows to the Feed pane")
+        self.assertEqual(list(delta["coll"]["ledgers"]["set"].values()), rows, "the delta adds the same rows to the Feed pane")
         self.assertEqual([f["type"] for f in cs["tl"]["frames"]], ["data", "bars"], "the Sessions pane's lanes and bars, after the build")
         self.assertEqual((len(cs["feed"]["frames"]), len(cs["outline"]["frames"])), (2, 1), "and no further feed frame after it")
         self.assertEqual([(n, t) for n, t, after in calls if after and t == "feed"], [],
