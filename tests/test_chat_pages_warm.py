@@ -310,7 +310,7 @@ class WarmTheCards(P.Harness):
         self.assertEqual(km._PAGE_STATS["warmCycles"], cycles + 1); self.assertGreater(km._PAGE_STATS["warmMs"], ms, "…counted")
         src = open(os.path.join(P.BIN, "romp-kernel")).read()
         fn = src[src.index("def _warm_history_pages("):src.index("def _turn_of_uuid(")]
-        self.assertLess(fn.index("WARM_SKIP_MS:"), fn.index('_WARM_MEMO["anchors"]:'), "the stand-down precedes the probe")
+        self.assertLess(fn.index("if _warm_stands_down():"), fn.index('_WARM_MEMO["anchors"]:'), "the stand-down precedes the probe")
 
     def test_a_page_two_windows_share_is_counted_once_in_the_sets_bytes(self):
         """The follow-up's low: the page bound treated a shared page as free while the byte count added it twice, closing the set
