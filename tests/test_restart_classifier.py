@@ -128,6 +128,13 @@ class RealDiffShapes(unittest.TestCase):
         self.assertFalse(changed)
         self.assertEqual(cc["bus"], ["bin/romp-postal-service"])
 
+    def test_the_rust_mail_services_launcher_restarts_nothing(self):
+        self._reset()
+        (self.repo / "bin/romp-mail").write_text("#!/bin/sh\nexec true\n")
+        changed, cc = self._verdict(self.base, self._commit("the launcher"))
+        self.assertFalse(changed, "it runs once a call")
+        self.assertEqual(cc["skip"], ["bin/romp-mail"])
+
     def test_cli_only_skips(self):
         self._reset()
         (self.repo / "cli/version.py").write_text("V = 2\n")

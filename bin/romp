@@ -105,13 +105,15 @@ fi
 # (the user 2026-07-27).
 
 # Romp Postal Service — peer messaging between romp sessions. A scripting/agent
-# entrypoint (agents usually use the MCP tools). Delegates to romp-postal-service.
+# entrypoint (agents usually use the MCP tools). Delegates to romp-mail, which runs romp-postal-service or the Rust program.
 # `--mail` stays as a SILENT alias: reply footers in already-delivered mail name
 # it, and delivered text can't be re-issued.
 if [[ "${1:-}" == "mail" || "${1:-}" == "--mail" ]]; then
     shift
     # ROMP_POSTAL_BIN: test seam — a mock would otherwise be shadowed by the sibling-dir PATH prepend.
-    exec "${ROMP_POSTAL_BIN:-romp-postal-service}" "$@"
+    [[ -z "${ROMP_POSTAL_BIN:-}" ]] || exec "$ROMP_POSTAL_BIN" "$@"
+    # shellcheck source=bin/romp-mail
+    . romp-mail     # read, not run: it ends in an exec, and needs no shell of its own
 fi
 
 # `romp version` — what's running across the moving parts (working tree, kernel /version, bundles

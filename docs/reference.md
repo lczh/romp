@@ -2766,6 +2766,24 @@ mail server when a request comes, which then takes about a tenth of a second
 longer. It is one process to the CLI throughout. A session whose presence still
 needs heartbeats (one on a machine without its own bus) does not rest.
 
+The mail service has a Rust program of its own too, `romp-mail`
+(`rust/crates/romp-mail`), off by default: run `scripts/build-rust-ext.sh` and
+write into the file `rust-mail` under the state directory the words for the
+parts it is to run, `clients` (the `romp mail` commands and the hooks that
+bring mail at a turn's end), `mcp` (the server a session's postal tools talk
+to) and `bus` (the service that holds the mail). A part whose word is missing
+is `postal/postal_service.py`'s, and so is whatever the Rust program does not
+do: mail from and to other machines above all, for which the Rust bus hands
+over to the Python one by becoming it. Both keep the same files, so either can
+take over from the other at any point. `clients` and `mcp` are read at each
+start; `bus` when a bus is started, which `romp refresh` and
+`romp mail restart` do, and a running Rust bus leaves when its word goes. The
+program carries a fingerprint of the Python file it was made from and leaves
+everything to Python beside any other version of it, so an edit there turns the
+Rust parts off until `scripts/mail_texts.py` and the build have run again.
+`server.log` says which program serves, as does the `Server` header of the
+bus's `/ping`.
+
 A host upgrades itself in place when the kernel that attaches runs newer code.
 Until 2026-09-18 a host kept the code it started with for as long as its
 session lived, so a host bug outlived every kernel deploy (the lease census

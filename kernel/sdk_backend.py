@@ -5067,9 +5067,10 @@ def lease_census(ps_lines: list[str], lastsids: list[str], own_pid: int, leases:
 SESSION_SCOPE_PREFIX = "romp-session-"   # KEEP IN SYNC with postal_service.ROMP_SCOPE_PREFIXES (2026-09-22)
 POSTAL_BUS_SCOPE_PREFIX = "romp-postal-bus-"   # KEEP IN SYNC with postal_service.BUS_SCOPE_PREFIX (2026-09-23)
 _POSTAL_BUS_SCOPE_RE = re.compile(re.escape(POSTAL_BUS_SCOPE_PREFIX) + r"\d+-\d+\.scope\Z")   # _bus_scope_unit's shape
-# The names the bus's script runs under: postal/postal_service.py and bin/'s links to it. KEEP IN SYNC with bin/
+# The names the bus's script runs under: postal/postal_service.py and bin/'s links to it, and the Rust bus's launcher and program for the
+# moment before it takes the script's name into its own command line. KEEP IN SYNC with bin/
 # (tests/test_postal_bus_scope.py derives the links from it) and with postal_service.ensure's serve argv.
-POSTAL_BUS_SERVE_NAMES = ("romp-postal-service", "romp-postal", "postal_service.py")
+POSTAL_BUS_SERVE_NAMES = ("romp-postal-service", "romp-postal", "postal_service.py", "romp-mail")
 _SESSION_SCOPE_RE = re.compile(r"romp-session-([0-9a-fA-F]{1,8})-(\d+)-\d+\.scope\Z")
 # --full: the line's description carries the state tag (state_tag_of), which a truncated column would cut
 SCOPE_LIST_ARGV = ["systemctl", "--user", "list-units", "--all", "--plain", "--no-legend", "--no-pager", "--full",
