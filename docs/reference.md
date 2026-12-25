@@ -3677,7 +3677,8 @@ The snapshot's fields, all plain numbers (`ms` is milliseconds of wall time):
   (`apiError`, `sessionAwaiting` and so on),
   `refused` (the port says why it cannot answer), `raced` (a file moved in
   between), `live` (parts of a session with messages not yet in its
-  transcript), `looked` (whether both read the same agent files), `skipped`
+  transcript), `looked` (the subagents' files each side read:
+  `same`, `more` by Rust, or `less`, which counts as a difference), `skipped`
   (nothing to compare, by reason), `dropped` (its queue
   of 32 was full) and `lost` (the process failed; five in a row stop it).
   `lane` counts the same for the timeline: the bars, compactions and judges'
@@ -4555,7 +4556,8 @@ The snapshot's fields, all plain numbers (`ms` is milliseconds of wall time):
   warm rendered, `warmServed` (a reader was then served the page, counted at
   the first serve) and `warmUnserved` (the page left the cache before any
   reader was); the warming, after
-  the pusher's send stage (`push.warm`), with a board client and a proto-2 chat
+  the pusher's send stage, on a thread of its own (the stage `warmPages`), a
+  second apart at least, with a board client and a proto-2 chat
   client connected: `warmed` pages rendered ahead of a click for the feed's
   cards' anchors (the distilled summary's own targets first, a completed card's
   too, then the active cards' heads and open rows; the feed's first 32 anchors,
@@ -4574,7 +4576,7 @@ The snapshot's fields, all plain numbers (`ms` is milliseconds of wall time):
   `warmPending` (anchors waiting past the
   bound), `warmSpent` (anchors waiting for a reader's request on that account,
   as of the last pass), `warmMs` (the probes' time included),
-  `warmCycles`, and `warmSkipped` (cycles the warm stood down because the
+  `warmCycles` (passes), and `warmSkipped` (passes stood down because the
   pusher's last cycle ran over 1.5 s). A page's cache key reads what a
   pre-floor render reads and none of the live tail (the reg's fork value, not
   the reg file, which every send rewrites), so a warmed page survives the turns
@@ -4622,10 +4624,11 @@ The snapshot's fields, all plain numbers (`ms` is milliseconds of wall time):
   them, and that thread carries the nudge job's marks only until the pass
   returns, when its own route's mark is put back), `push`,
   and inside it
-  `push.chat`, `push.feed`, `push.timeline`, `push.send`, `push.warm`,
+  `push.chat`, `push.feed`, `push.timeline`, `push.send`,
   `push.feedFirst`; and `timelineBuild`, the timeline builder's passes (the
   cold build after a boot, on a thread that opens no cycle, so it is in no
-  cycle's split); a fresh snapshot lists every one at zero except a job's
+  cycle's split) and `warmPages`, the passes that render history pages ahead
+  of a click (a thread of its own too); a fresh snapshot lists every one at zero except a job's
   finer parts, which appear once the part has run. The `push.*`
   stages count every push, including the one a connecting page gets, so they
   can add up to more than `push`.

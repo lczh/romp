@@ -149,6 +149,7 @@ class Shadow:
         self.mode = ""                                      # the setting's word while it holds
         self.shared = (None, "")                            # a build's context, and the line of what its questions share
         self.warm = set()                                   # the sessions this process has made right once
+        self.more = set()                                   # the sessions of which it was written down that the other side read more
         self.distrust = False                               # a difference was found: no more is served
         self.given = set()                                  # the sessions whose kept part may be a served one
         self.busy = False
@@ -675,10 +676,10 @@ class Shadow:
         self.n["answered"] += 1
         if a.get("entry") == "given":                       # the part itself: held against this kernel's own, to the letter
             text, moved, looked = want
-            if looked is not None:
-                self.n["looked %s" % ("same" if a.get("looked") == looked else "other")] += 1
             a["entry"] = "same" if a.get("part") == text and a.get("anchors") == moved else "diff"
-            if a["entry"] == "diff":
+            if looked is not None and a.get("tree") != "diff":
+                self.reads(sid, looked, a.get("looked") or {}, a)
+            if a["entry"] == "diff" and (a.get("part") != text or a.get("anchors") != moved):
                 place = differ(json.loads(text), json.loads(a["part"]), "$") if a.get("part") != text else "the places remembered"
                 a["why"] = "; ".join(x for x in (a.get("why"), place or "the text alone") if x)
         parts = [p for p in ("tree", "inputs", "entry") if a.get(p)]
@@ -697,6 +698,25 @@ class Shadow:
             self.log(sid, {**{p: a[p] for p in parts}, **{k: v for k, v in helped.items() if v != "same"}}, str(a.get("why") or ""))
         elif a.get("entry") == a.get("tree") == "same":
             self.warm.add(sid)
+
+    def reads(self, sid, mine, theirs, a):
+        """Which of the subagents' files each side read for a part. A served part is kept under the list its maker gives, so one that names
+        too few would outlive a change to the file left out: that is a difference, whatever the part says. One that names more is made
+        again a time too often, no more: the other side answers what a session waits on for an open turn too, where Python does not ask.
+        Either is written down, as counts, the harmless one once a session."""
+        had, has = set(mine["agents"]), set(theirs.get("agents") or ())
+        less = bool(had - has) or (mine["folder"] and not theirs.get("folder"))
+        if not less and had == has and mine["folder"] == bool(theirs.get("folder")):
+            self.n["looked same"] += 1
+            return
+        self.n["looked %s" % ("less" if less else "more")] += 1
+        why = "agents' files: %d read by both, %d by python alone, %d by rust alone; the folder: python %s, rust %s" % (
+            len(had & has), len(had - has), len(has - had), mine["folder"], bool(theirs.get("folder")))
+        if less and a["entry"] == "same":
+            a["entry"], a["why"] = "diff", why              # the caller's: written down, and the end of any serving
+        elif less or sid not in self.more:
+            self.more.add(sid)
+            self.log(sid, {"looked": "less" if less else "more"}, why)
 
     def log(self, sid, verdicts, why):
         self.reasons[generic(why)] += 1

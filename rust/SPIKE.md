@@ -3703,9 +3703,11 @@ of a cold parse. On the code as committed: 172,805 trees on 21,000 random cases 
 | 16,564 lines, 63 MB | 14.3 ms | 3.6 ms | 0.5 ms |
 | 10,742 lines, 69 MB | 5.5 ms | 2.4 ms | 0.35 ms |
 
-The restored column is the fair one, the state a kernel is in after a restart: about 7 times. Python's restore also starts faster
-than Rust's first parse (19 to 74 ms against 91 to 262), since it reads only the tail. In absolute terms this is little on this Mac:
-436 folds in nine hours are a few seconds of CPU.
+**Corrected on 2026-12-25: there is no such gain.** The middle column was measured over a checkpoint written without the parsed tree, which the
+kernel always hands the writer; without it the restored entry parses the whole tail anew at every append. With it, two separate runs on the same
+three files gave 1.05 and 1.25 ms, 0.42 and 0.47 ms, and 0.61 ms (`time_live.py` passes the tree since): level with Rust. This section said "about 7
+times" until then. Python's restore also starts faster than Rust's first parse (19 to 74 ms against 91 to 262), since it reads only the tail. So a
+parse in Rust is worth having for what it retires and for memory, not for speed.
 
 ## Log
 
@@ -4328,6 +4330,14 @@ build that ends early asks nothing.
 
 Random sessions with mail in every form, cuts, forks, seams and messages lost long ago: over 800 lists, the same. Fourteen planted mistakes: thirteen are caught. The other, counting a
 turn of lost messages as one the CLI ran when looking for the last stop, changes nothing that can be seen: such a turn comes before the last one's start.
+
+## M2.13: which files each side read (2026-12-25)
+
+A served feed part is kept under the subagents' files its maker names, so a list that leaves one out would keep the part past a change to that file. Both lists were compared
+from the start and a difference was only counted: 8 of about 200 parts on the live kernel, none on the copy of a real state, and nothing said which side had read more. A list
+that lacks a file now counts as a difference like any other and ends the serving; one that has more is written down, once a session. Counts only, as everywhere in that log.
+More is what is to be expected: `helpers.rs` answers what a session waits on for an idle turn and an open one alike, and reads the agents' files for it, where Python does not ask
+while a turn is open. That costs a part being made once more when such a file moves, nothing else.
 
 ## H1: the session host in Rust (2026-12-24)
 

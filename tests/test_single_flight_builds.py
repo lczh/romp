@@ -31,6 +31,7 @@ load_source("romp_judge", os.path.join(BIN, "romp-judge"))
 os.environ["ROMP_KERNEL_NO_OPEN"] = "1"
 os.environ.setdefault("ROMP_SERVE_TOKEN", "test-token-DO-NOT-USE")
 km = load_source("romp_kernel_single_flight", os.path.join(BIN, "romp-kernel"))
+km.REBUILD_COST = 0             # the floor these tests set is the floor, whatever a build took on this machine (_rebuild_floor)
 
 S1 = "11111111-2222-3333-4444-777777777771"
 S2 = "11111111-2222-3333-4444-777777777772"

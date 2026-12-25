@@ -784,7 +784,7 @@ class PartsServed(MessagesNotYetOnDisk):
         self.assertEqual({k: v for k, v in n.items() if k.endswith(("diff", "refused", "raced")) or k in ("lost", "unsent", "dropped")}, {}, why)
         self.assertGreater(n["served"], 120, why)
         self.assertGreater(n["checks"], 5, why)
-        self.assertEqual((self.sh.distrust, n["looked other"]), (False, 0), why)
+        self.assertEqual((self.sh.distrust, n["looked less"], n["looked more"]), (False, 0, 0), why)
 
     def test_a_board_that_changes_a_little_at_a_time_is_the_one_python_builds(self):
         """What stands is kept over there from one part to the next (the tree, its typed form, the states log, the stores, the names):
@@ -1085,6 +1085,27 @@ for line in sys.stdin:
         self.assertTrue(until(lambda: not self.sh.busy and self.sh.q.empty()))
         self.feed()
         self.assertGreater(self.sh.n["served"], 0, "a refusal of no stored login has nothing to mark: %r" % self.sh.report())
+
+    def test_a_part_under_too_few_of_the_agents_files_is_a_difference(self):
+        """The same part, and what each side read for it: named by neither too few (kept under them it would outlive a change) nor silently."""
+        mine = {"folder": True, "agents": ["a1", "a2"]}; sid = fm.SIDS[0]
+        for theirs, count, ends in ((mine, "looked same", False), ({"folder": True, "agents": ["a1", "a2", "a3"]}, "looked more", False),
+                                    ({"folder": True, "agents": ["a1"]}, "looked less", True), ({"folder": False, "agents": ["a1", "a2"]}, "looked less", True), (None, "looked less", True)):
+            self.sh.n.clear(); self.sh.reasons.clear(); self.sh.more.clear(); self.sh.distrust, self.sh.why = False, ""
+            self.sh.take(sid, {"entry": "given", "part": "{}", "anchors": {}, "tree": "same", "looked": theirs}, ("{}", {}, mine))
+            self.assertEqual((self.sh.n[count], self.sh.distrust, self.sh.n["entry diff"]), (1, ends, int(ends)), (theirs, self.sh.report()))
+            self.assertEqual(len(self.sh.reasons), int(count != "looked same"), self.sh.report())
+        rows = lambda: (jd.STATE / rsh.LOG).read_text().count("\n")      # noqa: E731
+        answer = {"entry": "given", "part": "{}", "anchors": {}, "tree": "same", "looked": {"folder": True, "agents": ["a1", "a2", "a3"]}}
+        self.sh.more.clear(); n = rows()
+        for _ in range(3):
+            self.sh.take(sid, dict(answer), ("{}", {}, mine))
+        self.assertEqual(rows(), n + 1, "the harmless one is written down once a session: it can come with every part")
+        self.sh.n.clear(); self.sh.reasons.clear()
+        self.sh.take(sid, dict(answer, tree="diff", why="turn 3 ends elsewhere", looked={"folder": False, "agents": []}), ("{}", {}, mine))
+        self.assertEqual((self.sh.n["looked less"], self.sh.n["entry diff"], list(self.sh.reasons)), (0, 0, [rsh.generic("turn 3 ends elsewhere")]), "two trees that differ say why, and no more")
+        said = (jd.STATE / rsh.LOG).read_text()
+        self.assertIn("1 by python alone", said); self.assertNotIn("a2", said, "counts, never which")
 
     def test_the_agents_files_that_side_read_are_what_the_part_is_kept_under(self):
         sid = fm.SIDS[0]
