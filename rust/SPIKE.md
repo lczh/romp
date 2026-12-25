@@ -4262,6 +4262,40 @@ carry. The reader notes those ids before it lets a tool's words go, and mail tak
 had none; they do now, and fail without the fix. All 11 lanes are the same since, 17 ms for the lot. A copy of something real stays the check that
 decides.
 
+## M2.8: the chat's rows (2026-12-24)
+
+**The question.** The chat is the largest reader of the parsed transcript. Can `romp-read` make its rows: the loop of `build_session` that turns
+the atoms of a range of turns into prompts, replies, thoughts, tool calls with their results, and the notes placed among them by time?
+
+**Where the line is.** After the loop and before anything is stamped on the whole list. A row's path links, previews, pins, task outputs and
+queue ids come from the disk or from a backend and stay the kernel's, as do the mail cards; `rust_shadow.ROW_EXTRAS` names the fields left out of the comparison.
+
+**What it needed.** The reader keeps its atoms cut down (no tool inputs, results or thoughts), so a range's atoms are made again from their records in
+the file (`Live::whole`), by the code that made them the first time. The kernel says where its loop started: the turns, how far each list of notes was read,
+and what the row before was. The helpers are in `chat/text.rs` and `chat/tools.rs`, the loop in `chat/rows.rs`.
+
+**Checks.** Each helper against Python's over random input (93,000 cases in the tests, 816,000 in longer runs, no difference). About 10,000 builds of random chats, whole, by
+page and grown, no difference. Every chat of a copy of a real state, whole and one page of each: 21 builds, 29,347 rows, the same; 670 ms over there. The first random chats let
+five of nine planted mistakes pass, all about what they lacked (messages in flight, prompts taken in the middle of a turn, two thoughts of one message, tabs that grew); four are caught now, and
+the fifth is about a turn sealed right after an interruption, which the kernel does not do today.
+
+## M2.9: what the hand-over got wrong (2026-12-24)
+
+A second independent review went over the lanes and the rows. It found the ported logic sound (about 18,000 comparisons with damaged inputs of its own) and twelve
+faults around it, nearly all in how the kernel hands a question over; `tests/test_rust_handover.py` has them. The ones that mattered:
+
+- A question's number was read twice, and several threads ask: another's in between made the answer look like one to another question, and the process was killed for it.
+- The clock a tree was parsed by was guessed from its last turn, and the parse was looked up by its file. The kernel now keeps the clock on the parse and hands over
+  that very parse, or says that it is gone.
+- A tree that differs ended the serving for every session. It is no word on the parts, and has one harmless cause: a tree restored from a checkpoint keeps the end an idle
+  span had when the checkpoint was written. That session alone is now the kernel's, and a served part's tree is checked whole, by a digest, where only its last two turns were.
+- The process's memory limit counted the transcript bytes it held, which it lets go, and not the trees, which it keeps.
+- Rows were limited in number and not in bytes: a tab of screenshots was written down whole on the build's thread.
+- A store written aside and then renamed is older than its appearing: the change time is looked at as well.
+
+**Before lanes or rows can be served:** the chat's fold needs what its loop knew at each turn's start, not only at the end; the timeline's wire cache knows an unchanged bar by its being the
+same object; and the segment maps still walk the tree in Python first, so little would be saved yet.
+
 ## H1: the session host in Rust (2026-12-24)
 
 **What it is.** The first part of romp that Rust runs whole. Each session has a host process that holds its Claude Code CLI while

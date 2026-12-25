@@ -71,6 +71,8 @@ pub struct Parse<'a> {
 pub struct Atom {
     /// The dict, without `_seq`.
     pub rec: Rec,
+    /// The record it was made of, for `Live::whole`. None: made here or absorbed into a turn, and whole as it is.
+    pub(crate) from: Option<crate::graph::Id>,
     /// `_text_hash8`, once a turn's id asks.
     hash: OnceCell<String>,
     t: Num,
@@ -213,6 +215,7 @@ impl Atom {
             interrupt: user && text(&rec)?.starts_with("[Request interrupted by user"),
             stops: is(stop, "end_turn") || is(stop, "stop_sequence"),
             hash: OnceCell::new(),
+            from: None,
             rec,
         })
     }

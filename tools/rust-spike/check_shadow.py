@@ -80,9 +80,29 @@ def real(state, claude):
         settle(sh, n0 + sh.n["derived"] - sh.n["skipped"] - sh.n["unsent"] - d0)
     print("%d sessions alive, modes %s" % (len(alive), {k: v for k, v in km.em.assembly_stats().items() if v and ":" not in k} if hasattr(km.em, "assembly_stats") else ""))
     print(json.dumps(sh.report(), indent=1))
-    good = lanes(km, sh, now, live) and (HANDED or served(km, sh, state, now, live))
+    good = lanes(km, sh, now, live) & chats(km, sh, now, live, alive) and (HANDED or served(km, sh, state, now, live))
     Path(state, "rust-shadow").unlink()
     return good and not (sh.n["entry diff"] or sh.n["entry refused"] or sh.n["tree refused"] or sh.n["tree diff"] or sh.n["lost"])
+
+
+def chats(km, sh, now, live, alive):
+    """Every living session's chat, whole and one page of it, its rows made by both."""
+    was, km.rsh.ROWS_S, km.rsh.ROWS_MOST, km.rsh.ROWS_BYTES = (km.rsh.ROWS_S, km.rsh.ROWS_MOST, km.rsh.ROWS_BYTES), -1.0, 10 ** 9, 10 ** 12
+    took = rows = 0
+    for s in alive:
+        km._chat_fold.pop(s["sid"], None)
+        t = time.perf_counter(); m = km.build_session(s["sid"], now, live, floor=0); took += time.perf_counter() - t
+        rows += len((m or {}).get("events") or ())
+        n = len(km._parse(s["path"], s["sid"], now)["turns"])
+        if n > 1:
+            km.build_session(s["sid"], now, live, page=(n // 3, n // 3 + 5))
+        end = time.monotonic() + 60
+        while time.monotonic() < end and (sh.busy or not sh.q.empty()):
+            time.sleep(0.02)
+    km.rsh.ROWS_S, km.rsh.ROWS_MOST, km.rsh.ROWS_BYTES = was
+    got = {k: v for k, v in sh.n.items() if k.startswith("rows")}
+    print("chats: %s, %d rows; %.1f ms over there, Python's whole builds with the comparing %.1f ms" % (got, rows, sh.made_ms["rows"], took * 1e3))
+    return bool(got) and set(got) <= {"rows same", "rows raced"}
 
 
 def lanes(km, sh, now, live):
@@ -97,7 +117,7 @@ def lanes(km, sh, now, live):
         time.sleep(0.02)
     km.rsh.LANE_S = was
     got = {k: v for k, v in sh.n.items() if k.startswith("lane")}
-    print("timeline lanes: %s; %.1f ms over there, the build with the comparing %.1f ms" % (got, sh.lane_ms, took * 1e3))
+    print("timeline lanes: %s; %.1f ms over there, the build with the comparing %.1f ms" % (got, sh.made_ms["lane"], took * 1e3))
     return bool(got) and set(got) <= {"lane same", "lane raced"}
 
 
@@ -140,6 +160,14 @@ def world(name):
     with live_world(name, given) as (km, sids, live):
         (km.jd.STATE / "rust-shadow").write_text("on")
         sh = km._rust_shadow(); sh.ask = not HANDED; sh.looked = -9.0             # the setting is read at most once a second
+        whole = sh.message
+
+        def still(*args):                                      # the clock is the world's, the files' change times are today's: nothing moves here
+            m = whole(*args)
+            if isinstance(m, dict):
+                m["own"].update(since=1e12, sinceNames=1e12)
+            return m
+        sh.message = still
         dw.clear_build_memos(km)
         km.build_feed(dw.NOW, live)
         got = settle(sh, sh.n["derived"] - sh.n["skipped"] - sh.n["unsent"])

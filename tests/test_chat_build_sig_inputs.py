@@ -87,6 +87,7 @@ CENSUS = {
     "_asm_cut_turn": ("pure", "over the turns' lazy markers: the first turn with a live atom (transcript)"),
     "_follower_floor": ("sig", "floor", "the floor the pusher last used, read by a build outside its cycle (the pusher's decision is the component); the tree's cut (transcript) when that floor was an older tree's cut, and then the pusher's cached build is dropped (2026-10-23)"),
     "_cursors_before": ("pure", "over the earlier turns' scalars and the note lists (transcript, states, note)"),
+    "_rust_shadow": ("out", "hands the rows the loop made to the Rust side, where that is on: compared over there, never read back"),
     "_uniq_event_uuids": ("pure", "over the built list: a key on a repeated uuid"),
     "_key_counts": ("pure", "over the sealed prefix: the uuid pass's seen map, kept in the fold entry"),
     "_claude_account_label": ("sig", "acct"),

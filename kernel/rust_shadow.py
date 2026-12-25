@@ -11,6 +11,8 @@ together: the first difference ends the serving until the setting is written aga
 Off (no file, or another word) nothing here runs but one stat a second. On, the feed's thread pays for the recording and one
 JSON dump per derived part; the process runs at the lowest priority, one part at a time, behind a short queue that drops the oldest."""
 import collections
+import hashlib
+import itertools
 import json
 import os
 import queue
@@ -29,6 +31,10 @@ SINCE_S = 5.0
 SERVE_S = 0.25
 CHECK = 16
 LANE_S = 1.0
+ROWS_S, ROWS_MOST, ROWS_BYTES = 1.0, 400, 2 << 20
+WHILE_SERVING = 10          # so many times rarer are lanes and rows compared while parts are served, by the same process
+# what the kernel adds to a chat row from the disk or from its backend: no part of what the other side makes
+ROW_EXTRAS = frozenset(("spacePaths", "pathLinks", "pathPreview", "pathPreviewWhy", "pathPins", "taskOutputs", "pending", "qid", "qids"))
 UNSETTLED = ("unsettled",)          # in a key, for a file read before its identity was taken: it matches nothing, so the next build derives again
 # the kernel's helpers whose answers the port reads from the snapshot: name -> (its key there, where its session id stands:
 # an argument's index, "path" for a transcript path, "row" for a session row). tools/rust-spike/dump_world.py has the same table.
@@ -53,11 +59,11 @@ class _Wait:
         self.done, self.answer = threading.Event(), None
 
 
-class _Lane:
-    """A timeline lane's part as Python derived it."""
+class _Made:
+    """A timeline lane's part, or a chat's rows, as Python made them."""
 
-    def __init__(self, want):
-        self.want = want
+    def __init__(self, kind, want):
+        self.kind, self.want = kind, want
 
 
 class Shadow:
@@ -72,16 +78,17 @@ class Shadow:
         self.n = collections.Counter()
         self.reasons = collections.Counter()
         self.ms = [0.0, 0.0]
-        self.lane_ms = 0.0
+        self.made_ms = collections.Counter()
         self.held = 0
-        self.seq = 0
+        self.ids = itertools.count(1)                       # a question's number is taken once: several threads ask
+        self.looking = threading.Lock()
         self.mode = ""                                      # the setting's word while it holds
         self.shared = (None, "")                            # a build's context, and the line of what its questions share
         self.warm = set()                                   # the sessions this process has made right once
         self.distrust = False                               # a difference was found: no more is served
         self.given = set()                                  # the sessions whose kept part may be a served one
         self.busy = False
-        self.laned = -9.0                                   # when a timeline lane was last asked about
+        self.laned = self.rowed = -9.0                      # when a timeline lane, and a chat's rows, were last asked about
         self.turn = 0
         self.waited = [0, 0.0, 0.0]                         # the parts served, the time waited for them, the longest
         self.ask = True                                     # hand over only what this process's memory has, and compare the part that
@@ -93,8 +100,17 @@ class Shadow:
 
     def enabled(self):
         """Read at most once a second; a flip installs or removes the recorders."""
-        if time.monotonic() - self.looked < 1.0:
-            return self.on
+        if time.monotonic() - self.looked < 1.0 or not self.looking.acquire(blocking=False):
+            return self.on                                  # looked at a moment ago, or being looked at by another thread
+        try:
+            self.look()
+        except Exception as e:                              # noqa: BLE001 - a build asks this: it never fails for it
+            self.reasons["not turned on or off: %s" % type(e).__name__] += 1
+        finally:
+            self.looking.release()
+        return self.on
+
+    def look(self):
         self.looked = time.monotonic()
         if self.stopped and self.on:
             self.uninstall()
@@ -122,7 +138,6 @@ class Shadow:
             self.mode = word if want else ""
             if want and not self.on:
                 self.install()
-        return self.on
 
     def install(self):
         km, jd, tl = self.km, self.jd, self.tl
@@ -168,9 +183,15 @@ class Shadow:
                 return r
             return call
         patch(km, "_captions", caps)
-        self.on, self.busy, self.q = True, False, queue.Queue(QUEUE)
+        self.busy, self.q = False, queue.Queue(QUEUE)
         self.warm.clear()
-        threading.Thread(target=self.loop, args=(self.q,), daemon=True, name="rust-shadow").start()
+        try:
+            threading.Thread(target=self.loop, args=(self.q,), daemon=True, name="rust-shadow").start()
+        except Exception:
+            self.uninstall()                                # the recorders go with it, and the setting is tried again
+            self.key = ()
+            raise
+        self.on = True
 
     def uninstall(self):
         self.on = False
@@ -222,10 +243,10 @@ class Shadow:
                 return None                                 # Python makes it, and the offer that follows counts why
             for k in ("want", "moved"):
                 msg.pop(k)
-            self.seq += 1
-            msg.update(id=self.seq, want=None, ask=True, serve=True, turns=msg["turns"][-2:], turnCount=len(msg["turns"]))
+            n = next(self.ids)
+            msg.update(id=n, want=None, ask=True, serve=True)
             box = _Wait()
-            self.q.put_nowait((self.seq, rec.sid, self.share(ctx), json.dumps(msg, default=_plain), box))
+            self.q.put_nowait((n, rec.sid, self.share(ctx), json.dumps(msg, default=_plain), box))
         except Exception as e:                              # noqa: BLE001 - counted, never the feed's problem
             self.reasons["unserved: %s" % type(e).__name__] += 1
             return None
@@ -235,7 +256,7 @@ class Shadow:
             return None
         a = box.answer or {}
         if a.get("tree") == "diff":
-            self.doubt(rec.sid, a)
+            self.apart(rec.sid, a)
         part = a.get("part") if a.get("entry") == "given" and a.get("tree") == "same" else None
         # a refused login is marked by Python's derivation (_login_refusal_label): the one thing it writes
         if part is None or (a.get("refusedLogin") and km._login_refusal_label(ctx["live_map"].get(rec.sid), {"authErr": True})):
@@ -255,6 +276,12 @@ class Shadow:
         root = str(km._subagents_dir(path))
         return a["head"], {"trees": {root: trees.get(root, UNSETTLED)} if looked.get("folder") else {},
                       "agents": {(path, x): agents.get((path, x), UNSETTLED) for x in looked.get("agents") or ()}, "bg": {}}, part
+
+    def apart(self, sid, a):
+        """The two trees differ: what is made over them says nothing about how it is made. This session is Python's until its trees agree.
+        One way there is no fault of the parser's: a tree restored from a checkpoint keeps the end an idle span had when that was written."""
+        self.warm.discard(sid)
+        self.log(sid, {"tree": "diff"}, str(a.get("why") or ""))
 
     def doubt(self, sid, a):
         """The two sides differ: write it down, serve no more, and let go of what was served, for Python to make again."""
@@ -284,8 +311,8 @@ class Shadow:
             self.n["skipped"] += 1
             self.reasons["skipped: " + msg] += 1
             return
-        self.seq += 1
-        msg["id"] = self.seq
+        n = msg["id"] = next(self.ids)
+        msg["turns"] = outline(ctx["ps"])                   # each of them, to name the first that differs
         shared = self.share(ctx)
         looked = {"folder": bool(sub_reads["trees"]), "agents": sorted({x for _, x in sub_reads["agents"]})} if sub_reads is not None else None
         want = (msg["want"], json.loads(json.dumps(msg.pop("moved"))), looked)
@@ -294,7 +321,7 @@ class Shadow:
         line = json.dumps(msg, default=_plain)
         while True:
             try:
-                return self.q.put_nowait((self.seq, rec.sid, shared, line, want))
+                return self.q.put_nowait((n, rec.sid, shared, line, want))
             except queue.Full:
                 try:
                     self.q.get_nowait()
@@ -316,13 +343,17 @@ class Shadow:
             return line                                     # not read back: two threads may build at once
         return self.shared[1]
 
-    def tree(self, sid, path, ps, ent):
-        """What says which tree `ps` is: the files its parse `ent` (jd.parse_entry_for_leaf) was read from, and the live messages over it.
-        Or a word for why it cannot be asked about."""
+    def tree(self, sid, path, ps):
+        """What says which tree `ps` is: the files its parse was read from and the clock it was made by, its turns' digest, and the live
+        messages over it. Or a word for why it cannot be asked about."""
         km, jd = self.km, self.jd
-        if ps is None or ent is None or len(ent) < 5 or not isinstance(ent[0], (tuple, list)):
+        if ps is None or not path:
             return "no parse"
-        merged = ps is not ent[1]                           # live messages merged ahead of the disk: this side has no such tree
+        parsed = ps.get("_of") or ps                        # the parse itself, and its own entry: a newer one is of other files
+        ent = jd._parse_entry(sid, session=parsed)
+        if ent is None or len(ent) < 5 or not isinstance(ent[0], (tuple, list)) or ent[2] != path or "_parsedAt" not in parsed:
+            return "a parse no longer held"
+        merged = ps is not parsed
         (fileset, cut), sdk = ent[0], ent[3]
         states = str(jd.STATE / "states" / (sid + ".jsonl"))
         files = jd._judge_candidates(sid, [path])
@@ -337,35 +368,76 @@ class Shadow:
             return shown
         if merged:
             self.n["live"] += 1
-        turns = [[t["id"], t["t"], t["end"], t["ended"], len(t["atoms"])] for t in ps["turns"]]
-        # the clock the tree was parsed at: it shows only as the end of an idle span still open then, and that end is the latest of all
-        now = max((t.get("end") or 0 for t in ent[1].get("turns") or ()), default=0) or None
-        return {"sid": sid, "leaf": path, "files": files, "sdk": bool(sdk), "cut": cut or None, "now": now, "states": states,
-               "postal": str(jd.MESSAGES), "seen": rows, "turns": turns, "shown": shown, "case": None, "want": None}
+        if "_digest" not in parsed:                         # once for a parse, on it
+            parsed["_digest"] = hashlib.sha1(json.dumps(outline(parsed)).encode()).hexdigest()
+        return {"sid": sid, "leaf": path, "files": files, "sdk": bool(sdk), "cut": cut or None, "now": parsed["_parsedAt"], "states": states, "digest": parsed["_digest"],
+               "postal": str(jd.MESSAGES), "seen": rows, "turns": None, "shown": shown, "case": None, "want": None}
 
     def lane(self, sid, path, ps, value, prompts, live, branch, since):
         """A timeline lane's segment part (_lane_segments) as Python derived it, for the other side to make too: compared, never served.
         One a second at most: a long lane is long to write down."""
-        if not self.enabled() or time.monotonic() - self.laned < LANE_S:
+        if not self.enabled() or not self.turn_for(sid, self.laned, LANE_S):
             return
         self.laned = time.monotonic()
         try:
             km, jd = self.km, self.jd
-            msg = self.tree(sid, str(path or ""), ps, jd.parse_entry_for_leaf(str(path)) if path else None)
+            msg = self.tree(sid, str(path or ""), ps)
             if isinstance(msg, str):
                 self.n["lane skipped"] += 1
                 self.reasons["lane skipped: " + msg] += 1
                 return
             bars, ends, last_t, compactions, cap_marks, other = value[:6]
             want = json.dumps([bars, [[k, v] for k, v in ends.items()], last_t, compactions, list(cap_marks), [list(m) for m in other], prompts], default=str)
-            self.seq += 1
-            msg.update(id=self.seq, want=None, ask=True, own=self.files(since),
+            n = next(self.ids)
+            msg.update(id=n, want=None, ask=True, own=self.files(since),
                        lane={"live": bool(live), "branch": branch, "naps": [list(x) for x in km._downtime], "state": str(jd.STATE)})
-            self.q.put_nowait((self.seq, sid, None, json.dumps(msg, default=_plain), _Lane(want)))
+            self.q.put_nowait((n, sid, None, json.dumps(msg, default=_plain), _Made("lane", want)))
         except queue.Full:
             self.n["lane dropped"] += 1
         except Exception as e:                              # noqa: BLE001 - counted, never the timeline's problem
             self.reasons["lane unsent: %s" % type(e).__name__] += 1
+
+    def turn_for(self, sid, last, every):
+        """Whether it is time to compare a lane or a chat's rows. While parts are served the same process has those to make: rarely then, only
+        of a session it holds already, and not while it has a question."""
+        now = time.monotonic()
+        if self.mode != "serve":
+            return now - last >= every
+        return now - last >= every * WHILE_SERVING and sid in self.warm and not self.busy and self.q.empty()
+
+    def rows(self, sid, path, ps, events, first, starts, page, span, start, end, notes, narration):
+        """The rows build_session's loop made of turns `span` (from, the page's end, past what a late result fills), before anything is
+        stamped on the whole list: events[first:], for the other side to make too. Compared, never served; one tab a second at most,
+        and no list past ROWS_MOST rows or ROWS_BYTES."""
+        if not self.enabled() or not self.turn_for(sid, self.rowed, ROWS_S):
+            return
+        made = events[first:]
+        if len(made) > ROWS_MOST or weight(made) > ROWS_BYTES:
+            self.n["rows long"] += 1
+            return
+        self.rowed = time.monotonic()
+        try:
+            msg = self.tree(sid, str(path or ""), ps)
+            if isinstance(msg, str):
+                self.n["rows skipped"] += 1
+                self.reasons["rows skipped: " + msg] += 1
+                return
+            lo, hi, ext = span
+            want = json.dumps({"events": [{k: v for k, v in e.items() if k not in ROW_EXTRAS} for e in made], "starts": [starts[i] - first for i in sorted(starts)],
+                               "page": page - first if page is not None else None, "last_t": end[1], "last_model": end[2], "cursors": list(end[0])}, default=str)
+            before = next((e for e in reversed(events[:first]) if e.get("kind") != "thinking"), None)
+            uuids = {a.get("uuid") for t in ps["turns"][lo:ext] for a in t["atoms"]} if narration else ()
+            n = next(self.ids)
+            msg.update(id=n, want=None, ask=True,
+                       rows={"lo": lo, "hi": hi, "ext": ext, "cursors": list(start[0]), "last_t": start[1], "last_model": start[2],
+                             "notes": dict(zip(("orphans", "recoveries", "gaveups", "gestures", "efforts"), notes)),
+                             "afterInterrupt": bool((before or {}).get("interruptMarker")), "openSkill": any(e.get("kind") == "tool" and e.get("name") == "Skill" and not e.get("skillMd") for e in events[:first]),
+                             "narration": {u: sorted(narration[u]) for u in uuids if u in narration}})
+            self.q.put_nowait((n, sid, None, json.dumps(msg, default=_plain), _Made("rows", want)))
+        except queue.Full:
+            self.n["rows dropped"] += 1
+        except Exception as e:                              # noqa: BLE001 - counted, never the chat's problem
+            self.reasons["rows unsent: %s" % type(e).__name__] += 1
 
     def files(self, since):
         """Where the files behind the stores, captions, names and flags are, and since when a change to one means another version."""
@@ -383,11 +455,10 @@ class Shadow:
         if (entry or {}).get("faults"):
             return "a faulted derivation"
         sid, ps, path = rec.sid, ctx["ps"], str(s.get("path") or "")
-        ent = jd.parse_entry_for_leaf(path) if path else None
         if self.ask and not ctx["store_as_filed"]:
             return "a store shown otherwise than its file has it"
         peers = {}
-        msg = self.tree(sid, path, ps, ent)
+        msg = self.tree(sid, path, ps)
         if isinstance(msg, str):
             return msg
         for p, st in rec.peers.items():
@@ -463,8 +534,8 @@ class Shadow:
                         break                               # the setting changed meanwhile: nobody asks any more
                     if isinstance(want, _Wait):
                         want.answer = a
-                    elif isinstance(want, _Lane):
-                        self.take_lane(sid, a, want.want)
+                    elif isinstance(want, _Made):
+                        self.take_made(sid, a, want.kind, want.want)
                     else:
                         self.take(sid, a, want)
                     fails = 0
@@ -486,18 +557,19 @@ class Shadow:
             if proc is not None:
                 proc.kill(); proc.wait()
 
-    def take_lane(self, sid, a, want):
+    def take_made(self, sid, a, kind, want):
         verdict, why = a.get("entry"), str(a.get("why") or "")
         if a.get("tree") == "diff":
-            verdict = "diff"
-        elif verdict == "given":
+            self.n[kind + " tree apart"] += 1
+            return self.apart(sid, a)
+        if verdict == "given":
             verdict = "same" if a["part"] == want else "diff"
             if verdict == "diff":
-                why = differ(json.loads(want), json.loads(a["part"]), "lane") or "lane: the text alone"
-        self.n["lane %s" % verdict] += 1
-        self.lane_ms += (a.get("ms") or [0, 0])[1]
+                why = differ(json.loads(want), json.loads(a["part"]), kind) or kind + ": the text alone"
+        self.n["%s %s" % (kind, verdict)] += 1
+        self.made_ms[kind] += (a.get("ms") or [0, 0])[1]
         if verdict in ("diff", "refused"):
-            self.log(sid, {"lane": verdict}, why)
+            self.log(sid, {kind: verdict}, why)
 
     def take(self, sid, a, want=None):
         self.n["answered"] += 1
@@ -517,7 +589,9 @@ class Shadow:
             self.n["%s %s" % (key, verdict)] += 1
         self.ms[0] += (a.get("ms") or [0, 0])[0]; self.ms[1] += (a.get("ms") or [0, 0])[1]
         self.held = a.get("held") or 0
-        if any(a.get(p) == "diff" for p in ("tree", "entry")):
+        if a.get("tree") == "diff":
+            self.apart(sid, a)
+        elif a.get("entry") == "diff":
             self.doubt(sid, a)
         elif any(v in ("diff", "refused") for v in [*(a[p] for p in parts), *helped.values()]):
             self.log(sid, {**{p: a[p] for p in parts}, **{k: v for k, v in helped.items() if v != "same"}}, str(a.get("why") or ""))
@@ -538,7 +612,7 @@ class Shadow:
     def report(self):
         n, all_s, worst = self.waited
         return {"on": self.on, "mode": self.mode, "serveMs": [round(all_s / n * 1e3, 1), round(worst * 1e3, 1)] if n else None, "why": self.why, "queued": self.q.qsize(), "parseMs": round(self.ms[0], 1), "deriveMs": round(self.ms[1], 1),
-                "laneMs": round(self.lane_ms, 1), "heldBytes": self.held, "counts": dict(self.n), "reasons": dict(self.reasons.most_common(12))}
+                "laneMs": round(self.made_ms["lane"], 1), "rowsMs": round(self.made_ms["rows"], 1), "heldBytes": self.held, "counts": dict(self.n), "reasons": dict(self.reasons.most_common(12))}
 
 
 def differ(a, b, at):
@@ -573,6 +647,22 @@ def generic(why):
 
 
 _TURN = {"id", "trigger", "t", "end", "ended", "atoms", "placedEchoes", "echoTurn"}
+
+
+def weight(rows):
+    """About how many bytes the rows are, by their texts: a screenshot stands in its row whole."""
+    n = 0
+    for row in rows:
+        for v in row.values():
+            if isinstance(v, str):
+                n += len(v)
+            elif isinstance(v, list):
+                n += sum(len(x) if isinstance(x, str) else sum(len(y) for y in x.values() if isinstance(y, str)) if isinstance(x, dict) else 0 for x in v)
+    return n
+
+
+def outline(tree):
+    return [[t["id"], t["t"], t["end"], t["ended"], len(t["atoms"])] for t in tree["turns"]]
 
 
 def overlay(disk, shown):
