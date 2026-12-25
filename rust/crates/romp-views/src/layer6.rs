@@ -281,6 +281,10 @@ fn py_str(v: &J) -> String {
 pub struct Build<'a> {
     pub snap: &'a Snapshot,
     pub(crate) trees: HashMap<&'a str, &'a Tree>,
+    /// The session's last turn as its transcript has it, where its tree has live messages over that. kernel._provisional_card,
+    /// _blocked_placeholder and _awaiting_card parse the file for themselves: a prompt that is not in it yet has no card of its own. None: the
+    /// tree is the transcript's.
+    pub on_disk: Option<&'a Tree>,
     pub names: Names,
     pub(crate) world: PeerWorld,
     pub(crate) now: Num,
@@ -355,6 +359,7 @@ impl<'a> Build<'a> {
         Build {
             snap,
             trees: trees.into_iter().collect(),
+            on_disk: None,
             names: Names::from_snapshot(snap),
             world: PeerWorld::default(),
             now: snap.now(),
@@ -409,6 +414,11 @@ impl<'a> Build<'a> {
             }
         }
         out
+    }
+
+    /// A tree whose last turn is the transcript's own, for the cards that parse the file themselves and read no other turn.
+    fn last_on_disk(&self, fsid: &str) -> Option<&'a Tree> {
+        self.on_disk.or_else(|| self.trees.get(fsid).copied())
     }
 
     fn ctx(&self) -> Ctx<'_> {
@@ -1791,7 +1801,7 @@ impl<'a, 'b> Derive<'a, 'b> {
                         name: self.name.clone(),
                         color: self.color.clone(),
                         live,
-                        tree: b.trees.get(fsid).copied(),
+                        tree: b.last_on_disk(fsid),
                         store: Some(store),
                         captions: self.rec.facts.captions.as_ref().and_then(Option::as_deref),
                         cleared: &b.cleared,
@@ -1838,7 +1848,7 @@ impl<'a, 'b> Derive<'a, 'b> {
         let b = self.b;
         let mut text: Out = Out::Null;
         let (mut t, mut age_t) = (b.now.to_json(), Out::Null);
-        let turns: &[Turn] = b.trees.get(self.fsid).map_or(&[], |t| t.turns.as_deref().unwrap_or_default());
+        let turns: &[Turn] = b.last_on_disk(self.fsid).map_or(&[], |t| t.turns.as_deref().unwrap_or_default());
         if let Some(lt) = turns.last() {
             let segs = layer2::segments(lt)?;
             if let Some(held) = segs.last() {
@@ -1928,7 +1938,7 @@ impl<'a, 'b> Derive<'a, 'b> {
         }
         let b = self.b;
         let (mut t, mut age_t) = (b.now.to_json(), Out::Null);
-        if let Some(lt) = b.trees.get(self.fsid).and_then(|t| t.turns.as_deref()).and_then(<[Turn]>::last)
+        if let Some(lt) = b.last_on_disk(self.fsid).and_then(|t| t.turns.as_deref()).and_then(<[Turn]>::last)
             && let Some(lt_t) = lt.t
         {
             t = lt_t.to_json();

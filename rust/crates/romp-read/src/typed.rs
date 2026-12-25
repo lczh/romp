@@ -37,11 +37,13 @@ fn atom(a: &Atom) -> Result<t::Atom, String> {
     let mut a: t::Atom = serde_json::from_slice(dumps(&Value::Object(a.rec.clone())).as_bytes()).map_err(|e| e.to_string())?;
     t::validate_atom(&a)?;
     if a.mids.is_none()
+        && a.tool_labels.is_none()
         && let Some((_, Value::Object(m))) = rec.iter().find(|(k, _)| k == "message")
         && let Some((_, c)) = m.iter().find(|(k, _)| k == "content")
     {
         // the parser notes the mail of an atom it cuts down; any other (one absorbed into a turn, salvaged, live) still has its words
         a.mids = Some(romp_events::text::mids(c)).filter(|m| !m.is_empty());
+        a.tool_labels = Some(romp_events::text::tool_labels(c)).filter(|t| !t.is_empty());
     }
     lean!(a, t::Atom);
     if let Some(Some(m)) = &mut a.message {
@@ -62,6 +64,15 @@ impl Held {
         self.id == now.id && self.times == (now.t, now.end, now.ended) && self.trigger == now.trigger && self.placed.0 == now.placed && self.placed.1 == now.echo && self.atoms.len() == now.atoms.len()
             && self.atoms.iter().zip(&now.atoms).all(|(a, b)| Rc::ptr_eq(a, b))
     }
+}
+
+/// The last turn alone, as a tree of its own.
+pub fn last_turn(of: &Tree) -> Result<t::Tree, String> {
+    let mut one = Typed::default();
+    let turns = of.turns.last().cloned().into_iter().collect();
+    one.bring(&Tree { turns, rompuuid: of.rompuuid.clone(), name: of.name.clone(), dir: of.dir.clone(), color: of.color.clone(), leaf_fsid: of.leaf_fsid.clone(),
+                      landed: Vec::new(), skill_loads: of.skill_loads.clone() })?;
+    Ok(one.tree)
 }
 
 impl Typed {

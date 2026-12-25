@@ -26,13 +26,9 @@ fn dict(v: &Value) -> Result<&Value, String> {
     if matches!(v, Value::Object(_)) { Ok(v) } else { Err("no dict where one is read".into()) }
 }
 
-/// The dicts of `v or []`. A text or a dict yields texts, which have no `get`.
-fn dicts(v: &Value) -> Result<&[Value], String> {
-    match v {
-        Value::Array(a) if a.iter().all(|x| matches!(x, Value::Object(_))) => Ok(a),
-        v if !truthy(v) => Ok(&[]),
-        _ => Err("no list of dicts where one is read".into()),
-    }
+/// kernel._dicts_of: the objects of a list, none of anything else.
+fn dicts(v: &Value) -> Vec<&Value> {
+    list(v).iter().filter(|x| matches!(x, Value::Object(_))).collect()
 }
 
 /// `str(v)`
@@ -122,8 +118,7 @@ fn send_tool(name: &str) -> bool {
 /// kernel._edit_diff
 fn edit_diff(inp: &Value) -> Result<String, String> {
     let edits = get(inp, "edits");
-    let one = std::slice::from_ref(inp);
-    let edits = if truthy(edits) { dicts(edits)? } else if at(inp, "old_string").is_some() { one } else { &[] };
+        let edits = if truthy(edits) { dicts(edits) } else if at(inp, "old_string").is_some() { vec![inp] } else { vec![] };
     let mut lines = Vec::new();
     for e in edits {
         for (k, sign) in [("old_string", "- "), ("new_string", "+ ")] {
@@ -142,23 +137,24 @@ fn ask_answer(inp: &Value) -> Result<Value, String> {
         Ok(obj(vec![("question", Value::Str(str_or(get(q, "question"))?)),
                     ("header", if truthy(header) { Value::Str(py_str(header)?) } else { Value::Null }),
                     ("multiSelect", Value::Bool(truthy(get(q, "multiSelect")))),
-                    ("options", Value::Array(dicts(get(q, "options"))?.iter().map(option).collect::<Result<_, String>>()?)),
+                    ("options", Value::Array(dicts(get(q, "options")).into_iter().map(option).collect::<Result<_, String>>()?)),
                     ("chosen", Value::Array(vec![]))]))
     };
-    Ok(Value::Array(dicts(get(inp, "questions"))?.iter().map(question).collect::<Result<_, String>>()?))
+    Ok(Value::Array(dicts(get(inp, "questions")).into_iter().map(question).collect::<Result<_, String>>()?))
 }
 
 /// The row build_session appends for a tool_use block (`{"kind": "tool", …}`, its diff and its `askAnswer` with it), before any result.
 /// `uuid` is the record's, `ts` its time as written (None: null).
 pub fn tool_row(block: &Value, uuid: &Value, ts: Option<&str>) -> Result<Value, String> {
     let (none, input) = (Value::Object(vec![]), get(dict(block)?, "input"));
-    let inp = if truthy(input) { dict(input)? } else { &none };
+    let given = if truthy(input) { input } else { &none };
+    let inp = if matches!(given, Value::Object(_)) { given } else { &none }; // a refused call's input can be anything
     let id = get(block, "id");
     if matches!(id, Value::Array(_) | Value::Object(_)) {
         return Err("an id that is no key".into()); // by_tool[id]
     }
     let name = text_or(get(block, "name"))?;
-    let mut json = dumps(inp); // ASCII: a byte is a code point
+    let mut json = dumps(given); // ASCII: a byte is a code point
     if !send_tool(name) {
         json.truncate(4000);
     }
@@ -332,7 +328,7 @@ pub fn ask_fill_chosen(rows: &mut Value, output: &str) -> Result<(), String> {
         if ans.is_empty() {
             continue;
         }
-        let labels = dicts(get(blk, "options"))?.iter().map(|o| str_or(get(o, "label"))).collect::<Result<Vec<_>, _>>()?;
+        let labels = dicts(get(blk, "options")).iter().map(|o| str_or(get(o, "label"))).collect::<Result<Vec<_>, _>>()?;
         let label = |t: &str| labels.iter().any(|l| l == t);
         let mut chosen = vec![s(ans)];
         if truthy(get(blk, "multiSelect")) && !label(ans) {

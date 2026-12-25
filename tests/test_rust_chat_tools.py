@@ -249,15 +249,16 @@ class Tools(Case):
             cases.append([{"type": "tool_use", "id": "t", "name": name, "input": inp}, "u", STAMPS[0]])
 
         def meet(ev, b, _uuid, _ts):
-            for k, on in (("diff", ev["diff"]), ("null written None", "- None" in ev["diff"].split("\n")), ("edits", "edits" in (b.get("input") or {}) and ev["diff"]),
+            inp = b.get("input") if isinstance(b.get("input"), dict) else {}
+            for k, on in (("not an object", bool(b.get("input")) and not inp), ("a list that is none", any(inp.get(k) and not isinstance(inp[k], list) for k in ("edits", "questions"))), ("diff", ev["diff"]), ("null written None", "- None" in ev["diff"].split("\n")), ("edits", "edits" in inp and ev["diff"]),
                           ("cut", len(ev["input"]) == 4000), ("whole", len(ev["input"]) > 4000), ("desc cut", len(ev["desc"]) == 200),
                           ("no name", "name" not in b), ("null name", "name" in b and b["name"] is None), ("no input", ev["input"] == "{}"),
-                          ("a number's file", isinstance(ev["file"], (int, float))), ("path", ev["file"] and not b["input"].get("file_path")),
+                          ("a number's file", isinstance(ev["file"], (int, float))), ("path", ev["file"] and not inp.get("file_path")),
                           ("ask", ev.get("askAnswer")), ("no questions", ev.get("askAnswer") == []),
                           ("options", any(q["options"] for q in ev.get("askAnswer") or ())), ("no header", any(q["header"] is None for q in ev.get("askAnswer") or ()))):
                 self.met[k] += bool(on)
         self.run_all("tool_row", cases, lambda b, uuid, ts: K.ns["tool_row"](b, {"uuid": uuid}, ts), ["tool_row", "_edit_diff"], meet, (
-            "diff", "null written None", "edits", "cut", "whole", "desc cut", "no name", "null name", "no input", "a number's file", "path", "ask", "no questions",
+            "not an object", "a list that is none", "diff", "null written None", "edits", "cut", "whole", "desc cut", "no name", "null name", "no input", "a number's file", "path", "ask", "no questions",
             "options", "no header"))
 
     def test_patch_rows(self):

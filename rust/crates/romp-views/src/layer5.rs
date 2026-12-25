@@ -565,7 +565,8 @@ impl<'a> PromptIndex<'a> {
         let recs = self.recs.get_or_init(|| {
             let mut recs = HashMap::default();
             for turn in self.tree.and_then(|t| t.turns.as_deref()).unwrap_or_default() {
-                for a in turn.atoms.iter().flatten() {
+                // the kernel looks in its parse of the file, which no message still on its way is in
+                for a in turn.atoms.iter().flatten().filter(|a| a.live.is_none()) {
                     if let Some(u) = a.uuid().filter(|u| !u.is_empty()) {
                         recs.entry(u).or_insert(a);
                     }
@@ -636,7 +637,7 @@ pub fn pure_delegation_top(ns: &Ns<'_>, top: &str, dictated: &mut dyn FnMut(&str
 
 /// The trigger lookup every predicate shares: the first atom whose uuid equals the segment's trigger (None matches an
 /// atom without one), else the first atom.
-fn seg_trig<'a>(seg: &Segment<'a>) -> Option<&'a Atom> {
+pub fn seg_trig<'a>(seg: &Segment<'a>) -> Option<&'a Atom> {
     seg.atoms.iter().copied().find(|a| a.uuid() == seg.trigger).or_else(|| seg.atoms.first().copied())
 }
 
@@ -1364,6 +1365,17 @@ mod tests {
 
     fn atom(json: &str) -> Atom {
         serde_json::from_str(json).unwrap()
+    }
+
+    #[test]
+    fn a_prompt_still_on_its_way_is_not_in_the_transcript() {
+        let of = |live: &str| {
+            let atom = format!(r#"{{"type": "user", "uuid": "u1", "t": 5, "author": "human", "message": {{"role": "user", "content": [{{"type": "text", "text": "do it"}}]}}{live}}}"#);
+            serde_json::from_str::<Tree>(&format!(r#"{{"turns": [{{"id": "s:5:h", "t": 5, "end": 6, "ended": true, "atoms": [{atom}]}}]}}"#)).unwrap()
+        };
+        let (landed, coming) = (of(""), of(r#", "_live": true"#));
+        assert_eq!(dictated_prompt_uuid(&PromptIndex::new(Some(&landed)), true, Some("u1")), Some(true));
+        assert_eq!(dictated_prompt_uuid(&PromptIndex::new(Some(&coming)), true, Some("u1")), None);
     }
 
     #[test]

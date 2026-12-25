@@ -232,6 +232,7 @@ impl Atom {
         let Value::Object(o) = v else { return Err(Refused("an atom is not an object")) };
         let mut o: Rec = o.iter().filter(|(k, _)| k != "_seq").cloned().collect();
         o.push(("_seq".into(), Value::Int(0)));
+        o.push(("_live".into(), Value::Bool(true)));
         Atom::new(Value::Object(o))
     }
 

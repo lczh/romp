@@ -31,6 +31,7 @@ SINCE_S = 5.0
 SERVE_S = 0.25
 CHECK = 16
 LANE_S = 1.0
+UNITS_S = 1.0
 ROWS_S, ROWS_MOST, ROWS_BYTES = 1.0, 400, 2 << 20
 WHILE_SERVING = 10          # so many times rarer are lanes and rows compared while parts are served, by the same process
 # what the kernel adds to a chat row from the disk or from its backend: no part of what the other side makes
@@ -88,7 +89,7 @@ class Shadow:
         self.distrust = False                               # a difference was found: no more is served
         self.given = set()                                  # the sessions whose kept part may be a served one
         self.busy = False
-        self.laned = self.rowed = -9.0                      # when a timeline lane, and a chat's rows, were last asked about
+        self.laned = self.rowed = self.cut = -9.0           # when a timeline lane, a chat's rows and a judge's units were last asked about
         self.turn = 0
         self.waited = [0, 0.0, 0.0]                         # the parts served, the time waited for them, the longest
         self.ask = True                                     # hand over only what this process's memory has, and compare the part that
@@ -183,6 +184,14 @@ class Shadow:
                 return r
             return call
         patch(km, "_captions", caps)
+
+        def units(real):
+            def call(session, store=None, floor=jd._UNSET_FLOOR, lazy_text=False):
+                got = real(session, store, floor=floor, lazy_text=lazy_text)
+                self.units(session, store, floor, lazy_text, got)
+                return got
+            return call
+        patch(jd, "plan_units", units)
         self.busy, self.q = False, queue.Queue(QUEUE)
         self.warm.clear()
         try:
@@ -347,12 +356,13 @@ class Shadow:
         """What says which tree `ps` is: the files its parse was read from and the clock it was made by, its turns' digest, and the live
         messages over it. Or a word for why it cannot be asked about."""
         km, jd = self.km, self.jd
-        if ps is None or not path:
+        if ps is None:
             return "no parse"
         parsed = ps.get("_of") or ps                        # the parse itself, and its own entry: a newer one is of other files
         ent = jd._parse_entry(sid, session=parsed)
-        if ent is None or len(ent) < 5 or not isinstance(ent[0], (tuple, list)) or ent[2] != path or "_parsedAt" not in parsed:
+        if ent is None or len(ent) < 5 or not isinstance(ent[0], (tuple, list)) or path not in (None, ent[2]) or "_parsedAt" not in parsed:
             return "a parse no longer held"
+        path = ent[2]
         merged = ps is not parsed
         (fileset, cut), sdk = ent[0], ent[3]
         states = str(jd.STATE / "states" / (sid + ".jsonl"))
@@ -438,6 +448,34 @@ class Shadow:
             self.n["rows dropped"] += 1
         except Exception as e:                              # noqa: BLE001 - counted, never the chat's problem
             self.reasons["rows unsent: %s" % type(e).__name__] += 1
+
+    def units(self, session, store, floor, lazy, got):
+        """The units jd.plan_units cut a session into for a judge, for the other side to cut too: compared, never used. The judge's store is
+        its own, changed as its pass goes, so what is read of it goes along."""
+        sid = session.get("rompUuid")
+        if not sid or not self.enabled() or not self.turn_for(sid, self.cut, UNITS_S):
+            return
+        self.cut = time.monotonic()
+        try:
+            jd = self.jd
+            msg = self.tree(str(sid), None, session)
+            if isinstance(msg, str):
+                self.n["units skipped"] += 1
+                self.reasons["units skipped: " + msg] += 1
+                return
+            held = None
+            if store is not None:
+                off, nodes = jd._view_cleared(), store.get("nodes") or {}
+                held = {"placements": store.get("placements"), "seams": store.get("seams"),
+                        "nodes": {k: {"cleared": bool(v.get("cleared")) or k in off, "parentId": v.get("parentId")} for k, v in nodes.items() if v is not None}}
+            epoch = jd.episode_floor(str(sid)) or 0
+            n = next(self.ids)
+            msg.update(id=n, want=None, ask=True, units={"store": held, "floor": epoch if floor is jd._UNSET_FLOOR else floor or 0, "epoch": epoch, "lazy": bool(lazy)})
+            self.q.put_nowait((n, str(sid), None, json.dumps(msg, default=_plain), _Made("units", json.dumps(got))))
+        except queue.Full:
+            self.n["units dropped"] += 1
+        except Exception as e:                              # noqa: BLE001 - counted, never the judge's problem
+            self.reasons["units unsent: %s" % type(e).__name__] += 1
 
     def files(self, since):
         """Where the files behind the stores, captions, names and flags are, and since when a change to one means another version."""
@@ -612,7 +650,7 @@ class Shadow:
     def report(self):
         n, all_s, worst = self.waited
         return {"on": self.on, "mode": self.mode, "serveMs": [round(all_s / n * 1e3, 1), round(worst * 1e3, 1)] if n else None, "why": self.why, "queued": self.q.qsize(), "parseMs": round(self.ms[0], 1), "deriveMs": round(self.ms[1], 1),
-                "laneMs": round(self.made_ms["lane"], 1), "rowsMs": round(self.made_ms["rows"], 1), "heldBytes": self.held, "counts": dict(self.n), "reasons": dict(self.reasons.most_common(12))}
+                "laneMs": round(self.made_ms["lane"], 1), "rowsMs": round(self.made_ms["rows"], 1), "unitsMs": round(self.made_ms["units"], 1), "heldBytes": self.held, "counts": dict(self.n), "reasons": dict(self.reasons.most_common(12))}
 
 
 def differ(a, b, at):
