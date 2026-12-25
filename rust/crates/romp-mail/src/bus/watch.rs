@@ -175,53 +175,77 @@ impl Bus {
             return Ok(()); // no session at all is more likely a kernel that is starting
         }
         let live = Live::new(&rows);
+        for sid in names(&self.mailroot()).unwrap_or_default() {
+            let failed = self.sweep_box(&sid, &live, &rows).err(); // one box's fault is not the others'
+            self.say_fault(&format!("sweep {sid}"), failed.map(|e| fill(texts::SWEEP_FAILED, &[&sid, e.bare()])));
+        }
+        self.sweep_gone_doubts(&live, &rows);
+        Ok(())
+    }
+
+    /// The same for one mailbox.
+    fn sweep_box(&'static self, sid: &str, live: &Live, rows: &[Value]) -> Result<(), Stop> {
+        if live.by_id.contains_key(sid) {
+            return Ok(());
+        }
         let now = self.clock.now();
-        for sid in self.boxes()? {
-            if live.by_id.contains_key(sid.as_str()) {
+        let mb = self.mailroot().join(sid);
+        if !is_dir(&mb.join("new"))? {
+            return Ok(());
+        }
+        let who = self.name_for(sid, Some(rows))?;
+        let Some(files) = self.waiting(sid)? else { return Ok(()) };
+        for id in files {
+            let path = mb.join("new").join(&id);
+            if !is_file(&path)? {
                 continue;
             }
-            let mb = self.mailroot().join(&sid);
-            if !is_dir(&mb.join("new"))? {
+            let Some(mail) = self.open_mail(&path, sid)? else {
+                self.tell_aside();
+                continue;
+            };
+            if mail.get("x-park").is_some_and(|v| !v.is_empty()) || written(&path).is_none_or(|at| now - at < self.set.orphan_grace as f64) {
                 continue;
             }
-            let who = self.name_for(&sid, Some(&rows))?;
-            let Some(files) = self.waiting(&sid)? else { continue };
-            for id in files {
-                let path = mb.join("new").join(&id);
-                if !is_file(&path)? {
+            let is_done = |part| self.memory().given_up.contains(&(part, id.clone()));
+            if let Some(s) = live.sender(&mail).filter(|_| !is_done("note")) {
+                let note = fill(texts::UNDELIVERED, &[&who, &Bus::gist(&mail.body, 160)]);
+                let told = self.tell(s, &note, texts::ORPHAN_SITE, &fill(texts::ORPHAN_NOTE, &[&id]));
+                // no room for the note (a full disk still has some for a row, and an unlink needs none), or the sender's box is shut: the mail
+                // waits like that of a refused note, or its sender would never hear of it
+                let failed = told.as_ref().err().map(|e| fill(texts::ORPHAN_FAILED, &[&asks::name_of(s), e.bare()]));
+                if told != Ok(false) {
+                    self.say_fault(&format!("bounce {}", s.text("id")), failed);
+                }
+                if told != Ok(true) {
                     continue;
                 }
-                let Some(mail) = self.open_mail(&path, &sid)? else {
-                    self.tell_aside();
-                    continue;
-                };
-                if mail.get("x-park").is_some_and(|v| !v.is_empty()) || written(&path).is_none_or(|at| now - at < self.set.orphan_grace as f64) {
-                    continue;
-                }
-                if let Some(s) = live.sender(&mail) {
-                    let note = fill(texts::UNDELIVERED, &[&who, &Bus::gist(&mail.body, 160)]);
-                    if !self.tell(s, &note, texts::ORPHAN_SITE, &fill(texts::ORPHAN_NOTE, &[&id]), texts::ORPHAN_FAILED) {
-                        continue;
-                    }
-                }
-                let to = if who.is_empty() { "?" } else { &who };
-                if self.row("bounced", [("id", string(&id)), ("to", string(to)), ("why", string(texts::ORPHAN_WHY))]) {
-                    let _ = fs::remove_file(&path);
-                }
+                self.memory().given_up.insert(("note", id.clone()));
             }
-            self.mark(&sid);
-            let is_bare = ["new", "cur", "tmp"].iter().all(|d| is_empty(&mb.join(d)) == Some(true));
-            if is_bare && names(&mb).is_ok_and(|n| n.iter().all(|n| matches!(is_file(&mb.join(n)), Ok(false)))) {
-                let _ = fs::remove_dir_all(&mb);
+            let to = if who.is_empty() { "?" } else { &who };
+            if !is_done("row") && !self.row("bounced", [("id", string(&id)), ("to", string(to)), ("why", string(texts::ORPHAN_WHY))]) {
+                continue;
+            }
+            self.memory().given_up.insert(("row", id.clone()));
+            match fs::remove_file(&path) {
+                Err(e) if e.kind() != ErrorKind::NotFound => {
+                    self.say_fault(&format!("unlink {id}"), Some(fill(texts::NOT_REMOVED, &[&id, sid, &py::errno(&e)])));
+                }
+                _ => self.memory().given_up.retain(|(_, m)| *m != id),
             }
         }
-        self.sweep_gone_doubts(&live, &rows)
+        self.mark(sid);
+        let is_bare = ["new", "cur", "tmp"].iter().all(|d| is_empty(&mb.join(d)) == Some(true));
+        if is_bare && names(&mb).is_ok_and(|n| n.iter().all(|n| matches!(is_file(&mb.join(n)), Ok(false)))) {
+            let _ = fs::remove_dir_all(&mb);
+        }
+        Ok(())
     }
 
     /// The same for mail in doubt: the retry pass asks the kernel about a session it lists, and nobody asks about one that is gone, or that
     /// runs on another machine. Once no sweep has seen it for a quarter of an hour the sender is told what is known, and the message, which
     /// stays in cur/, is off the record. One that was parked for a session's return waits for it, as in new/.
-    fn sweep_gone_doubts(&'static self, live: &Live, rows: &[Value]) -> Result<(), Stop> {
+    fn sweep_gone_doubts(&'static self, live: &Live, rows: &[Value]) {
         let far = self.with_far(rows.to_vec());
         let sids = self.doubt_sids();
         let is_live = |sid: &String| live.by_id.contains_key(sid.as_str());
@@ -231,60 +255,67 @@ impl Bus {
             if now - *self.memory().missed.entry(sid.clone()).or_insert(now) < self.set.orphan_grace as f64 {
                 continue;
             }
-            let to = self.name_for(sid, Some(&far))?;
-            let why = if far.iter().any(|a| asks::is(a, "id", sid)) { texts::WHY_CUT_AND_AFAR } else { texts::WHY_CUT_AND_GONE };
-            let mut hand = self.take_doubt(&self.lock(), sid);
-            let mut over = Vec::new();
-            let mut told = Ok(true);
-            for id in hand.ids() {
-                told = match hand.read(id) {
-                    (_, Some(m)) if m.get("park") == Some(&Value::Bool(true)) => Ok(false),
-                    (_, Some(m)) => self.tell_cut(&m, &to, why, live),
-                    (at, None) => Ok(at == Place::Missing),
-                };
-                match told {
-                    Ok(is_over) => over.extend(is_over.then(|| id.clone())),
-                    Err(_) => break,
-                }
-            }
-            hand.settle(&over);
-            told?;
+            let failed = self.give_up_doubt(sid, live, &far).err(); // one session's fault is not the others'
+            self.say_fault(&format!("gone {sid}"), failed.map(|e| fill(texts::GIVE_UP_FAILED, &[sid, e.bare()])));
         }
-        Ok(())
+    }
+
+    /// The same for one session whose time is up. One message's fault is not the others': the first is returned at the end.
+    fn give_up_doubt(&'static self, sid: &str, live: &Live, far: &[Value]) -> Result<(), Stop> {
+        let to = self.name_for(sid, Some(far))?;
+        let why = if far.iter().any(|a| asks::is(a, "id", sid)) { texts::WHY_CUT_AND_AFAR } else { texts::WHY_CUT_AND_GONE };
+        let mut hand = self.take_doubt(&self.lock(), sid);
+        let mut over = Vec::new();
+        let mut fault = None;
+        for id in hand.ids() {
+            let told = match hand.read(id) {
+                (_, Some(m)) if m.get("park") == Some(&Value::Bool(true)) => Ok(false),
+                (_, Some(m)) => self.tell_cut(sid, &m, &to, why, live),
+                (at, None) => Ok(at == Place::Missing),
+            };
+            match told {
+                Ok(is_over) => over.extend(is_over.then(|| id.clone())),
+                Err(e) => drop(fault.get_or_insert(e)),
+            }
+        }
+        hand.settle(&over);
+        fault.map_or(Ok(()), Err)
     }
 
     /// One message of these: the note to its sender, if that one lives, then its rows. False when that is not on record, and is to be tried
-    /// again. The claim's own row said that it was read, and is taken back.
-    fn tell_cut(&'static self, m: &Value, to: &str, why: &str, live: &Live) -> Result<bool, Stop> {
+    /// again. The claim's own row said that it was read, and is taken back, as is its receipt where the sender is on another machine.
+    fn tell_cut(&'static self, sid: &str, m: &Value, to: &str, why: &str, live: &Live) -> Result<bool, Stop> {
         let id = m.text("id");
-        if let Some(s) = live.by_id.get(m.text("from_id")) {
+        let mail = self.claimed(sid, id)?;
+        let told = ("note", id.to_string());
+        if let Some(s) = live.by_id.get(m.text("from_id")).filter(|_| !self.memory().given_up.contains(&told)) {
             let note = fill(texts::MAY_NOT_HAVE_ARRIVED, &[to, why, &Bus::gist(m.text("body"), 160)]);
-            match self.deliver(&Sending::new(s.text("id"), texts::BUS_NAME, "", &note)) {
-                Err(Stop::Refused(why)) => {
-                    self.say_refused(texts::ORPHAN_SITE, &fill(texts::CUT_NOTE, &[id]), &why);
-                    return Ok(false);
-                }
-                done => drop(done?),
+            if !self.tell(s, &note, texts::ORPHAN_SITE, &fill(texts::CUT_NOTE, &[id]))? {
+                return Ok(false);
             }
-            self.push_later(s.text("id"), s);
-            self.is_over(texts::ORPHAN_SITE);
+            self.memory().given_up.insert(told.clone());
         }
+        self.queue_receipt(&mail, true, "");
         self.row("unexec", [("id", string(id))]);
-        Ok(self.row("bounced", [("id", string(id)), ("to", string(to)), ("why", string(why))]))
+        let is_over = self.row("bounced", [("id", string(id)), ("to", string(to)), ("why", string(why))]);
+        if is_over {
+            self.memory().given_up.remove(&told);
+        }
+        Ok(is_over)
     }
 
     /// A note from the bus to a live session, and a wake with it: false when it was refused and is to be tried again.
-    fn tell(&'static self, to: &Value, note: &str, site: &str, what: &str, failed: &str) -> bool {
+    fn tell(&'static self, to: &Value, note: &str, site: &str, what: &str) -> Result<bool, Stop> {
         match self.deliver(&Sending::new(to.text("id"), texts::BUS_NAME, "", note)) {
-            Ok(_) => self.push_later(to.text("id"), to),
             Err(Stop::Refused(why)) => {
                 self.say_refused(site, what, &why);
-                return false;
+                return Ok(false);
             }
-            Err(e) => say(&fill(failed, &[&asks::name_of(to), e.text()])),
+            done => drop(done?),
         }
+        self.push_later(to.text("id"), to);
         self.is_over(site);
-        true
+        Ok(true)
     }
 
     /// Mail a live and quiet session has not taken for ten minutes: its sender is told, once.
@@ -320,8 +351,13 @@ impl Bus {
                 }
                 if let Some(s) = live.sender(&mail).filter(|s| s.text("id") != sid) {
                     let note = self.stuck_note(recipient, &sid, &mail.body);
-                    if !self.tell(s, &note, texts::STUCK_SITE, &fill(texts::STUCK_NOTE, &[&id]), texts::STUCK_FAILED) {
-                        continue;
+                    match self.tell(s, &note, texts::STUCK_SITE, &fill(texts::STUCK_NOTE, &[&id])) {
+                        Ok(true) => {}
+                        Ok(false) => continue,
+                        Err(e) => {
+                            say(&fill(texts::STUCK_FAILED, &[&asks::name_of(s), e.text()]));
+                            self.is_over(texts::STUCK_SITE);
+                        }
                     }
                 }
                 let _ = fs::create_dir_all(&warned).and_then(|()| fs::OpenOptions::new().append(true).create(true).open(&marker));
@@ -366,5 +402,24 @@ impl Bus {
 
     pub fn write_pid(&self) {
         let _ = fs::write(self.postal.join("server.pid"), std::process::id().to_string());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mail_from_another_machine_that_is_given_up_no_longer_reads_read_there() {
+        let b: &'static Bus = Box::leak(Box::new(super::super::tests::bus("afar")));
+        fs::create_dir_all(b.postal.join("mail/s1/new")).unwrap();
+        fs::write(b.postal.join("mail/s1/new/m1"), "From: far\nFrom-Id: x\nX-From-Host: box2\nX-Peer-Mid: px-1\nX-Peer-Via: box2\n\nhello\n").unwrap();
+        drop(b.claim_for("s1", &|| true).unwrap()); // cut before it was handed over
+        let receipt = || crate::json::read(&b.postal.join("readbox/box2/px-1.json")).unwrap();
+        assert_eq!((receipt().text("dmid"), receipt().get("unread")), ("m1", None));
+        b.give_up_doubt("s1", &Live::new(&[]), &[]).unwrap();
+        assert_eq!((receipt().text("mid"), receipt().get("unread")), ("px-1", Some(&Value::Bool(true))));
+        assert!(b.doubt_sids().is_empty());
+        fs::remove_dir_all(&b.st.root).unwrap();
     }
 }

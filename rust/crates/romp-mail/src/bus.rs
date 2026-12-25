@@ -61,7 +61,7 @@ use watch::Watch;
 pub enum Stop {
     /// Nothing was delivered and nothing recorded: the sender may try again.
     Refused(String),
-    /// An inbox cannot be listed; its mail waits.
+    /// An inbox cannot be listed, or nothing in it claimed; its mail waits.
     Unlisted(String),
     /// What Python raises here, by its text. A request ends without an answer, a pass of a loop until the next.
     Fault(String),
@@ -78,6 +78,13 @@ impl Stop {
             Stop::Refused(s) | Stop::Unlisted(s) | Stop::Fault(s) => s,
             Stop::Gone => "the client has gone",
         }
+    }
+
+    /// The error without its paths, for say_fault: a path names a new file at every try, and the same fault must read the same.
+    pub fn bare(&self) -> &str {
+        let text = self.text();
+        let end = [": '", ": \""].iter().filter_map(|s| text.find(s)).min().filter(|_| text.starts_with("[Errno "));
+        &text[..end.unwrap_or(text.len())]
     }
 
     /// `type(e).__name__`, for an error of the system's by the number its text begins with.
@@ -150,6 +157,8 @@ struct Memory {
     /// The sessions with mail in doubt that no answered listing has had, and since which sweep, by the same clock. A session that is only
     /// missed for a moment keeps its mail, however old its record is.
     missed: HashMap<String, f64>,
+    /// The parts of a bounce that are done while a later one fails, "note" or "row", so that no sweep does them again.
+    given_up: HashSet<(&'static str, String)>,
     push_off: Option<bool>,
     push_unread: bool,
     refused: HashSet<String>,
@@ -157,6 +166,8 @@ struct Memory {
     unlisted: HashSet<String>,
     doubt_unread: HashSet<String>,
     doubt_unwritten: bool,
+    /// A session's record as it should be, while its file cannot be made to say it.
+    doubt_unsaved: HashMap<String, Vec<String>>,
     /// What is wrong at a place that is passed every few seconds, as it was said there last.
     faults: HashMap<String, String>,
     oversize_named: HashSet<String>,
@@ -402,7 +413,7 @@ impl Bus {
     /// then, or when it was read, is it settled.
     fn hand_out(&self, wire: &mut wire::Wire, hand: Hand, reply: &wire::Reply) {
         if wire.is_there() {
-            if wire.answer(reply).is_ok() && wire.was_read() {
+            if wire.answer(reply).is_ok() && wire.was_read(wire::CLIENT_WAIT) {
                 return hand.settle_but(&[]);
             }
         } else {
@@ -471,6 +482,7 @@ impl Bus {
         let mut failed = "there was work in hand all the time".to_string();
         if self.gate.close(Duration::from_secs(60)) {
             failed = match next {
+                _ if !self.save_doubts() => "mail in doubt cannot be written down, and would be lost".into(),
                 Next::Rust(me) => become_rust(me),
                 Next::Python => become_python(),
             };
@@ -548,7 +560,7 @@ mod tests {
     use crate::json::{dumps, loads};
 
     /// A bus on a directory of its own, without a port, whose kernel is not there.
-    fn bus(name: &str) -> Bus {
+    pub(super) fn bus(name: &str) -> Bus {
         let root = std::env::temp_dir().join(format!("romp-tests-bus-{name}-{}", std::process::id()));
         let _ = fs::remove_dir_all(&root);
         fs::create_dir_all(root.join("postal/mail")).unwrap();
@@ -649,6 +661,36 @@ mod tests {
         let last = b.take_doubt(&b.lock(), "s1");
         last.settle_but(&[]);
         assert!(!b.doubt_file("s1").exists() && b.memory().hands.count() == 0);
+        fs::remove_dir_all(&b.st.root).unwrap();
+    }
+
+    #[test]
+    fn mail_that_can_be_neither_put_back_nor_noted_stays_in_doubt() {
+        use std::os::unix::fs::PermissionsExt;
+        let b = bus("full");
+        let ids: Vec<String> = (0..2).map(|i| b.deliver(&Sending::new("s1", "web", "s2", &format!("{i}"))).unwrap()).collect();
+        let (new, held, doubt) = (b.postal.join("mail/s1/new"), b.postal.join("mail-held"), b.postal.join("mail-in-doubt"));
+        let close = |dir: &Path, to: bool| fs::set_permissions(dir, fs::Permissions::from_mode(if to { 0o500 } else { 0o700 })).unwrap();
+        fs::create_dir_all(&held).unwrap();
+        fs::create_dir_all(&doubt).unwrap();
+        for has_record in [true, false] {
+            close(&doubt, !has_record);
+            if !has_record && fs::write(doubt.join("x"), "").is_ok() {
+                return; // root
+            }
+            let (mail, hand) = b.claim_for("s1", &|| true).unwrap();
+            assert_eq!(mail.len(), 2);
+            close(&new, true);
+            close(&held, true);
+            hand.give_back(&mail);
+            assert_eq!((b.doubt_sids().len(), b.doubt_open(&b.lock(), "s1").len(), b.doubt_file("s1").exists()), (1, 2, has_record));
+            assert_eq!(b.is_open_and_saved(&b.lock(), "s1", &ids[0]), Some(has_record));
+            close(&new, false);
+            let again = b.take_doubt(&b.lock(), "s1");
+            again.give_back(&mail);
+            assert!(b.doubt_sids().is_empty() && boxes::names(&new).unwrap().len() == 2 && boxes::names(&held).unwrap().is_empty());
+        }
+        close(&doubt, false);
         fs::remove_dir_all(&b.st.root).unwrap();
     }
 

@@ -98,7 +98,8 @@ class _World(unittest.TestCase):
 
     def _forget(self):
         """The bus's memory, gone with its process."""
-        for held in (pm._IN_HAND, pm._DOUBT_ASKING, pm._PUSH_UNLANDED, pm._DOUBT_REFUSED, pm.STREAKS, pm.HEARTBEATS):
+        for held in (pm._IN_HAND, pm._DOUBT_ASKING, pm._DOUBT_UNSAVED, pm._PUSH_UNLANDED, pm._DOUBT_REFUSED, pm.STREAKS, pm.HEARTBEATS,
+                     pm._GIVEN_UP, pm._FAULT_SAID):
             held.clear()
 
     def _wipe(self):
@@ -170,6 +171,15 @@ class _World(unittest.TestCase):
         self._forget()
         self.assertEqual(self._record(sid), mids)
         return mids
+
+    def _asks(self, path):
+        """A client that asked and waits, and the thread that answers it."""
+        srv = socketserver.TCPServer(("127.0.0.1", 0), pm.Handler)
+        self.addCleanup(srv.server_close)
+        s = socket.create_connection(srv.server_address[:2])
+        s.sendall(("GET %s%sid=%s HTTP/1.1\r\nX-Romp-Token: %s\r\n\r\n" % (path, "&" if "?" in path else "?", WEB, pm.SERVE_TOKEN)).encode())
+        t = threading.Thread(target=srv.handle_request)
+        return s, t
 
     def _live(self, *rows):
         p = mock.patch.object(pm, "local_agents", lambda threads=False: [dict(r) for r in rows])
@@ -452,17 +462,82 @@ class InHand(_World):
             pm._retry_pending()
         self.assertEqual(self._box("new"), mids)
 
-    def test_a_claim_that_fails_half_way_strands_nothing(self):
-        first, second = sorted([self._send(), self._send()])
+    def _not_to_be_claimed(self, *mids, why=(errno.EPERM, "Operation not permitted")):
+        """These cannot be moved out of new/ (somebody pinned the file)."""
         real = pm.Path.rename
 
         def rename(self_, target):
+            if self_.name in mids and self_.parent.name == "new":
+                raise OSError(*why, str(self_), None, str(target))
+            return real(self_, target)
+        return mock.patch.object(pm.Path, "rename", rename)
+
+    def test_a_message_that_cannot_be_claimed_stays_unread_and_holds_up_no_other(self):
+        first, pinned, last = sorted(self._send("message %d" % i) for i in range(3))
+        said = lambda: [ln for ln in self.logged if "cannot be claimed" in ln]
+        with self._not_to_be_claimed(pinned):
+            res = pm._drain(WEB)
+            self.assertEqual(([m["id"] for m in res["messages"]], self._record()), ([first, last], [first, last]), "its name is not on the record")
+            self._client()._send_mail(WEB, res)
+            for _ in range(20):                                # far more than the loop guard lets through
+                pm._retry_pending()
+            self.assertEqual((self._box("new"), self._rows(pinned), self._record(), pm._IN_HAND), ([pinned], ["sent"], [], {}))
+            self.assertEqual([len(self._rows(mid)) for mid in (first, last)], [2, 2])
+            self.assertEqual(len(said()), 1, self.logged)
+            self.assertIn("inbox %s: %s cannot be claimed (errno 1: Operation not permitted)" % (WEB, pinned), said()[0])
+            later = self._send("message 3")
+            self.assertTrue(pm._push(WEB, dict(ROW)), "the passes that brought nothing do not pause the session")
+            self.assertEqual(dict(self.handed), {first: 1, last: 1, later: 1})
+        pm._retry_pending()
+        self.assertEqual((self.handed[pinned], self._record(), pm._FAULT_SAID), (1, [], {}))
+        again = self._send("message 4")
+        with self._not_to_be_claimed(again):
+            pm._retry_pending()
+        self.assertEqual(len(said()), 2, "another spell")
+
+    def test_an_inbox_in_which_nothing_can_be_claimed_is_a_fault_and_said_in_one_line(self):
+        mids = sorted(self._send("message %d" % i) for i in range(5))
+        first, late = mids[0], [mids.pop(), mids.pop()]
+        for mid in late:                                       # these come later, while it goes on
+            os.rename(pm.MAILROOT / WEB / "new" / mid, pm.MAILROOT / WEB / mid)
+        with self._not_to_be_claimed(*mids, *late, why=(errno.ENOSPC, "No space left on device")):
+            for i in range(8):
+                if i > 5:
+                    mids.append(late.pop())
+                    os.rename(pm.MAILROOT / WEB / mids[-1], pm.MAILROOT / WEB / "new" / mids[-1])
+                pm._retry_pending()
+                with self.assertRaises(pm.InboxUnreadable) as e:
+                    pm.read_box(WEB, consume=True)
+                self.assertEqual(pm._drain(WEB), {"messages": [], "paused": True}, "the Stop hook would make a turn of a fault's words, every time")
+            s, t = self._asks("/inbox")
+            t.start()
+            said = b"".join(iter(lambda: s.recv(65536), b"")).decode()
+            t.join(10)
+            self.assertTrue(said.startswith("HTTP/1.0 503 "), said)
+            err = pm.BusError(json.loads(said.partition("\r\n\r\n")[2])["error"])
+            err.status = 503
+            self.assertEqual(str(err), str(e.exception))
+            self.assertTrue(pm._inbox_fault(err), "never \"no new messages\" where mail sits unread")
+            self.assertEqual(len(pm.read_box(WEB, consume=False)), 5, "a look shows it")
+        self.assertEqual((self._box("new"), self._box("cur"), self._record()), (mids, [], []))
+        self.assertEqual([self._rows(mid) for mid in mids], [["sent"]] * 5)
+        (line,) = [ln for ln in self.logged if "claimed" in ln or "No space" in ln]
+        self.assertIn("%s cannot be claimed (errno 28: No space left on device)" % first, line)
+        pm._retry_pending()
+        self.assertEqual(dict(self.handed), dict.fromkeys(mids, 1))
+
+    def test_a_claim_that_ends_in_a_fault_strands_nothing(self):
+        first, second = sorted([self._send(), self._send()])
+        real = pm.Path.is_file
+
+        def is_file(self_):
             if self_.name == second:
                 raise PermissionError(errno.EACCES, "denied")
-            return real(self_, target)
-        with mock.patch.object(pm.Path, "rename", rename), self.assertRaises(PermissionError):
-            pm._drain(WEB)
-        self.assertEqual((self._box("cur"), self._box("new")), ([first], [second]))
+            return real(self_)
+        with mock.patch.object(pm.Path, "is_file", is_file), self.assertRaises(PermissionError):
+            pm.read_box(WEB, consume=True)
+        self.assertEqual((self._box("cur"), self._box("new"), self._record(), pm._IN_HAND), ([], [first, second], [], {}))
+        self.assertEqual(self._rows(first), ["sent", "exec", "unexec"])
         pm._retry_pending()
         self.assertEqual(dict(self.handed), {first: 1, second: 1})
 
@@ -513,12 +588,283 @@ class InHand(_World):
         self.assertEqual(self.handed[mid], 1)
         self.assertEqual(len([ln for ln in self.logged if "nobody thought of" in ln]), 1, self.logged)
 
+    def test_a_message_that_cannot_be_read_holds_up_no_other(self):
+        first, second = self._left_in_hand(n=2)
+        later, real = self._send("message 2"), pm._claimed_mail
+        with mock.patch.object(pm, "_claimed_mail", lambda sid, mid: ("unreadable", None) if mid == first else real(sid, mid)):
+            for _ in range(3):
+                pm._retry_pending()
+        self.assertEqual((dict(self.handed), self._record()), ({second: 1, later: 1}, [first]))
+        self.assertEqual(len([ln for ln in self.logged if first in ln and "cannot be read" in ln]), 1, self.logged)
+        pm._retry_pending()
+        self.assertEqual((self.handed[first], self._record()), (1, []), "it waited in doubt")
+
     def test_a_drain_too_large_to_push_goes_back_for_the_next_drain(self):
         mid = self._send("x" * pm._PUSH_MAX_BYTES)
         pm._drain(WEB)
         self._forget()                                         # the bus is stopped before the answer
         pm._retry_pending()
         self.assertEqual((self.posted, self._box("new"), self._record()), ([], [mid], []), "no post can carry it")
+
+
+class NoRoom(_World):
+    """A full disk (as APFS has it: a rename needs room too, an unlink does not) loses no mail while the bus lives. What can be
+    neither put back nor noted in mail-held stays in doubt; without a record, the bus itself remembers it."""
+
+    def setUp(self):
+        super().setUp()
+        self.addCleanup(pm._DOUBT_UNWRITTEN.__setitem__, 0, False)
+
+    @contextlib.contextmanager
+    def _full(self, after=0, record=True):
+        """No room for a rename or a new file of the mail's, once `after` messages have been moved. `record`: False when there
+        was none for mail-in-doubt before that either."""
+        rename, mkdir, replace, left = pm.Path.rename, pm.Path.mkdir, os.replace, [after]
+
+        def room(path, always=False):
+            if left[0] <= 0 or always:
+                raise OSError(errno.ENOSPC, "No space left on device", str(path))
+
+        def full_rename(self_, target):
+            room(target)
+            left[0] -= 1
+            return rename(self_, target)
+
+        def full_mkdir(self_, *a, **kw):
+            if not self_.exists():
+                room(self_)
+            return mkdir(self_, *a, **kw)
+
+        def full_replace(src, dst):
+            room(dst, not record and pm.MAILDOUBT in pm.Path(dst).parents)
+            return replace(src, dst)
+        with mock.patch.object(pm.Path, "rename", full_rename), mock.patch.object(pm.Path, "mkdir", full_mkdir), \
+                mock.patch.object(os, "replace", full_replace):
+            yield
+
+    def _is_kept_in_doubt(self, mids):
+        self.assertEqual((self._box("cur"), self._record(), pm._IN_HAND), (mids, mids, {}))
+        self.assertEqual((pm.MAILDOUBT / WEB).read_text().split(), mids, "on file")
+        self.assertFalse((pm.MAILHELD / WEB).exists())
+
+    def test_a_push_the_kernel_does_not_take(self):
+        mids = sorted(self._send("message %d" % i) for i in range(2))
+        self.answers = ["no"] * 3
+        with self._full(after=2):
+            self.assertFalse(pm._push(WEB, dict(ROW)))
+            self._is_kept_in_doubt(mids)
+            pm._retry_pending()                                # asked, not taken, and still no room
+            self._is_kept_in_doubt(mids)
+        for _ in range(2):
+            pm._retry_pending()
+        self.assertEqual((dict(self.handed), self._record()), (dict.fromkeys(mids, 1), []))
+
+    def test_a_message_too_large_to_push(self):
+        big, small = pm.deliver(WEB, "script", "ext:script", "x" * pm._PUSH_MAX_BYTES), self._send()
+        with self._full(after=2):
+            pm._push(WEB, dict(ROW))
+            self.assertEqual((dict(self.handed), self._record()), ({small: 1}, [big]), "the other one landed")
+        pm._retry_pending()
+        self.assertEqual((self._box("new"), self._record(), dict(self.handed)), ([big], [], {small: 1}))
+
+    def test_with_the_push_turned_off(self):
+        mids = self._left_in_hand(n=2)
+        with mock.patch.object(pm, "_push_disabled", lambda: True):
+            with self._full():
+                pm._retry_pending()
+                self._is_kept_in_doubt(mids)
+            pm._retry_pending()
+        self.assertEqual((self._box("new"), self._record()), (mids, []))
+
+    def test_a_client_that_left(self):
+        mids = sorted(self._send("message %d" % i) for i in range(2))
+        res = pm._drain(WEB)
+        client = self._client()
+        client._client_left = lambda sid: True
+        with self._full():
+            client._send_mail(WEB, res)
+            self._is_kept_in_doubt(mids)
+        pm._retry_pending()
+        self.assertEqual((dict(self.handed), self._record()), (dict.fromkeys(mids, 1), []))
+
+    def test_the_kernel_keeps_what_the_bus_can_neither_put_back_nor_note(self):
+        mids = sorted(self._send("message %d" % i) for i in range(2))
+        self.assertTrue(pm._push(WEB, dict(ROW)))
+        with mock.patch.object(pm, "_wake_when_ready", lambda sid: None):
+            with self._full(after=1):
+                res, code = pm.restore_stranded({"id": WEB, "mids": mids})
+                self.assertEqual((code, res["ok"], res["restored"], res["unknown"]), (503, False, mids[:1], mids[1:]))
+            self.assertEqual(self._rows(mids[1]), ["sent", "exec"], "the kernel's own copy is still to be read")
+            self.assertEqual((self._box("new"), self._box("cur")), (mids[:1], mids[1:]))
+            res, code = pm.restore_stranded({"id": WEB, "mids": mids})         # the same banner stranded again, with room
+            self.assertEqual((code, res["restored"], res["missing"]), (200, mids[1:], mids[:1]))
+        self.assertEqual((self._box("new"), self._box("cur")), (mids, []), "one of each: no copy under another id")
+
+    def test_a_claim_that_ends_in_a_fault_with_no_record_of_it(self):
+        mids = sorted(self._send("message %d" % i) for i in range(3))
+
+        def receipt(meta, unread=False, dmid=""):
+            if dmid == mids[0]:
+                raise ValueError("a fault nobody thought of")
+        with mock.patch.object(pm, "_queue_read_receipt", receipt):
+            with self._full(after=9, record=False), self.assertRaises(ValueError):
+                pm._drain(WEB)
+            self.assertEqual((self._box("new"), self._record(), pm._DOUBT_UNSAVED), (mids, [], {}), "there was room for the way back")
+            with self._full(after=1, record=False):
+                with self.assertRaises(ValueError):
+                    pm._drain(WEB)
+                self.assertEqual((self._box("cur"), self._record(), pm._IN_HAND), (mids[:1], mids[:1], {}))
+                self.assertFalse((pm.MAILDOUBT / WEB).exists())
+        pm._retry_pending()
+        self.assertEqual((dict(self.handed), self._record(), pm._DOUBT_UNSAVED), (dict.fromkeys(mids, 1), [], {}), "the bus remembered it")
+
+    def _known_to_the_bus_alone(self):
+        """Two messages in doubt with no record of them; the session sits at a question, so nobody asks about them."""
+        self._live(dict(ROW, state="permission"))
+        mids = sorted(self._send("message %d" % i) for i in range(2))
+        with self._full(after=2, record=False):
+            pm.read_box(WEB, consume=True)
+            pm._settle(WEB, mids, doubt=mids)
+            pm._retry_pending()
+        self.assertEqual((pm._DOUBT_UNSAVED, (pm.MAILDOUBT / WEB).exists()), ({WEB: mids}, False))
+        return mids
+
+    def test_what_only_the_bus_knows_is_written_down_by_the_next_retry_pass(self):
+        mids = self._known_to_the_bus_alone()
+        pm._retry_pending()
+        self.assertEqual(((pm.MAILDOUBT / WEB).read_text().split(), pm._DOUBT_UNSAVED, self.posted), (mids, {}, []))
+        self._live(dict(ROW))
+        self._start_again()
+        self.assertEqual((dict(self.handed), self._record()), (dict.fromkeys(mids, 1), []), "and a stop long after loses nothing")
+
+    def test_what_only_the_bus_knows_is_written_down_before_it_starts_itself_anew(self):
+        mids, named = self._known_to_the_bus_alone(), []
+        with mock.patch.object(os, "execv", lambda *a: named.append((pm.MAILDOUBT / WEB).read_text().split())):
+            with self._full(record=False):
+                for _ in range(3):                             # still no room: it stays as it is, and says so once
+                    pm._restart_self()
+            self.assertEqual((named, len([ln for ln in self.logged if "staying on the old code" in ln])), ([], 1), self.logged)
+            self.assertFalse([ln for ln in self.logged if "re-exec'ing" in ln])
+            pm._restart_self()
+        self.assertEqual(named, [mids])
+
+    def test_one_record_that_can_never_be_written_is_not_said_at_every_pass(self):
+        self._known_to_the_bus_alone()
+        tmp = pm.MAILDOUBT / (".%s.tmp" % WEB)
+        tmp.unlink()
+        tmp.mkdir()                                            # in the way of the temporary file
+        self.addCleanup(shutil.rmtree, pm.MAILDOUBT, True)
+        for _ in range(4):
+            pm._retry_pending()
+            pm._take(GONE, ["1700000000.1_x.h"])               # another session's record is written meanwhile
+            pm._settle(GONE, ["1700000000.1_x.h"])
+        self.assertEqual(len([ln for ln in self.logged if "could not be written" in ln]), 1, self.logged)
+
+    def test_what_the_bus_remembers_goes_into_the_file_when_it_can_and_settles_without_it(self):
+        mids = sorted(self._send("message %d" % i) for i in range(2))
+        with self._full(after=2, record=False):
+            pm.read_box(WEB, consume=True)
+            self.assertEqual((self._record(), pm._doubt_sids()), (mids, []), "in hand: nobody's to ask about")
+            pm._settle(WEB, mids, doubt=mids)
+            self.assertEqual((pm._doubt_sids(), (pm.MAILDOUBT / WEB).exists()), ([WEB], False))
+        later = self._send("message 2")
+        pm._take(WEB, [later])
+        self.assertEqual(((pm.MAILDOUBT / WEB).read_text().split(), pm._DOUBT_UNSAVED), (mids + [later], {}))
+        with self._full():
+            pm._settle(WEB, [later])                           # the file cannot be made to say it, and nobody asks again all the same
+            self.assertEqual(self._record(), mids)
+        self.assertEqual((pm.MAILDOUBT / WEB).read_text().split(), mids + [later])
+
+
+class HeldClaims(_World):
+    """mail-held/<sid>, the note of claims that could not be put back."""
+
+    def setUp(self):
+        super().setUp()
+        self.note, self.rename = pm.MAILHELD / WEB, pm.Path.rename
+        self._three_read()
+        p = mock.patch.object(pm, "_wake_when_ready", lambda sid: None)
+        p.start()
+        self.addCleanup(p.stop)
+
+    def _three_read(self):
+        self._stuck([])
+        self.mids = sorted(self._send("message %d" % i) for i in range(3))
+        pm.read_box(WEB, consume=True)
+        pm._settle(WEB, self.mids)
+        self._stuck(self.mids)
+
+    def _stuck(self, mids):
+        """These cannot leave cur/ until the next call."""
+        def rename(self_, target):
+            if self_.name in mids and self_.parent.name == "cur":
+                raise OSError(errno.EIO, "Input/output error")
+            return self.rename(self_, target)
+        p = mock.patch.object(pm.Path, "rename", rename)
+        p.start()
+        self.addCleanup(p.stop)
+
+    def _restore(self, *mids):
+        return pm.restore_stranded({"id": WEB, "mids": list(mids)})
+
+    def test_a_claim_noted_during_a_retry_pass_is_kept(self):
+        first, second = self.mids[:2]
+        self.assertEqual(self._restore(first)[0]["unknown"], [first])
+        self._stuck([second])
+        real, asked = pm.restore, []
+
+        def restore(sid, mid):                                 # the pass has read the note; the kernel hands another back now
+            r = real(sid, mid)
+            if mid == first and not asked:
+                asked.append(threading.Thread(target=self._restore, args=(second,)))
+                asked[0].start()
+                asked[0].join(0.3)
+                self.assertTrue(asked[0].is_alive(), "it waits for the pass")
+            return r
+        with mock.patch.object(pm, "restore", restore):
+            pm._retry_held_claims()
+        asked[0].join(10)
+        self.assertEqual((self.note.read_text().split(), self._box("new")), ([second], [first]))
+        self._stuck([])
+        pm._retry_held_claims()
+        self.assertEqual((self.note.exists(), self._box("new")), (False, [first, second]))
+
+    def test_the_note_is_whole_wherever_a_pass_is_stopped_and_untouched_when_nothing_changed(self):
+        self._restore(*self.mids)
+        was = self.note.stat()
+        pm._retry_held_claims()
+        self.assertEqual((self.note.stat().st_ino, self.note.stat().st_mtime_ns), (was.st_ino, was.st_mtime_ns))
+        for n in range(20):
+            self._wipe()
+            self._three_read()
+            self._restore(*self.mids)
+            self._stuck(self.mids[1:])
+            was = self.note.stat().st_ino
+            KILLER.left = n
+            try:
+                pm._retry_held_claims()
+                stopped = False
+            except Stopped:
+                stopped = True
+            KILLER.left = None
+            self.assertLessEqual(set(self._box("cur")), set(self.note.read_text().split()), "step %d" % n)
+            if not stopped:
+                break
+        self.assertGreater(n, 4)
+        self.assertNotEqual(self.note.stat().st_ino, was, "another file under the name, not the old one written over")
+        self.assertEqual(self.note.read_text().split(), self.mids[1:])
+        self._stuck([])
+        pm._retry_held_claims()
+        self.assertEqual((self._box("new"), os.listdir(pm.MAILHELD)), (self.mids, []))
+
+    def test_what_is_in_doubt_is_not_noted_as_well(self):
+        first, second = self.mids[:2]
+        pm._doubt_add(WEB, [first, second])
+        with pm._lock:
+            pm._IN_HAND[(WEB, second)] = -1                    # another thread's, which will settle it: a note is all that would name it
+        res, code = self._restore(first, second)
+        self.assertEqual((code, res["unknown"], self.note.read_text().split()), (200, [first, second], [second]))
+        pm._IN_HAND.clear()
 
 
 class Clients(_World):
@@ -535,15 +881,6 @@ class Clients(_World):
             srv.handle_request()
             self.assertEqual((self._box("new"), self._box("cur")), ([mid], []), path)
             self._wipe()
-
-    def _asks(self, path):
-        """A client that asked and waits, and the thread that answers it."""
-        srv = socketserver.TCPServer(("127.0.0.1", 0), pm.Handler)
-        self.addCleanup(srv.server_close)
-        s = socket.create_connection(srv.server_address[:2])
-        s.sendall(("GET %s%sid=%s HTTP/1.1\r\nX-Romp-Token: %s\r\n\r\n" % (path, "&" if "?" in path else "?", WEB, pm.SERVE_TOKEN)).encode())
-        t = threading.Thread(target=srv.handle_request)
-        return s, t
 
     def test_a_client_that_leaves_while_the_claim_waits_for_the_lock(self):
         for path in ("/drain", "/inbox"):
@@ -696,6 +1033,25 @@ class Neighbors(_World):
         pm._settle(WEB, pm._doubt_open(WEB, take=True))       # it was answered for some other way
         pm._push(WEB, dict(ROW))
         self.assertNotIn(WEB, pm._DOUBT_REFUSED, "a doubt of tomorrow has a minute of its own")
+
+    def test_the_minute_does_not_run_on_beside_a_message_that_cannot_be_read(self):
+        unread, asked = self._left_in_hand(n=2)
+        real = pm.Path.read_text
+
+        def read_text(self_, *a, **k):
+            if self_.name == unread:
+                raise PermissionError(errno.EACCES, "denied")
+            return real(self_, *a, **k)
+        with mock.patch.object(pm.Path, "read_text", read_text):
+            self._asked_at(1000, self.REFUSED)
+            pm._settle(WEB, [m for m in pm._doubt_open(WEB, take=True) if m == asked])      # answered for some other way
+            pm._IN_HAND.clear()
+            self._asked_at(1005)
+            self.assertEqual((self._record(), pm._DOUBT_REFUSED), ([unread], {}))
+            later = self._send("a doubt of tomorrow")
+            self._asked_at(90000, {"ok": False, "unanswered": True})
+            self.assertEqual(self._asked_at(90005, self.REFUSED), [[later]])
+            self.assertEqual((self._record(), self._box("new")), ([unread, later], []), "it has a minute of its own")
 
     def test_a_refused_ask_is_no_word_about_the_first_post(self):
         mid = self._doubted()                                  # the kernel took it; only its answer was lost
@@ -931,6 +1287,122 @@ class SessionsThatAreGone(_World):
         self.assertEqual((self._record(GONE), self._rows(mid), pm._IN_HAND), ([mid], ["sent", "exec"], {}))
         self._sweep(pm.ORPHAN_GRACE + 1)
         self.assertEqual((self._record(GONE), len(self._notes())), ([], 1))
+
+    def test_one_sessions_fault_ends_its_own_turn_and_no_other(self):
+        others = ["%d%s" % (i, GONE[1:]) for i in (6, 7)]
+        self.addCleanup(lambda: [pm._DOUBT_GONE.pop(sid, None) for sid in others])
+        mids = [self._left_in_hand(sid)[0] for sid in (GONE, *others)]
+        for sid in others:
+            pm._DOUBT_GONE[sid] = time.monotonic() - pm.ORPHAN_GRACE - 1
+        real, box = pm._name_for_id, pm._sweep_box
+
+        def name_for_id(sid, rows=None):
+            if sid == others[0]:
+                raise OSError(errno.EACCES, "not this one")
+            return real(sid, rows=rows)
+
+        def sweep_box(b, *a):
+            if b.name == GONE:
+                raise OSError(errno.EACCES, "nor this box")
+            return box(b, *a)
+        with mock.patch.object(pm, "_name_for_id", name_for_id), mock.patch.object(pm, "_sweep_box", sweep_box):
+            for _ in range(3):
+                self._sweep(pm.ORPHAN_GRACE + 1)
+        self.assertEqual([self._record(sid) for sid in (GONE, *others)], [[], [mids[1]], []])
+        self.assertEqual(len(self._notes()), 2)
+        for text, times in (("could not be given up: [Errno 13] not this one", 1), ("could not finish with %s: [Errno 13] nor this box" % GONE, 1)):
+            self.assertEqual(len([ln for ln in self.logged if text in ln]), times, self.logged)
+        real_list = pm.Path.iterdir
+
+        def iterdir(self_):
+            if self_ == pm.MAILROOT:
+                raise OSError(errno.EIO, "no mailbox can be listed")
+            return real_list(self_)
+        with mock.patch.object(pm.Path, "iterdir", iterdir), self.assertRaises(OSError):
+            self._sweep(pm.ORPHAN_GRACE + 1)
+        self.assertEqual((self._record(others[0]), len(self._notes())), ([], 3), "as soon as it works again, whatever becomes of the first half")
+
+    @contextlib.contextmanager
+    def _no_note_to(self, *sids, why=(errno.ENOSPC, "No space left on device")):
+        """No file can be made in these mailboxes; everything else goes."""
+        real = pm.Path.write_text
+
+        def write_text(self_, text, *a, **k):
+            if self_.parent.name == "tmp" and self_.parent.parent.name in sids:
+                self_.touch()
+                raise OSError(*why, str(self_))
+            return real(self_, text, *a, **k)
+        with mock.patch.object(pm.Path, "write_text", write_text):
+            yield
+
+    def _unread_and_old(self, n, frm=PEER):
+        mids = sorted(pm.deliver(GONE, "api", frm, "unread %d" % i, kind="question") for i in range(n))
+        for mid in mids:
+            os.utime(pm.MAILROOT / GONE / "new" / mid, (time.time() - pm.ORPHAN_GRACE - 9,) * 2)
+        return mids
+
+    def test_unread_mail_whose_sender_cannot_be_told_is_kept(self):
+        # On a full disk a note finds no room, a row still does and an unlink needs none: the mail was destroyed, and its sender never heard.
+        mids = self._unread_and_old(3)
+        with self._no_note_to(PEER):
+            for _ in range(4):
+                pm._sweep_orphans()
+        self.assertEqual((self._box("new", GONE), [self._rows(m) for m in mids], self._notes()), (mids, [["sent"]] * 3, []))
+        self.assertEqual([ln for ln in self.logged if "bounce to" in ln], ["bounce to api failed: [Errno 28] No space left on device; the mail stays for the next sweep"])
+        self.assertEqual(self._box("tmp", PEER), [], "nothing of a failed write stays, or every sweep would leave more")
+        pm._sweep_orphans()
+        self.assertEqual((self._box("new", GONE), len(self._notes()), [self._rows(m) for m in mids]), ([], 3, [["sent", "bounced"]] * 3))
+
+    def test_a_sender_who_was_told_is_not_told_again_when_the_rest_of_the_bounce_fails(self):
+        (mid,), append, unlink = self._unread_and_old(1), pm._tl_append, pm.Path.unlink
+        with mock.patch.object(pm, "_tl_append", lambda name, row: row["ev"] != "bounced" and append(name, row)):
+            for _ in range(3):
+                pm._sweep_orphans()
+        self.assertEqual((self._box("new", GONE), len(self._notes()), self._rows(mid)), ([mid], 1, ["sent"]))
+
+        def pinned(self_, missing_ok=False):
+            if self_.name == mid:
+                raise PermissionError(errno.EPERM, "Operation not permitted", str(self_))
+            return unlink(self_, missing_ok=missing_ok)
+        with mock.patch.object(pm.Path, "unlink", pinned):
+            for _ in range(3):
+                pm._sweep_orphans()
+        self.assertEqual((self._box("new", GONE), len(self._notes()), self._rows(mid)), ([mid], 1, ["sent", "bounced"]))
+        self.assertEqual(len([ln for ln in self.logged if "could not be removed: [Errno 1] Operation not permitted" in ln]), 1, self.logged)
+        pm._sweep_orphans()
+        self.assertEqual((self._box("new", GONE), len(self._notes()), self._rows(mid), pm._GIVEN_UP), ([], 1, ["sent", "bounced"], set()))
+        cut = self._left_in_hand(GONE)[0]                      # the same for mail in doubt
+        with mock.patch.object(pm, "_tl_append", lambda name, row: row["ev"] != "bounced" and append(name, row)):
+            for _ in range(3):
+                self._sweep(pm.ORPHAN_GRACE + 1)
+        self.assertEqual((self._record(GONE), len(self._notes())), ([cut], 2))
+        self._sweep(pm.ORPHAN_GRACE + 1)
+        self.assertEqual((self._record(GONE), len(self._notes()), pm._GIVEN_UP), ([], 2, set()))
+
+    def test_one_senders_fault_is_not_the_next_senders(self):
+        self._live({"id": PEER, "name": "api", "state": "working"}, {"id": WEB, "name": "web", "state": "working"})
+        mids = [pm.deliver(GONE, "x", frm, "message %d" % i, kind="question") for i, frm in enumerate((PEER, WEB, PEER, WEB))]
+        pm.read_box(GONE, consume=True)
+        self._forget()
+        with self._no_note_to(PEER, why=(errno.EACCES, "Permission denied")):
+            for _ in range(5):
+                self._sweep(pm.ORPHAN_GRACE + 1)
+        self.assertEqual(sorted(self._record(GONE)), sorted(mids[::2]))
+        self.assertEqual((len(self._notes()), len(pm.read_box(WEB, consume=False))), (0, 2))
+        self.assertEqual([ln for ln in self.logged if "given up" in ln],
+                         ["mail in doubt for %s, which is gone, could not be given up: [Errno 13] Permission denied" % GONE], "once, though every try names another file")
+        self._sweep(pm.ORPHAN_GRACE + 1)
+        self.assertEqual((self._record(GONE), len(self._notes())), ([], 2))
+
+    def test_mail_from_another_host_no_longer_reads_read_there(self):
+        self.addCleanup(shutil.rmtree, pm.READBOX, True)
+        mid = pm.deliver(GONE, "far", "8e602cb7-0f51-4de3-b60c-a72d38b5e468", "hello", from_host="box2", relay_mid="px-1", relay_via="box2")
+        pm.read_box(GONE, consume=True)
+        self._forget()
+        receipt = lambda: json.loads((pm.READBOX / "box2" / "px-1.json").read_text())
+        self.assertEqual((receipt()["dmid"], receipt().get("unread")), (mid, None))
+        self._sweep(pm.ORPHAN_GRACE + 1)
+        self.assertEqual((receipt()["mid"], receipt().get("unread"), self._record(GONE)), ("px-1", True, []))
 
     def test_mail_parked_for_a_revival_waits_for_it(self):
         mid = pm.deliver(GONE, "api", PEER, "for when you are back", park=True)

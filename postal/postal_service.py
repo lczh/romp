@@ -657,6 +657,10 @@ def _say_fault_once(where, text):
         _FAULT_SAID[where] = text
         _log(text)
 
+def _bare(e):
+    """An error without its paths, for _say_fault_once: a path names a new file at every try, and the same fault must read the same."""
+    return "[Errno %s] %s" % (e.errno, e.strerror) if isinstance(e, OSError) and e.strerror else str(e)
+
 _LINK_FALLBACK_SAID = [False]
 
 def _publish_new(tmp, dst):
@@ -770,7 +774,11 @@ def deliver(to_id, from_name, from_id, body, park=False, kind="", from_host="",
     if relay_marker:
         hdr += "X-Relay-Marker: %s\n" % _hdr_val(relay_marker)   # the kernel's marker id (clamped above; the one
         #                                                          sanitizer every header value passes, as well)
-    tmp.write_text(hdr + "\n" + body + "\n")
+    try:
+        tmp.write_text(hdr + "\n" + body + "\n")
+    except OSError:
+        tmp.unlink(missing_ok=True)                  # a sweep on a full disk tries again and again, and would leave one each time
+        raise
     # Timeline log: a message was SENT (the matching exec event is logged when
     # the recipient consumes it in read_box). id = maildir filename joins the two.
     ev = {"t": int(time.time()), "ev": "sent", "id": name,
@@ -938,12 +946,13 @@ def _tell_moved_aside():
 
 def _inbox_fault(err):
     """Whether a BusError is the bus's own 503 for an inbox that cannot be listed (the reason already in the bus's log, once
-    per spell), as opposed to a fault the bus never saw: unreachable, another status, a decode fault (round five)."""
-    return getattr(err, "status", None) == 503 and "cannot be listed" in str(err)
+    per spell), as opposed to a fault the bus never saw: unreachable, another status, a decode fault (round five). Or for one
+    that can be listed and in which nothing can be claimed."""
+    return getattr(err, "status", None) == 503 and ("cannot be listed" in str(err) or "cannot be claimed" in str(err))
 
 
 class InboxUnreadable(Exception):
-    """A mailbox whose new/ cannot be listed: /inbox and /drain answer this as a fault the client can show (a 503 with
+    """A mailbox whose new/ cannot be listed, or in which nothing can be claimed (a full disk): /inbox and /drain answer this as a fault the client can show (a 503 with
     the reason and an `unreadable` field beside empty rows), never as an empty inbox where mail sits unread; the push
     and the sweeps skip the box with one line per fault spell, and the next poll or pass retries (2026-09-14)."""
 
@@ -952,43 +961,47 @@ _INBOX_UNREADABLE_SAID = set()   # boxes whose listing fault was said (cleared b
 
 
 def _say_inbox_unreadable_once(sid, why):
-    if sid not in _INBOX_UNREADABLE_SAID:
+    if "cannot be listed" in why and sid not in _INBOX_UNREADABLE_SAID:      # what cannot be claimed has its line already (_read_box)
         _INBOX_UNREADABLE_SAID.add(sid)
         _log("%s; skipped until it can be listed" % why)
 
 
 def read_box(sid, consume):
     """The unread mail of `sid`'s box, oldest first (consume: claimed into cur/). Raises InboxUnreadable when new/ exists
-    and cannot be listed; the callers answer the fault (never an empty inbox, which the client would read as no mail).
+    and cannot be listed, or holds mail of which none can be claimed; the callers answer the fault (never an empty inbox, which
+    the client would read as no mail).
     What it claims is in the calling thread's hands until that thread says _settle (IN HAND, at the doubt record)."""
     if not consume:
-        return _read_box(sid, False, [])
-    listed = []
+        return _read_box(sid, False, [], [])
+    listed, out = [], []
     with _lock:
         try:
-            out = _read_box(sid, True, listed)
+            _read_box(sid, True, listed, out)
         except BaseException:
-            _settle(sid, listed, doubt=listed)       # some may be claimed: the next retry pass sees to them
+            stuck = listed                           # what of it is claimed goes back; what cannot stays in doubt
+            try:
+                stuck = [m["id"] for m in out if restore(sid, m["id"]) == RESTORE_UNKNOWN and not _hold_claim(sid, m["id"])]
+            finally:
+                _settle(sid, listed, doubt=stuck)
             raise
         got = {m["id"] for m in out}
-        _settle(sid, [mid for mid in listed if mid not in got])   # recalled before the claim, or moved aside
+        _settle(sid, [mid for mid in listed if mid not in got])   # recalled before the claim, moved aside, or not to be claimed
     _tell_moved_aside()
     return out
 
 
-def _read_box(sid, consume, listed):
-    """read_box's walk. `listed` receives the ids written down before the first of them is claimed."""
+def _read_box(sid, consume, listed, out):
+    """read_box's walk. `listed` receives the ids written down before the first of them is claimed, `out` each message."""
     if not _safe_id(sid):            # reject traversal in the id from /inbox, /drain
-        return []
+        return out
     if _postal_off(sid):             # isolated: hold mail — don't deliver while the mailbox is off (it waits in new/)
-        return []
+        return out
     mb = MAILROOT / sid
     newd = mb / "new"
     if not newd.is_dir():
-        return []
+        return out
     if consume:
         (mb / "cur").mkdir(parents=True, exist_ok=True)
-    out = []
     try:
         entries = sorted(newd.iterdir(), key=lambda p: p.name)   # oldest first
     except OSError as e:
@@ -997,6 +1010,7 @@ def _read_box(sid, consume, listed):
     if consume and entries:
         listed += [f.name for f in entries]
         _take(sid, listed)
+    fault = None                                          # the first message that could not be claimed, and why
     for f in entries:
         if not f.is_file():
             continue
@@ -1026,13 +1040,20 @@ def _read_box(sid, consume, listed):
                 # so no exec row and no entry; the rest of the box is served (an unguarded rename
                 # here raised out of the whole read, and /inbox and /drain answered nothing).
                 continue
+            except OSError as e:                 # it stays unread and holds up no other
+                fault = fault or (f.name, "errno %s: %s" % (e.errno, e.strerror))
+                continue
+        out.append(_mail_entry(f.name, meta, body))
+        if consume:
             _tl_append("messages.jsonl", {"t": int(time.time()), "ev": "exec", "id": f.name})
             _queue_read_receipt(meta, dmid=f.name)   # cross-host mail: the sender's host learns it was read
             #   dmid = THIS host's delivery mid — the id the recipient's transcript markers carry, so the
             #   sender's timeline can join the connector to the true process turn (the user 2026-08-06)
-        out.append(_mail_entry(f.name, meta, body))
     if consume:
         _mark_pending(sid)         # cleared the box -> drop the marker (no-op if more arrived)
+        _say_fault_once("claim " + sid, fault and "inbox %s: %s cannot be claimed (%s); what cannot stays unread and holds up no other" % ((sid,) + fault))
+        if fault and not out:
+            raise InboxUnreadable("inbox of %s cannot be claimed (%s)" % (sid, fault[1]))
     return out
 
 
@@ -1091,12 +1112,16 @@ def restore(sid, mid):
         # The exec stamp said "the recipient read it"; it didn't. Retract it so the sender's receipt
         # reads pending again (_sent_receipts drops an exec that a later unexec retracts).
         _tl_append("messages.jsonl", {"t": int(time.time()), "ev": "unexec", "id": mid})
+    _take_receipt_back(head)
+    _mark_pending(sid)                   # new/ is non-empty again -> raise the marker
+    return RESTORED
+
+def _take_receipt_back(head):
+    """Cross-host mail: retract the read its claim implied. `head`: the message's header block."""
     meta = {}
     for ln in head.splitlines():
         k, _, v = ln.partition(": "); meta[k.lower()] = v
-    _queue_read_receipt(meta, unread=True)   # cross-host: retract the read the claim implied
-    _mark_pending(sid)                   # new/ is non-empty again -> raise the marker
-    return RESTORED
+    _queue_read_receipt(meta, unread=True)
 
 def restore_stranded(data):
     """POST /restore {id, mids} — the kernel handing back mail it FED and LOST (SdkSession._return_stranded_mail,
@@ -1106,17 +1131,20 @@ def restore_stranded(data):
     not-injected push takes), and the session is woken so it re-delivers now; the retry pass covers a session that
     cannot take the wake yet. Answers {ok, restored: [...], missing: [...]}: `missing` are ids no longer in cur/
     (recalled, swept, never claimed, or unsafe as a path) — the caller's cue NOT to re-feed them on its own. 400
-    for a malformed ask (no safe session id, mids not a list of strings)."""
+    for a malformed ask (no safe session id, mids not a list of strings). 503 when a message could be neither put
+    back nor noted for the retry loop (a full disk): the kernel then keeps its copy of the whole banner and feeds it
+    again itself, so what this same call did put back can come twice, and nothing is lost."""
     sid = str(data.get("id") or "")
     mids = data.get("mids")
     if not sid or not _safe_id(sid) or not isinstance(mids, list) or not mids \
             or not all(isinstance(m, str) and m for m in mids):
         return {"ok": False, "error": "id and a list of message ids required"}, 400
-    restored, missing, unknown = [], [], []
+    restored, missing, unknown, unnamed = [], [], [], []
     for mid in mids:
         r = restore(sid, mid) if _safe_id(mid) else RESTORE_MISSING
-        if r == RESTORE_UNKNOWN:
-            _hold_claim(sid, mid)                    # the fourth UNKNOWN site: recorded for the retry loop, the exec row retracted
+        if r == RESTORE_UNKNOWN and not _hold_claim(sid, mid):   # the fourth UNKNOWN site: recorded for the retry loop,
+            unnamed.append(mid)                                  # the exec row retracted; or on no file at all
+            continue
         (restored if r == RESTORED else unknown if r == RESTORE_UNKNOWN else missing).append(mid)
     if restored:
         _doubt_forget(sid, restored)                 # handed back: pending mail again, no longer a post awaiting its answer
@@ -1126,6 +1154,9 @@ def restore_stranded(data):
     if unknown:
         _log("restore for %s: %d message(s) could not be answered for (cur/ unreadable); held (mail-held/), neither put back "
              "nor re-fed, the retry loop puts them back once cur/ reads: %s" % (sid, len(unknown), ", ".join(unknown)))
+    if unnamed:
+        return {"ok": False, "error": "%d message(s) could be neither put back nor noted; keep them" % len(unnamed),
+                "restored": restored, "missing": missing, "unknown": unknown + unnamed}, 503
     return {"ok": True, "restored": restored, "missing": missing, "unknown": unknown}, 200
 
 def _queue_read_receipt(meta, unread=False, dmid=""):
@@ -2309,9 +2340,15 @@ def _drain_locked(sid):
             count = count + 1 if now - last <= WINDOW else 1
             if count > MAX:
                 return {"messages": [], "paused": True}
-            STREAKS[sid] = (count, now)
-            return {"messages": read_box(sid, consume=True), "paused": False}
+            msgs = read_box(sid, consume=True)
+            STREAKS[sid] = (count, now)              # after the claim: one that fails is no turn, or it would pause the mail that can be claimed
+            return {"messages": msgs, "paused": False}
         except InboxUnreadable as e:
+            if "cannot be listed" not in str(e):
+                # nothing in it can be claimed (a full disk): a turn's end goes on without its mail, as by the loop guard. The Stop
+                # hook makes one more turn of a fault's words, so of these at every turn's end; the retry pass brings the mail when it
+                # can, the log has the reason, and /inbox tells whoever asks
+                return {"messages": [], "paused": True}
             # the box cannot be listed: a fault the caller can show (the /drain handler answers 503 with it, the push
             # skips the box with one line), never an empty drain
             return {"messages": [], "paused": False, "unreadable": str(e)}
@@ -2383,90 +2420,110 @@ def _sweep_orphans():
     by_id = {a["id"]: a for a in live}
     by_name = {a["name"]: a for a in live}
     now = time.time()
-    for box in MAILROOT.iterdir():
-        if not box.is_dir() or box.name in by_id:      # live recipient -> not orphaned
+    try:
+        for box in MAILROOT.iterdir():
+            try:
+                _sweep_box(box, live, by_id, by_name, now)
+                _say_fault_once("sweep " + box.name, None)
+            except Exception as e:                     # one box's fault is not the others'
+                _say_fault_once("sweep " + box.name, "the orphan sweep could not finish with %s: %s" % (box.name, _bare(e)))
+    finally:
+        _sweep_gone_doubts(live, by_id)
+
+_GIVEN_UP = set()   # ("note" or "row", mid): the parts of a bounce that are done while a later one fails, so that no sweep does them again
+
+def _sweep_box(box, live, by_id, by_name, now):
+    """_sweep_orphans for one mailbox."""
+    if not box.is_dir() or box.name in by_id:      # live recipient -> not orphaned
+        return
+    newd = box / "new"
+    if not newd.is_dir():
+        return
+    recip = _name_for_id(box.name, rows=live)  # dead by construction: the registry names it, no fetch
+    try:
+        files = list(newd.iterdir())
+    except OSError as e:
+        _say_inbox_unreadable_once(box.name, "inbox of %s cannot be listed (%s: %s)" % (box.name, type(e).__name__, str(e)[:120]))
+        return                                      # skipped with a line, never bounced or tidied
+    _INBOX_UNREADABLE_SAID.discard(box.name)        # listed: a later fault is a new spell
+    for f in files:
+        if not f.is_file():
             continue
-        newd = box / "new"
-        if not newd.is_dir():
-            continue
-        recip = _name_for_id(box.name, rows=live)  # dead by construction: the registry names it, no fetch
         try:
-            files = list(newd.iterdir())
+            text = f.read_text(errors="replace")
+        except FileNotFoundError:
+            continue
         except OSError as e:
-            _say_inbox_unreadable_once(box.name, "inbox of %s cannot be listed (%s: %s)" % (box.name, type(e).__name__, str(e)[:120]))
-            continue                                    # skipped with a line, never bounced or tidied
-        _INBOX_UNREADABLE_SAID.discard(box.name)        # listed: a later fault is a new spell
-        for f in files:
-            if not f.is_file():
-                continue
-            try:
-                text = f.read_text(errors="replace")
-            except FileNotFoundError:
-                continue
-            except OSError as e:
-                # a dead recipient's box has no drain to meet an unreadable file, so the sweep moves
-                # it aside the way read_box does (review find, 2026-09-08); before, it skipped the
-                # file on every pass and the marker stayed latched for a session that will never read
-                _mail_unreadable(f, box.name, e)
-                continue
-            except Exception:
-                continue
-            meta = {}
-            head, _, body = text.partition("\n\n")
-            for ln in head.splitlines():
-                k, _, v = ln.partition(": "); meta[k.lower()] = v
-            if meta.get("x-park"):                           # deliberate handoff -> lives until revival; never bounce/expire
-                continue
-            try:
-                if now - f.stat().st_mtime < ORPHAN_GRACE:   # fresh -> let a resume claim it
-                    continue
-            except Exception:
-                continue
-            s = _live_sender(meta, by_id, by_name)
-            if s:                                      # bounce to the live sender + wake it
-                bounce = ("↩ UNDELIVERED — your message to '%s' was never read; that session "
-                          "has exited. Resend or route elsewhere.\nOriginal: %s"
-                          % (recip, " ".join(body.split())[:160]))
-                try:
-                    deliver(s["id"], "Romp Postal Service", "", bounce)
-                    threading.Thread(target=_push, args=(s["id"], s), daemon=True).start()
-                except DeliveryNotRecorded as e:
-                    # The bounce note was REFUSED (its row could not land). Destroying the orphan now
-                    # would lose the mail with no notice and no row — deliver() never refused before
-                    # 2026-09-08, so this arm is new. Keep the file; the next sweep retries.
-                    _say_refused_once("orphan sweep", "the bounce note for %s" % f.name, e)
-                    continue
-                except Exception as e:
-                    _log("bounce to %s failed: %s" % (s["name"], e))
-                _refusal_over("orphan sweep")
-            # the destroy is the message's TERMINAL EVENT — record it on the original mid, the
-            # way _bounce_apply records a peer's refusal (the user 2026-08-24): without this row
-            # the ledger's last word stayed "sent", and the timeline's pending flag had to lean
-            # on an age window / recipient liveness — which a same-sid REVIVAL then flips back
-            # to pending for mail that no longer exists. The ledger is now terminal-complete.
-            # The row lands BEFORE the unlink (2026-09-08), the batch's rule: a destroy that could
-            # not be recorded does not happen; the file waits for the next sweep.
-            if not _tl_append("messages.jsonl", {"t": int(time.time()), "ev": "bounced", "id": f.name,
-                                                 "to": recip or "?",
-                                                 "why": "recipient exited; unread mail destroyed by the orphan sweep"}):
-                continue
-            try:
-                f.unlink()
-            except Exception:
-                pass
-        _mark_pending(box.name)                         # bounced orphans may have emptied new/
-        try:                                            # tidy: drop the mailbox if nothing's left
-            if all(_dir_empty(box / d) for d in ("new", "cur", "tmp")) \
-                    and not any(p.is_file() for p in box.iterdir()):
-                # …and no `.corrupt-*` sidecar beside the three dirs: a file moved aside is evidence
-                # the tidy must not sweep away with the empty box (review find, 2026-09-08). _dir_empty
-                # answers None for a directory that cannot be read, and all() over a None is False (an
-                # is_dir() that read False there on 3.14 dropped the unreadable new/ from the check and the
-                # box, mail and all, was removed)
-                shutil.rmtree(box, ignore_errors=True)
+            # a dead recipient's box has no drain to meet an unreadable file, so the sweep moves
+            # it aside the way read_box does (review find, 2026-09-08); before, it skipped the
+            # file on every pass and the marker stayed latched for a session that will never read
+            _mail_unreadable(f, box.name, e)
+            continue
         except Exception:
-            pass
-    _sweep_gone_doubts(live, by_id)
+            continue
+        meta = {}
+        head, _, body = text.partition("\n\n")
+        for ln in head.splitlines():
+            k, _, v = ln.partition(": "); meta[k.lower()] = v
+        if meta.get("x-park"):                           # deliberate handoff -> lives until revival; never bounce/expire
+            continue
+        try:
+            if now - f.stat().st_mtime < ORPHAN_GRACE:   # fresh -> let a resume claim it
+                continue
+        except Exception:
+            continue
+        s = _live_sender(meta, by_id, by_name)
+        if s and ("note", f.name) not in _GIVEN_UP:    # bounce to the live sender + wake it
+            bounce = ("↩ UNDELIVERED — your message to '%s' was never read; that session "
+                      "has exited. Resend or route elsewhere.\nOriginal: %s"
+                      % (recip, " ".join(body.split())[:160]))
+            try:
+                deliver(s["id"], "Romp Postal Service", "", bounce)
+                threading.Thread(target=_push, args=(s["id"], s), daemon=True).start()
+            except DeliveryNotRecorded as e:
+                # The bounce note was REFUSED (its row could not land). Destroying the orphan now
+                # would lose the mail with no notice and no row — deliver() never refused before
+                # 2026-09-08, so this arm is new. Keep the file; the next sweep retries.
+                _say_refused_once("orphan sweep", "the bounce note for %s" % f.name, e)
+                continue
+            except Exception as e:
+                # no room for the note (a full disk still has some for a row, and an unlink needs none), or the sender's box is
+                # shut: the mail waits like that of a refused note, or its sender would never hear of it (2026-12-25)
+                _say_fault_once("bounce " + s["id"], "bounce to %s failed: %s; the mail stays for the next sweep" % (s["name"], _bare(e)))
+                continue
+            _GIVEN_UP.add(("note", f.name))
+            _say_fault_once("bounce " + s["id"], None)
+            _refusal_over("orphan sweep")
+        # the destroy is the message's TERMINAL EVENT — record it on the original mid, the
+        # way _bounce_apply records a peer's refusal (the user 2026-08-24): without this row
+        # the ledger's last word stayed "sent", and the timeline's pending flag had to lean
+        # on an age window / recipient liveness — which a same-sid REVIVAL then flips back
+        # to pending for mail that no longer exists. The ledger is now terminal-complete.
+        # The row lands BEFORE the unlink (2026-09-08), the batch's rule: a destroy that could
+        # not be recorded does not happen; the file waits for the next sweep.
+        if ("row", f.name) not in _GIVEN_UP and not _tl_append("messages.jsonl", {
+                "t": int(time.time()), "ev": "bounced", "id": f.name, "to": recip or "?",
+                "why": "recipient exited; unread mail destroyed by the orphan sweep"}):
+            continue
+        _GIVEN_UP.add(("row", f.name))
+        try:
+            f.unlink(missing_ok=True)
+        except OSError as e:
+            _say_fault_once("unlink " + f.name, "bounced mail %s for %s could not be removed: %s" % (f.name, box.name, _bare(e)))
+            continue
+        _GIVEN_UP.difference_update((("note", f.name), ("row", f.name)))
+    _mark_pending(box.name)                         # bounced orphans may have emptied new/
+    try:                                            # tidy: drop the mailbox if nothing's left
+        if all(_dir_empty(box / d) for d in ("new", "cur", "tmp")) \
+                and not any(p.is_file() for p in box.iterdir()):
+            # …and no `.corrupt-*` sidecar beside the three dirs: a file moved aside is evidence
+            # the tidy must not sweep away with the empty box (review find, 2026-09-08). _dir_empty
+            # answers None for a directory that cannot be read, and all() over a None is False (an
+            # is_dir() that read False there on 3.14 dropped the unreadable new/ from the check and the
+            # box, mail and all, was removed)
+            shutil.rmtree(box, ignore_errors=True)
+    except Exception:
+        pass
 
 WHY_CUT_AND_GONE = "the session ended while the message was being handed over; it may not have been read"
 WHY_CUT_AND_AFAR = "handing it over to the session's host was cut short and nothing says that it arrived; it may not have been read"
@@ -2486,23 +2543,38 @@ def _sweep_gone_doubts(live, by_id):
     for sid in sids:
         if sid in by_id or time.monotonic() - _DOUBT_GONE.setdefault(sid, time.monotonic()) < ORPHAN_GRACE:
             continue
-        to = _name_for_id(sid, rows=afar)
-        why = WHY_CUT_AND_AFAR if any(a["id"] == sid for a in afar) else WHY_CUT_AND_GONE
-        mids = _doubt_open(sid, take=True)
-        unsure = list(mids)
         try:
-            for mid in mids:
-                state, m = _claimed_mail(sid, mid)
-                if state == "unreadable" or (m and m["park"]) or (m and not _tell_cut_and_gone(m, to, why, by_id)):
-                    continue
-                unsure.remove(mid)
-        finally:
-            _settle(sid, mids, doubt=unsure)
+            _give_up_doubt(sid, afar, by_id)
+            _say_fault_once("gone " + sid, None)
+        except Exception as e:                       # one session's fault is not the others'
+            _say_fault_once("gone " + sid, "mail in doubt for %s, which is gone, could not be given up: %s" % (sid, _bare(e)))
 
-def _tell_cut_and_gone(m, to, why, by_id):
+def _give_up_doubt(sid, afar, by_id):
+    """_sweep_gone_doubts for one session whose grace is over. One message's fault is not the others': the first is raised at the end."""
+    to = _name_for_id(sid, rows=afar)
+    why = WHY_CUT_AND_AFAR if any(a["id"] == sid for a in afar) else WHY_CUT_AND_GONE
+    mids = _doubt_open(sid, take=True)
+    unsure, fault = list(mids), None
+    try:
+        for mid in mids:
+            try:
+                state, m = _claimed_mail(sid, mid)
+                if state == "unreadable" or (m and m["park"]) or (m and not _tell_cut_and_gone(sid, m, to, why, by_id)):
+                    continue
+            except Exception as e:
+                fault = fault or e
+                continue
+            unsure.remove(mid)
+    finally:
+        _settle(sid, mids, doubt=unsure)
+    if fault:
+        raise fault
+
+def _tell_cut_and_gone(sid, m, to, why, by_id):
     """One message of _sweep_gone_doubts: the note to its live sender, then its rows. False: not recorded, the next sweep tries again."""
+    head = (MAILROOT / sid / "cur" / m["id"]).read_text(errors="replace").partition("\n\n")[0]
     s = by_id.get(m["from_id"])
-    if s:
+    if s and ("note", m["id"]) not in _GIVEN_UP:
         note = ("↩ MAY NOT HAVE ARRIVED — your message to '%s': %s. Resend or route elsewhere if it matters.\nOriginal: %s"
                 % (to, why, " ".join(m["body"].split())[:160]))
         try:
@@ -2510,11 +2582,17 @@ def _tell_cut_and_gone(m, to, why, by_id):
         except DeliveryNotRecorded as e:
             _say_refused_once("orphan sweep", "the note for %s" % m["id"], e)
             return False
+        _GIVEN_UP.add(("note", m["id"]))
         threading.Thread(target=_push, args=(s["id"], s), daemon=True).start()
         _refusal_over("orphan sweep")
-    # the claim's exec row said "read"; retracted as _bounce_oversize retracts it, so the receipt reads bounced
+    # the claim's exec row said "read"; retracted as _bounce_oversize retracts it, so the receipt reads bounced, and a sender
+    # on another host no longer reads "read"
+    _take_receipt_back(head)
     _tl_append("messages.jsonl", {"t": int(time.time()), "ev": "unexec", "id": m["id"]})
-    return _tl_append("messages.jsonl", {"t": int(time.time()), "ev": "bounced", "id": m["id"], "to": to, "why": why})
+    if not _tl_append("messages.jsonl", {"t": int(time.time()), "ev": "bounced", "id": m["id"], "to": to, "why": why}):
+        return False
+    _GIVEN_UP.discard(("note", m["id"]))
+    return True
 
 
 def _warn_stuck_mail():
@@ -2696,7 +2774,9 @@ _OVERSIZE_NAMED = set()   # mids of oversize mail already named in the log: a me
 
 
 def _bounce_oversize(sid, m, reply_tool=False):
-    """One message whose /deliver body alone exceeds _PUSH_MAX_BYTES: it can never ride the live wake
+    """True: it is still claimed and nothing but the record of mail in doubt can name it (_hold_claim); the caller leaves it there.
+
+    One message whose /deliver body alone exceeds _PUSH_MAX_BYTES: it can never ride the live wake
     (the kernel refuses the body before reading it), so it is not posted, and never was going to land
     however often the retry pass re-posted it. A LOCAL sender hears it, the way a peer's refusal reaches
     a sender through _bounce_apply: the message leaves the recipient's box (the drain already claimed it)
@@ -2725,12 +2805,13 @@ def _bounce_oversize(sid, m, reply_tool=False):
             # letting the refusal out here (into _push's catch-all) would leave it in cur/ with no note
             # and no row — the arm the orphan sweep grew the same day (2026-09-08). Put it back under
             # its own id; the next pass re-claims it and retries the bounce once the log writes again.
+            stuck = False
             if restore(sid, mid) == RESTORE_UNKNOWN:
-                _hold_claim(sid, mid)                # cur/ unreadable: recorded for the retry loop, the exec row retracted
+                stuck = not _hold_claim(sid, mid)    # cur/ unreadable: recorded for the retry loop, the exec row retracted
                 _log("push to %s: the oversize message %s could not be put back (cur/ unreadable); its claim is held "
                      "for the retry loop" % (sid, mid))
             _say_refused_once("oversize bounce", "the note for %s" % mid, e)
-            return
+            return stuck
         _refusal_over("oversize bounce")
         # The drain's claim stamped an exec row ("the recipient read it"); the message was returned, not
         # read. Retract it the way restore() does, so the sender's receipt (check_sent, `romp mail sent`)
@@ -2741,18 +2822,19 @@ def _bounce_oversize(sid, m, reply_tool=False):
                                       "host": "", "why": why})
         _log("push to %s: message %s is %d bytes, over the %d-byte /deliver limit; bounced to its sender %s"
              % (sid, mid, n, _PUSH_MAX_BYTES, frm_id))
-        return
-    r = restore(sid, mid)
+        return False
+    r, stuck = restore(sid, mid), False
     if r == RESTORE_MISSING:                             # gone from cur/: a re-send is the only way to keep the mail
         deliver(sid, m.get("from", "?"), frm_id, m.get("body", ""), park=m.get("park", False),
                 kind=m.get("kind", ""), from_host=m.get("from_host", ""), relayed=bool(m.get("relayed")))
     elif r == RESTORE_UNKNOWN:                           # cur/ unreadable: neither re-sent nor marked; held for the retry loop
-        _hold_claim(sid, mid)
+        stuck = not _hold_claim(sid, mid)
         _log("push to %s: the oversize message %s could not be put back (cur/ unreadable); its claim is held" % (sid, mid))
     if mid not in _OVERSIZE_NAMED:
         _OVERSIZE_NAMED.add(mid)
         _log("push to %s: message %s is %d bytes, over the %d-byte /deliver limit, and has no local sender "
              "to bounce to; it waits in new/ for the turn-end drain" % (sid, mid, n, _PUSH_MAX_BYTES))
+    return stuck
 
 
 # MAIL IN DOUBT (2026-11-01). A /deliver that went out and got no answer within the bus's cap (the kernel under load after a
@@ -2768,10 +2850,14 @@ def _bounce_oversize(sid, m, reply_tool=False):
 # or the last byte of /drain's or /inbox's answer is out) or is back in new/. A bus stopped in between, and every restart stops one,
 # used to leave the mail in cur/, where no start looks: nobody got it, and its sender read "pending" or "read". Now the next bus finds
 # it in the record and asks the kernel about it, which knows the ids it took. What this process itself is handing over is in
-# _IN_HAND as well, and nobody asks about that.
+# _IN_HAND as well, and nobody asks about that. What was not handed over and can be neither put back nor noted in mail-held (a full
+# disk: a rename needs room too) stays here and is asked about like the rest; while this record cannot be written either, the bus
+# goes by its memory (_DOUBT_UNSAVED).
 _DOUBT_ASKING = set()   # sids a push is asking the kernel about right now: one asker per session
 _DOUBT_FAULT_SAID = set()   # sids whose unreadable record was said (cleared by its next clean read)
 _DOUBT_UNWRITTEN = [False]  # the record's write fault said once per spell: it is written for every delivery
+_DOUBT_UNSAVED = {}     # sid -> the record as it should be, while the file cannot be made to say it: good for as long as this process lives,
+#                         so every retry pass tries the file again, and so does a restart of the bus's own (_save_doubts)
 _IN_HAND = {}           # (sid, mid) -> the thread handing it over. A message put back and taken again is its last taker's to settle
 _DOUBT_REFUSED = {}     # sid -> since when (monotonic) the kernel has refused every ask about its mail with a status
 DOUBT_PATIENCE = 60     # seconds of that before all of it goes back in new/: a duplicate beats mail nobody receives
@@ -2781,6 +2867,8 @@ def _doubt_read(sid):
     """The ids in mail-in-doubt/<sid>, oldest first ([] when there is none); None when the record cannot be read: the push
     then records nothing new and asks about nothing, so it puts mail back as it did before the record existed, and the
     next pass reads the record again (said once per fault spell)."""
+    if sid in _DOUBT_UNSAVED:
+        return list(_DOUBT_UNSAVED[sid])
     try:
         text = (MAILDOUBT / sid).read_text(errors="replace")   # a damaged line is no id and is passed over, not a fault
     except FileNotFoundError:
@@ -2799,23 +2887,38 @@ def _doubt_read(sid):
 
 
 def _doubt_write(sid, mids):
-    """Replace mail-in-doubt/<sid> with `mids` (temp + rename; removed when empty). Caller holds _lock. False on a fault."""
+    """Replace mail-in-doubt/<sid> with `mids` (temp + rename; removed when empty). Caller holds _lock. False on a fault:
+    then this process remembers them, and goes by that until the file is written again."""
     p = MAILDOUBT / sid
     try:
         if not mids:
             p.unlink(missing_ok=True)
+            _DOUBT_UNSAVED.pop(sid, None)
             return True
         MAILDOUBT.mkdir(parents=True, exist_ok=True)
         tmp = MAILDOUBT / (".%s.tmp" % sid)          # a leading dot: never read as a session's record (_safe_id)
         tmp.write_text("".join(m + "\n" for m in mids))
         os.replace(tmp, p)
-        _DOUBT_UNWRITTEN[0] = False
+        _DOUBT_UNSAVED.pop(sid, None)
+        if not _DOUBT_UNSAVED:
+            _DOUBT_UNWRITTEN[0] = False
         return True
     except OSError as e:
+        _DOUBT_UNSAVED[sid] = list(mids)
         if not _DOUBT_UNWRITTEN[0]:
             _DOUBT_UNWRITTEN[0] = True
             _log("mail in doubt for %s: its record could not be written (%s)" % (sid, type(e).__name__))
         return False
+
+
+def _save_doubts():
+    """Write down what only this process knows of the records, where that works now: a stop would lose it. False: some mail is still
+    named nowhere else."""
+    for sid in list(_DOUBT_UNSAVED):
+        with _lock:
+            if sid in _DOUBT_UNSAVED:
+                _doubt_write(sid, _DOUBT_UNSAVED[sid])
+    return not any(_DOUBT_UNSAVED.values())
 
 
 def _doubt_add(sid, mids):
@@ -2824,7 +2927,8 @@ def _doubt_add(sid, mids):
         return False
     with _lock:
         have = _doubt_read(sid)
-        return have is not None and (set(mids) <= set(have) or _doubt_write(sid, list(dict.fromkeys(have + list(mids)))))
+        return have is not None and (set(mids) <= set(have) and sid not in _DOUBT_UNSAVED
+                                     or _doubt_write(sid, list(dict.fromkeys(have + list(mids)))))
 
 
 def _doubt_forget(sid, mids):
@@ -2870,9 +2974,9 @@ def _doubt_sids():
     try:
         sids = [f.name for f in MAILDOUBT.iterdir() if f.is_file() and _safe_id(f.name)] if MAILDOUBT.is_dir() else []
     except OSError:
-        return []
+        sids = []
     open_ = []
-    for sid in sids:
+    for sid in dict.fromkeys(sids + list(_DOUBT_UNSAVED)):
         try:
             if _doubt_open(sid):
                 open_.append(sid)
@@ -2904,8 +3008,10 @@ def _claimed_mail(sid, mid):
 def _put_back(sid, msgs):
     """UNCLAIM: put each message back under its ORIGINAL id (restore), so a deferred push doesn't mint a second identity for
     the same message. Only if the file is gone (recalled/swept mid-push) do we fall back to a re-send, which costs a new id
-    but never loses the mail. Returns how many could not be answered for (cur/ unreadable), held for the retry loop."""
-    unknown = 0
+    but never loses the mail. Returns how many could not be answered for (cur/ unreadable, or a full disk: a rename needs
+    room too), held for the retry loop, and the ids of those that could not be noted for it either: the caller leaves
+    them in doubt, for the retry pass to ask about."""
+    unknown, stuck = 0, []
     for m in msgs:
         r = restore(sid, m.get("id", ""))
         if r == RESTORE_MISSING:                     # gone from cur/: a re-send is the only way to keep the mail
@@ -2913,9 +3019,10 @@ def _put_back(sid, msgs):
                     park=m.get("park", False), kind=m.get("kind", ""),
                     from_host=m.get("from_host", ""), relayed=bool(m.get("relayed")))
         elif r == RESTORE_UNKNOWN:                   # cur/ unreadable: neither re-sent nor marked; held for the retry loop
-            _hold_claim(sid, m.get("id", ""))
             unknown += 1
-    return unknown
+            if not _hold_claim(sid, m.get("id", "")):
+                stuck.append(m.get("id", ""))
+    return unknown, stuck
 
 
 def _ask_about_doubt(sid, reply_tool):
@@ -2923,8 +3030,9 @@ def _ask_about_doubt(sid, reply_tool):
     claimed. No answer again, busy, a refusal with a status, or a kernel that cannot be reached: still in doubt (the first
     post's fate is still unknown). Not injected is the kernel's answer about this mail, and mail too large to have been
     posted needs none: back in new/ for the drain. So does all of it once the kernel has refused for DOUBT_PATIENCE, one
-    clock for the session: only an answer about the mail stops it, not a timeout between two refusals.
-    Returns (landed, settled): how many the kernel took, and whether nothing is in doubt any more and nothing went back,
+    clock for the session: only an answer about the mail stops it, not a timeout between two refusals. One whose file cannot
+    be read is passed over, stays in doubt, and holds up no other.
+    Returns (landed, settled): how many the kernel took, and whether nothing else is in doubt any more and nothing went back,
     the push's cue to go on to newer mail."""
     with _lock:
         if sid in _DOUBT_ASKING:
@@ -2942,8 +3050,8 @@ def _ask_about_doubt(sid, reply_tool):
                 _settle(sid, [mid])
                 continue
             if state == "unreadable":
-                settled = False
-                break
+                _say_fault_once("doubt mail " + mid, "mail in doubt for %s: %s cannot be read in cur/; it is passed over until it can" % (sid, mid))
+                continue
             if spent or _deliver_body_bytes(sid, [m], reply_tool) > _PUSH_MAX_BYTES:
                 settled = False                      # too large: no post ever carried it, a stop cut a drain, or its bounce, short
                 back.append(m)
@@ -2965,8 +3073,10 @@ def _ask_about_doubt(sid, reply_tool):
             if resp.get("busy"):
                 break
             back.append(m)
-        unknown = _put_back(sid, back)               # first, then forget: a restart in between re-asks, never strands
-        _settle(sid, [m["id"] for m in back])
+        if settled:
+            _DOUBT_REFUSED.pop(sid, None)            # nothing was refused: what cannot be read keeps no old clock running
+        unknown, stuck = _put_back(sid, back)        # first, then forget: a restart in between re-asks, never strands
+        _settle(sid, [m["id"] for m in back], doubt=stuck)
         if landed or back:
             _log("push to %s: %d message(s) in doubt answered as taken%s" % (
                 sid, landed, ("; %d not taken, restored for the drain backstop%s" % (
@@ -3033,8 +3143,7 @@ def _push(sid, agent):
         chunks, oversize = _push_chunks(sid, [m for m in msgs if m.get("id") in redo], reply_tool)
         newer, newer_oversize = _push_chunks(sid, [m for m in msgs if m.get("id") not in redo], reply_tool)
         chunks, oversize = chunks + newer, oversize + newer_oversize
-        for m in oversize:
-            _bounce_oversize(sid, m, reply_tool)
+        stuck = [m.get("id") for m in oversize if _bounce_oversize(sid, m, reply_tool)]
         held, cause, doubt = [], "", []
         for i, chunk in enumerate(chunks):
             resp = _kernel_post("/deliver", {"id": sid, "text": format_push(chunk, reply_tool)}, timeout=12)
@@ -3059,11 +3168,11 @@ def _push(sid, agent):
                 _PUSH_UNLANDED[sid] = {m.get("id") for m in chunk if m.get("id")}
             break
         if not held and not doubt:
-            unsure = []
+            unsure = stuck
             return bool(landed)
         # Not injected → UNCLAIM (_put_back), every message that is not in doubt.
-        unknown = _put_back(sid, held)
-        unsure = doubt
+        unknown, left = _put_back(sid, held)
+        unsure = doubt + stuck + left
         _log("push to %s deferred (%s); %d msg(s) restored for the drain backstop%s%s%s"
              % (sid, cause, len(held) - unknown, (" after %d landed" % landed) if landed else "",
                 ("; %d kept claimed until the kernel answers for them" % len(doubt)) if doubt else "",
@@ -3233,10 +3342,10 @@ class Handler(BaseHTTPRequestHandler):
         unsure = mids
         try:
             if mids and self._client_left(sid):
-                _put_back(sid, obj["messages"])
+                _, unsure = _put_back(sid, obj["messages"])
             else:
                 self._send(obj)
-            unsure = []
+                unsure = []
         finally:
             _settle(sid, mids, doubt=unsure)
             _tell_moved_aside()
@@ -3657,7 +3766,11 @@ def _should_restart_for_code(boot_fp, cur_fp):
 def _restart_self():
     """Re-exec the bus so it loads the new on-disk code. The listening socket is close-on-exec (Python
     default) so the port frees and the fresh image re-binds (HTTPServer.allow_reuse_address); stdout/stderr
-    stay pointed at server.log. Does not return on success."""
+    stay pointed at server.log. Does not return on success. Mail in doubt that only this process knows of goes into its record
+    first; while it cannot, the bus stays as it is, and the next tick tries again."""
+    if not _save_doubts():
+        _say_fault_once("re-exec", "source changed on disk, but mail in doubt cannot be written down and a restart would lose it; staying on the old code until it can")
+        return
     _log("source changed on disk — re-exec'ing into the new code (pid %d)" % os.getpid())
     try:
         os.execv(sys.executable, [sys.executable, _SRC, "serve"])
@@ -3748,19 +3861,28 @@ def _hold_claim(sid, mid):
     """restore() answered UNKNOWN for a claimed message (cur/ cannot be read): record the claim in mail-held/<sid> so the
     retry loop puts it back once cur/ reads (_retry_held_claims), and retract the exec stamp meanwhile, so the sender's
     receipt reads pending rather than read for mail the recipient never saw. Before this, no road revisited cur/: the
-    claim stood forever with the exec row standing (the lows PR's round two, 2026-09-14)."""
+    claim stood forever with the exec row standing (the lows PR's round two, 2026-09-14).
+
+    Returns whether a file names the claim now, so that it can be settled. On a full disk none may: the mail stays in doubt
+    then, and its exec row stands. One that is in doubt already, and in nobody's hands, is not noted here as well: the retry
+    pass asks about it, and by both roads it would go out twice."""
     if not (_safe_id(sid) and _safe_id(mid)):
-        return
-    try:
-        MAILHELD.mkdir(parents=True, exist_ok=True)
-        m = MAILHELD / sid
-        have = set(m.read_text(errors="replace").split()) if m.exists() else set()
-        if mid not in have:
-            with open(m, "a") as f:
-                f.write(mid + "\n")
-    except OSError as e:
-        _log("held claim %s for %s: the marker could not be written (%s); the claim stands in cur/ unrecorded" % (mid, sid, e))
+        return False
+    with _lock:
+        if mid in _doubt_open(sid):
+            return sid not in _DOUBT_UNSAVED
+        try:
+            MAILHELD.mkdir(parents=True, exist_ok=True)
+            m = MAILHELD / sid
+            have = set(m.read_text(errors="replace").split()) if m.exists() else set()
+            if mid not in have:
+                with open(m, "a") as f:
+                    f.write(mid + "\n")
+        except OSError as e:
+            _log("held claim %s for %s: the marker could not be written (%s); the claim stands in cur/ unrecorded" % (mid, sid, e))
+            return False
     _tl_append("messages.jsonl", {"t": int(time.time()), "ev": "unexec", "id": mid})
+    return True
 
 
 def _retry_held_claims():
@@ -3773,27 +3895,36 @@ def _retry_held_claims():
     except OSError:
         return
     for m in markers:
-        sid = m.name
-        try:
-            mids = [x for x in m.read_text(errors="replace").split() if _safe_id(x)]
-        except OSError:
-            continue
-        keep = []
-        for mid in mids:
-            r = restore(sid, mid)
-            if r == RESTORE_UNKNOWN:
-                keep.append(mid)
-            elif r == RESTORED:
-                _log("held claim %s for %s put back in new/ (cur/ reads again)" % (mid, sid))
-        try:
-            if keep:
-                m.write_text("".join(x + "\n" for x in keep))
-            else:
-                m.unlink()
-        except OSError as e:
-            _log("held claims marker for %s could not be rewritten (%s)" % (sid, e))
-        if len(keep) != len(mids):
-            _mark_pending(sid)                      # what came back is pending mail: the retry below pushes it
+        with _lock:                                 # from the read to the rewrite: a claim noted in between would be wiped
+            _retry_held(m)
+
+
+def _retry_held(m):
+    """_retry_held_claims for one session's marker. Caller holds _lock."""
+    sid = m.name
+    try:
+        mids = [x for x in m.read_text(errors="replace").split() if _safe_id(x)]
+    except OSError:
+        return
+    keep = []
+    for mid in mids:
+        r = restore(sid, mid)
+        if r == RESTORE_UNKNOWN:
+            keep.append(mid)
+        elif r == RESTORED:
+            _log("held claim %s for %s put back in new/ (cur/ reads again)" % (mid, sid))
+    if keep and keep == mids:
+        return                                      # as it was: not touched
+    try:
+        if keep:
+            tmp = m.with_name(".%s.tmp" % sid)       # whole or not at all; one a stop leaves names no session, and goes with the next pass
+            tmp.write_text("".join(x + "\n" for x in keep))
+            os.replace(tmp, m)
+        else:
+            m.unlink()
+    except OSError as e:
+        _log("held claims marker for %s could not be rewritten (%s)" % (sid, e))
+    _mark_pending(sid)                              # what came back is pending mail: the retry below pushes it
 
 
 def _retry_pending():
@@ -3813,6 +3944,7 @@ def _retry_pending():
     restore() could not answer for (mail-held/) are put back first, so their mail is pending mail this
     same pass (2026-09-14). A session with mail in doubt (mail-in-doubt/, see _push) is visited whether or not
     new/ holds more, since that mail sits claimed in cur/ until the kernel answers for it (2026-11-01)."""
+    _save_doubts()
     _retry_held_claims()
     doubt = _doubt_sids()
     if doubt and _push_disabled():
@@ -3820,11 +3952,11 @@ def _retry_pending():
             mids = unsure = _doubt_open(sid, take=True)       # lesser fault than mail nobody gets)
             try:
                 got = [(mid,) + _claimed_mail(sid, mid) for mid in mids]
-                _put_back(sid, [m for _, st, m in got if st == "present"])
-                unsure = [mid for mid, st, _ in got if st == "unreadable"]
+                _, stuck = _put_back(sid, [m for _, st, m in got if st == "present"])
+                unsure = stuck + [mid for mid, st, _ in got if st == "unreadable"]
                 _say_fault_once("retry " + sid, None)
             except Exception as e:
-                _say_fault_once("retry " + sid, "mail in doubt for %s could not be put back: %s" % (sid, e))
+                _say_fault_once("retry " + sid, "mail in doubt for %s could not be put back: %s" % (sid, _bare(e)))
             finally:
                 _settle(sid, mids, doubt=unsure)
         doubt = []

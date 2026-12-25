@@ -26,16 +26,22 @@ SECOND = h.second_command()
 SHORT = [h.FAMILIES.index(f) for f in dict.fromkeys(h.FAMILIES)]
 # planted mistake -> a scenario that is known to meet it, tried first
 MET_BY = {
-    "ambiguous-name-guessed": 95, "bounced-mail-asked-about": 5, "claim-lost-at-start": 9, "claim-not-recorded": 0, "cut-claims-left": 5,
-    "cut-row-swallows-the-next": 45, "damage-unsaid": 59, "doubled-after-late-answer": 3, "doubt-given-up-by-the-records-age": 37,
-    "doubt-of-the-gone-kept": 37, "a-session-once-missed-is-gone": 37, "header-dropped": 4,
-    "id-repeated": 0, "loop-guard-off-by-one": 28, "lost-unexec-row": 0, "mail-in-hand-asked-about": 72, "marker-not-cleared": 0, "newlines-kept": 0,
-    "orphan-grace-inclusive": 34, "oversize-note-missing": 63, "park-flag-lost": 9, "patience-a-second-short": 20, "patience-by-the-time-of-day": 20,
-    "recall-left-open": 107, "receipt-missing": 12, "refusal-text": 31, "refusals-never-over": 20, "refused-banner-not-first": 75,
-    "retry-never-ends": 3, "row-before-publish": 10, "row-keys-reordered": 0, "shorter-deliver-limit": 1, "temp-left-behind": 0,
-    "token-not-checked": 4, "torn-flags-open": 50, "unwritten-row-accepted": 2, "warned-twice": 3, "wrong-box": 3, "wrong-status": 92}
+    "a-fault-with-its-path-is-new-each-time": 129, "a-session-once-missed-is-gone": 37, "ambiguous-name-guessed": 95, "bounced-mail-asked-about": 5,
+    "claim-lost-at-start": 9, "claim-not-recorded": 0, "cut-claims-left": 5, "cut-row-swallows-the-next": 45, "damage-unsaid": 59,
+    "doubled-after-late-answer": 3, "doubt-given-up-by-the-records-age": 37, "doubt-of-the-gone-kept": 37, "header-dropped": 4, "id-repeated": 0,
+    "kernel-told-the-bus-holds-it": 120, "loop-guard-off-by-one": 28, "lost-unexec-row": 0, "mail-in-doubt-noted-as-well": 120,
+    "mail-in-hand-asked-about": 72, "marker-not-cleared": 0, "newlines-kept": 0, "note-rewritten-in-place": 125,
+    "nothing-claimed-counts-as-a-turn": 137, "nothing-claimed-reads-as-no-mail": 10, "old-clock-beside-the-unreadable": 137,
+    "one-fault-ends-the-sweep": 129, "one-message-stops-the-claim": 10, "one-sender-ends-the-session": 129, "orphan-grace-inclusive": 34,
+    "oversize-note-missing": 63, "park-flag-lost": 9, "patience-a-second-short": 20, "patience-by-the-time-of-day": 20, "recall-left-open": 107,
+    "receipt-missing": 12, "refusal-text": 31, "refusals-never-over": 20, "refused-banner-not-first": 75, "retry-never-ends": 3,
+    "room-again-and-nothing-written": 133, "row-before-publish": 10, "row-keys-reordered": 0, "shorter-deliver-limit": 1, "stuck-mail-settled": 120,
+    "temp-left-behind": 0, "token-not-checked": 4, "told-again-at-every-sweep": 142, "torn-flags-open": 50, "unread-mail-destroyed-untold": 142,
+    "unreadable-mail-in-the-way": 129, "unwritten-record-forgotten": 120, "unwritten-row-accepted": 2, "warned-twice": 3, "wrong-box": 3,
+    "wrong-status": 92}
 QUICK = ["doubled-after-late-answer", "claim-lost-at-start", "row-before-publish", "retry-never-ends", "wrong-box", "id-repeated", "mail-in-hand-asked-about",
-         "patience-by-the-time-of-day", "cut-row-swallows-the-next"]
+         "patience-by-the-time-of-day", "cut-row-swallows-the-next", "stuck-mail-settled", "note-rewritten-in-place",
+         "one-message-stops-the-claim", "room-again-and-nothing-written", "unread-mail-destroyed-untold", "one-sender-ends-the-session"]
 
 
 def tearDownModule():

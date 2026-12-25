@@ -14,10 +14,11 @@ use std::time::{Duration, Instant};
 /// What the bus takes in one body; the kernel takes as much.
 const BODY_MAX: usize = 1024 * 1024;
 const LINE_MAX: usize = 65536;
-/// How long a client may leave an answer unread. Python waits for ever; but work ends with its answer, and a bus waits for its work.
-const ANSWER_WAIT: Duration = Duration::from_secs(30);
-/// How long a client may take to close after an answer with mail in it, before it counts as read.
-const END_WAIT: Duration = Duration::from_secs(1);
+/// How long a client may leave its answer where it is, which is how long the clients themselves wait: while the answer goes out, after each
+/// piece it takes (a write that times out with a part gone is begun again, so one that takes no more is given up within twice this), and
+/// after one with mail in it until it closes, before that counts as read. Python waits for ever, or not at all; but work ends with its
+/// answer, and a bus that is to go waits for its work.
+pub const CLIENT_WAIT: Duration = crate::client::WAIT;
 
 pub struct Request {
     pub method: String,
@@ -65,7 +66,7 @@ fn latin(bytes: &[u8]) -> String {
 
 impl Wire<'_> {
     pub fn new(stream: TcpStream, clock: &Clock) -> Wire<'_> {
-        let _ = stream.set_write_timeout(Some(ANSWER_WAIT));
+        let _ = stream.set_write_timeout(Some(CLIENT_WAIT));
         Wire { stream: BufReader::new(stream), clock, is_old: true }
     }
 
@@ -84,16 +85,16 @@ impl Wire<'_> {
         }
     }
 
-    /// After an answer: whether the client read it to its end, waiting a moment for its own. It closes in order then; with bytes left
+    /// After an answer: whether the client read it to its end, waiting so long for its own. It closes in order then; with bytes left
     /// unread its system sends a reset, on macOS and Linux alike. One that closed before all of the answer was there has it still to
     /// acknowledge, and its reset follows its end. In doubt the answer was read, for mail is never handed out twice.
-    pub fn was_read(&self) -> bool {
+    pub fn was_read(&self, wait: Duration) -> bool {
         let mut stream = self.stream.get_ref();
-        // this fails only on a connection that is gone, and there a read does not wait
-        let _ = stream.set_read_timeout(Some(END_WAIT));
         let _ = stream.shutdown(Shutdown::Write);
-        let (start, mut rest) = (Instant::now(), [0; 512]);
-        while start.elapsed() < END_WAIT {
+        let (until, mut rest) = (Instant::now() + wait, [0; 512]);
+        while let Some(left) = until.checked_duration_since(Instant::now()).filter(|left| !left.is_zero()) {
+            // this fails only on a connection that is gone, and there a read does not wait
+            let _ = stream.set_read_timeout(Some(left));
             match stream.read(&mut rest) {
                 Ok(0) => return !has_unacknowledged(stream) && matches!(stream.take_error(), Ok(None)),
                 Ok(_) => {} // more than the one request; left unread here it would become a reset there
@@ -390,6 +391,8 @@ mod tests {
         assert_eq!(pairs("X: \u{e9} \u{ff}\r\nFrom x\r\n y\r\nG: 1\r\n"), "x=\u{e9} \u{ff}|g=1");
     }
 
+    const MOMENT: Duration = Duration::from_secs(1);
+
     /// Whether an answer with a body of `size` counts as read by a client that does `then` with its end of the connection, whose bytes
     /// it is told the number of; and how long that took.
     fn is_read(size: usize, then: impl FnOnce(TcpStream, usize) + Send) -> (bool, Duration) {
@@ -407,7 +410,7 @@ mod tests {
             let client = s.spawn(move || then(client, whole));
             let is_out = wire.answer(&reply).is_ok();
             let start = Instant::now();
-            let is_read = is_out && wire.was_read();
+            let is_read = is_out && wire.was_read(MOMENT);
             let took = start.elapsed();
             client.join().unwrap();
             (is_read, took)
@@ -420,7 +423,7 @@ mod tests {
         for (size, times) in [(10, 300), (5_000, 300), (3_000_000, 10)] {
             for i in 0..times {
                 let (all, took) = is_read(size, |mut c, whole| if i % 2 == 0 { read(&c, whole) } else { assert_eq!(c.read_to_end(&mut Vec::new()).unwrap(), whole) });
-                assert!(all && took < END_WAIT, "{size} {took:?}");
+                assert!(all && took < MOMENT, "{size} {took:?}");
                 // about the moment of the answer, before it or after
                 assert!(!is_read(size, |_, _| ()).0, "{size}, and gone at once");
             }
@@ -436,9 +439,13 @@ mod tests {
         }).0);
         let (all, took) = is_read(10, |c, whole| {
             read(&c, whole);
-            std::thread::sleep(2 * END_WAIT);
+            std::thread::sleep(2 * MOMENT);
         });
-        assert!(all && took >= END_WAIT && took < 2 * END_WAIT, "{took:?}");
+        assert!(all && took >= MOMENT && took < 2 * MOMENT, "{took:?}");
+        assert!(!is_read(3000, |c, _| {
+            read(&c, 100);
+            std::thread::sleep(MOMENT / 2);
+        }).0, "one that goes in the middle, after a while");
     }
 
     #[test]

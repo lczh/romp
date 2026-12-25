@@ -588,22 +588,22 @@ impl Bus {
         Ok(hits)
     }
 
-    /// Banners the kernel took and lost with a connection: the messages go back to new/, and the session is woken for them.
+    /// Banners the kernel took and lost with a connection: the messages go back to new/, and the session is woken for them. 503 when one can
+    /// be neither put back nor noted: the kernel then keeps its copy of the whole banner and feeds it again itself, so what this same call
+    /// did put back can come twice, and nothing is lost.
     fn restore_stranded(&'static self, data: &Value) -> Answer {
         let sid = given_text(data, "id");
         let mids = data.list("mids");
         if !is_safe_id(&sid) || mids.is_empty() || !mids.iter().all(|m| matches!(m, Value::Str(s) if !s.is_empty())) {
             return Ok(Reply::new(400, object([("ok", Value::Bool(false)), ("error", string(texts::RESTORE_NEEDS))])));
         }
-        let (mut restored, mut missing, mut unknown) = (Vec::new(), Vec::new(), Vec::new());
+        let (mut restored, mut missing, mut unknown, mut unnamed) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
         for mid in mids.iter().map(Look::str) {
             match self.restore(None, &sid, &mid) {
                 Restored::Back => restored.push(mid),
                 Restored::Missing => missing.push(mid),
-                Restored::Unknown => {
-                    self.hold_claim(&sid, &mid);
-                    unknown.push(mid);
-                }
+                Restored::Unknown if self.hold_claim(&self.lock(), &sid, &mid) => unknown.push(mid),
+                Restored::Unknown => unnamed.push(mid),
             }
         }
         if !restored.is_empty() {
@@ -615,6 +615,12 @@ impl Bus {
             say(&fill(texts::RESTORE_HELD, &[&sid, &unknown.len().to_string(), &unknown.join(", ")]));
         }
         let list = |mids: Vec<String>| Value::Array(mids.into_iter().map(Value::Str).collect());
+        if !unnamed.is_empty() {
+            let error = fill(texts::RESTORE_UNNAMED, &[&unnamed.len().to_string()]);
+            unknown.append(&mut unnamed);
+            return Ok(Reply::new(503, object([("ok", Value::Bool(false)), ("error", string(&error)), ("restored", list(restored)), ("missing", list(missing)),
+                                              ("unknown", list(unknown))])));
+        }
         ok(object([("ok", Value::Bool(true)), ("restored", list(restored)), ("missing", list(missing)), ("unknown", list(unknown))]))
     }
 
