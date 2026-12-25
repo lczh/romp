@@ -41254,10 +41254,15 @@ def _caption_rows_since(old, new):
 
 
 # ───────────────────────── view-builder: atoms → chat ChatEvent[] (parity: chat = KEEP) ─────────────────────────
+def _dicts_of(v):
+    """The objects in what a tool's input holds where a list of them belongs; none for anything else, which a model can write there."""
+    return [x for x in v if isinstance(x, dict)] if isinstance(v, list) else []
+
+
 def _edit_diff(inp):
     """A minimal unified-ish diff string for an Edit/MultiEdit tool_use input (the render folds it)."""
-    edits = inp.get("edits") or ([{"old_string": inp.get("old_string", ""),
-                                   "new_string": inp.get("new_string", "")}] if "old_string" in inp else [])
+    edits = _dicts_of(inp.get("edits")) if inp.get("edits") else ([{"old_string": inp.get("old_string", ""),
+                                                                    "new_string": inp.get("new_string", "")}] if "old_string" in inp else [])
     lines = []
     for e in edits:
         for ln in str(e.get("old_string", "")).splitlines():
@@ -42127,7 +42132,7 @@ def _fold_tasks_turn(atoms):
         elif a.get("type") == "assistant":
             for b in (a.get("message") or {}).get("content", []) or []:
                 if isinstance(b, dict) and b.get("type") == "tool_use" and b.get("name") in ("TaskCreate", "TaskUpdate"):
-                    ops.append((b["name"], b.get("input") or {}, b.get("id")))
+                    ops.append((b["name"], b.get("input") if isinstance(b.get("input"), dict) else {}, b.get("id")))
     return results, rejected, ops
 
 
@@ -49179,8 +49184,8 @@ def _session_meta_step(meta, o):
             for blk in (o.get("message") or {}).get("content") or []:
                 if (isinstance(blk, dict) and blk.get("type") == "tool_use"
                         and blk.get("name") in _EDIT_TOOLS):
-                    fp = (blk.get("input") or {}).get("file_path") or \
-                         (blk.get("input") or {}).get("notebook_path")
+                    inp = blk.get("input") if isinstance(blk.get("input"), dict) else {}
+                    fp = inp.get("file_path") or inp.get("notebook_path")
                     if isinstance(fp, str) and fp.startswith("/"):
                         meta["lastEditPath"] = fp
     except Exception:
@@ -51601,7 +51606,10 @@ def build_session(sid, now, live_map=None, path_override=None, tail_cap_t=None, 
                     elif b.get("type") == "tool_use":
                         if b.get("name") in ("TaskCreate", "TaskUpdate"):
                             continue                     # folded into the one todo checklist (see _fold_tasks)
-                        inp = b.get("input") or {}
+                        given = b.get("input") or {}
+                        # a call the harness refused stands in the transcript as the model wrote it: an input, or a list in it, can be
+                        # a text (2026-12-25: one such call raised here on every build, and the tab stopped at the last frame before it)
+                        inp = given if isinstance(given, dict) else {}
                         # A send_message tool's input is parsed WHOLE by _postal_out_card into an outgoing card,
                         # so it must stay valid JSON — truncating a long message body to 4000 chars cut it
                         # mid-string, json.loads failed, and the card silently fell back to a raw tool row (the
@@ -51610,7 +51618,7 @@ def build_session(sid, now, live_map=None, path_override=None, tail_cap_t=None, 
                         _full = bool(b.get("name") and _SEND_TOOL_RE.search(b.get("name")))
                         ev = {"kind": "tool", "name": b.get("name", "tool"),
                               "desc": str(inp.get("description") or "")[:200],
-                              "input": json.dumps(inp) if _full else json.dumps(inp)[:4000], "output": "", "isError": False,
+                              "input": json.dumps(given) if _full else json.dumps(given)[:4000], "output": "", "isError": False,
                               "uuid": a.get("uuid"), "ts": ts,
                               "toolUseId": b.get("id"),   # the tool_use BLOCK id (uuid is the record's) — the join
                               #   key a subagent's sidecar / a task-notification names (plans/subagent-transcripts.md)
@@ -51630,8 +51638,8 @@ def build_session(sid, now, live_map=None, path_override=None, tail_cap_t=None, 
                                                 "multiSelect": bool(q.get("multiSelect")),
                                                 "options": [{"label": str(o.get("label") or ""),
                                                              "description": str(o.get("description") or "")}
-                                                            for o in (q.get("options") or [])],
-                                                "chosen": []} for q in (inp.get("questions") or [])]
+                                                            for o in _dicts_of(q.get("options"))],
+                                                "chosen": []} for q in _dicts_of(inp.get("questions"))]
                         by_tool[b.get("id")] = ev
                         events.append(ev)
             elif a["type"] == "system" and a.get("subtype") == "compact_boundary":

@@ -459,7 +459,7 @@ def _bg_step(state, o):
         for b in c:
             if not (isinstance(b, dict) and b.get("type") == "tool_use"):
                 continue
-            inp = b.get("input") or {}
+            inp = b.get("input") if isinstance(b.get("input"), dict) else {}
             if b.get("name") in ("Agent", "Task", "Workflow") and b.get("id") \
                     and b["id"] not in tasks and b["id"] not in done:
                 # remember the dispatch's own words — consumed by its async ack below, or
@@ -13042,7 +13042,7 @@ def declared_plan(session):
             for b in (a.get("message") or {}).get("content", []) or []:
                 if not isinstance(b, dict) or b.get("type") != "tool_use":
                     continue
-                inp = b.get("input") or {}
+                inp = b.get("input") if isinstance(b.get("input"), dict) else {}
                 if b.get("name") == "TaskCreate":
                     # A TaskCreate the CLI rejected (a malformed call — no `subject`, or a {tasks: [...]}
                     # batch — answered by an is_error tool_result naming the missing field) created no task,
