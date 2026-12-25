@@ -51296,6 +51296,7 @@ def build_session(sid, now, live_map=None, path_override=None, tail_cap_t=None, 
             _e = efforts[_ei]; _ei += 1
             events.append({"kind": "effortApplied", "effort": _e["effort"], "ts": iso(_e["t"]),
                            "uuid": "effort:%d:%d" % (_e["t"], _ei)})
+    _rs_start = ((_ri, _gi, _ei, _oi, _cgi), last_t, last_model)   # what the loop starts from, for the Rust side to make the same rows
     _tstart = {}                              # turn index → len(events) at its start (raw, pre-hydration)
     _n_page = None                            # a page: len(events) where its fill turns begin
     for _ti in range(_fk, _hi_ext):
@@ -51658,6 +51659,9 @@ def build_session(sid, now, live_map=None, path_override=None, tail_cap_t=None, 
     # Agent/Task cards: the agent join, the running preview, the landed report (plans/subagent-transcripts.md).
     # Tail events only in fold mode — the sealed prefix's cards are gated by _chat_agents_moved and held
     # open by _chat_agent_open_at below.
+    if not path_override and tail_first is None and thread_cut is None and not sidechain:
+        _rust_shadow().rows(sid, sess["path"], session, events, _pref_len, _tstart, _n_page, (_fk, _hi, _hi_ext), _rs_start,
+                            ((_ri, _gi, _ei, _oi, _cgi), last_t, last_model), (orphans, recoveries, gaveups, gestures, efforts), _narr)
     _agent_states = _stamp_agents(by_tool, sess["path"], tm0, _sdk_spawned_at(sid), meta_path=meta_path)
     if page is None:
         _flush_recoveries(tail_cap_t)                   # a recovery on the still-open tail turn (t past the last atom) → bottom of the flow

@@ -20,6 +20,7 @@
 
 mod awaiting;
 mod background;
+mod chat;
 mod helpers;
 mod inputs;
 mod lane;
@@ -562,6 +563,18 @@ fn answer(msg: &Value, sessions: &mut HashMap<String, Session>, mail: &mut Mail,
         }
     }
     let t1 = Instant::now();
+    if *get(msg, "rows") != Value::Null {
+        let whole = |atoms: &[&romp_events::tree::Atom]| own.live.whole(&own.store, &ask, &mail.index, atoms).map_err(|e| e.0.to_string());
+        let made = chat_rows(get(msg, "rows"), seen, &whole);
+        a.ms[1] = t1.elapsed().as_secs_f64() * 1e3;
+        return match made {
+            Ok(v) => {
+                (a.part, a.entry) = (Some(dumps(&v)), "given");
+                a
+            }
+            Err(e) => refuse(a, e),
+        };
+    }
     if *get(msg, "lane") != Value::Null {
         let made = lane_text(msg, &sid, own, &tree, seen, cache);
         a.ms[1] = t1.elapsed().as_secs_f64() * 1e3;
@@ -694,6 +707,53 @@ fn answer(msg: &Value, sessions: &mut HashMap<String, Session>, mail: &mut Mail,
     a
 }
 
+/// The chat's rows for a range of turns, for `"rows": {"lo", "hi", "ext", "notes", "cursors", "last_t", "last_model", "afterInterrupt",
+/// "openSkill", "narration"}`.
+fn chat_rows(ask: &Value, seen: &Tree, whole: &dyn Fn(&[&romp_events::tree::Atom]) -> Result<Vec<Value>, String>) -> Result<Value, String> {
+    let at = |k: &str| match get(ask, k) {
+        Value::Int(n) if *n >= 0 => Ok(*n as usize),
+        _ => Err(format!("rows without their {k}")),
+    };
+    let (lo, hi, ext) = (at("lo")?, at("hi")?, at("ext")?.min(seen.turns.len()));
+    if lo > ext {
+        return Err("rows past the last turn".into());
+    }
+    let mut made = whole(&seen.turns[lo..ext].iter().flat_map(|t| &t.atoms).map(|a| &**a).collect::<Vec<_>>())?.into_iter();
+    let turns: Vec<_> = seen.turns.iter().enumerate().map(|(i, t)| chat::rows::Turn {
+        t: t.t,
+        end: t.end,
+        atoms: (lo..ext).contains(&i).then(|| made.by_ref().take(t.atoms.len()).collect()),
+    }).collect();
+    let mut chips = std::collections::HashSet::new();
+    for a in seen.turns.iter().flat_map(|t| &t.atoms) {
+        let field = |k: &str| a.rec.iter().find(|(n, _)| n == k).map_or(&Value::Null, |(_, v)| v);
+        if truthy(field("command")) && truthy(field("_echo_text")) {
+            chips.insert((int(field("t"))?, text(field("_echo_text")).ok_or("a command that is no text")?.to_string()));
+        }
+    }
+    let notes = |k: &str| list(get(get(ask, "notes"), k));
+    let mut cursors = [0; 5];
+    for (to, from) in cursors.iter_mut().zip(list(get(ask, "cursors"))) {
+        *to = int(from)? as usize;
+    }
+    chat::rows::rows(&chat::rows::Ask {
+        turns: &turns,
+        other: &|i| seen.turns[i].atoms.iter().map(|a| Value::Object(a.rec.clone())).collect(),
+        chips,
+        lo,
+        hi,
+        ext,
+        notes: chat::rows::Notes { orphans: notes("orphans"), recoveries: notes("recoveries"), gaveups: notes("gaveups"), gestures: notes("gestures"), efforts: notes("efforts") },
+        cursors,
+        last_t: get(ask, "last_t").clone(),
+        last_model: get(ask, "last_model").clone(),
+        after_interrupt: *get(ask, "afterInterrupt") == Value::Bool(true),
+        open_skill: *get(ask, "openSkill") == Value::Bool(true),
+        narration: get(ask, "narration"),
+        landed: &|u| seen.landed.iter().any(|x| **x == *u),
+    })
+}
+
 /// The segment part of a session's timeline lane, for `"lane": {"live", "branch", "naps", "state"}`; None when a file it is read from moved
 /// since the kernel read it.
 fn lane_text(msg: &Value, sid: &str, own: &mut Session, tree: &Rc<Tree>, seen: &Tree, cache: &mut Files) -> Result<Option<String>, String> {
@@ -807,6 +867,9 @@ fn main() {
         && flag == "--stores"
     {
         return stores(goals, overrides);
+    }
+    if argv == ["--fn"] {
+        return chat::serve();
     }
     let mut sessions: HashMap<String, Session> = HashMap::new();
     let mut mail = Mail::default();

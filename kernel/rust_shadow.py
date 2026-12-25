@@ -29,6 +29,9 @@ SINCE_S = 5.0
 SERVE_S = 0.25
 CHECK = 16
 LANE_S = 1.0
+ROWS_S, ROWS_MOST = 1.0, 400
+# what the kernel adds to a chat row from the disk or from its backend: no part of what the other side makes
+ROW_EXTRAS = frozenset(("spacePaths", "pathLinks", "pathPreview", "pathPreviewWhy", "pathPins", "taskOutputs", "pending", "qid", "qids"))
 UNSETTLED = ("unsettled",)          # in a key, for a file read before its identity was taken: it matches nothing, so the next build derives again
 # the kernel's helpers whose answers the port reads from the snapshot: name -> (its key there, where its session id stands:
 # an argument's index, "path" for a transcript path, "row" for a session row). tools/rust-spike/dump_world.py has the same table.
@@ -53,11 +56,11 @@ class _Wait:
         self.done, self.answer = threading.Event(), None
 
 
-class _Lane:
-    """A timeline lane's part as Python derived it."""
+class _Made:
+    """A timeline lane's part, or a chat's rows, as Python made them."""
 
-    def __init__(self, want):
-        self.want = want
+    def __init__(self, kind, want):
+        self.kind, self.want = kind, want
 
 
 class Shadow:
@@ -72,7 +75,7 @@ class Shadow:
         self.n = collections.Counter()
         self.reasons = collections.Counter()
         self.ms = [0.0, 0.0]
-        self.lane_ms = 0.0
+        self.made_ms = collections.Counter()
         self.held = 0
         self.seq = 0
         self.mode = ""                                      # the setting's word while it holds
@@ -81,7 +84,7 @@ class Shadow:
         self.distrust = False                               # a difference was found: no more is served
         self.given = set()                                  # the sessions whose kept part may be a served one
         self.busy = False
-        self.laned = -9.0                                   # when a timeline lane was last asked about
+        self.laned = self.rowed = -9.0                      # when a timeline lane, and a chat's rows, were last asked about
         self.turn = 0
         self.waited = [0, 0.0, 0.0]                         # the parts served, the time waited for them, the longest
         self.ask = True                                     # hand over only what this process's memory has, and compare the part that
@@ -361,11 +364,45 @@ class Shadow:
             self.seq += 1
             msg.update(id=self.seq, want=None, ask=True, own=self.files(since),
                        lane={"live": bool(live), "branch": branch, "naps": [list(x) for x in km._downtime], "state": str(jd.STATE)})
-            self.q.put_nowait((self.seq, sid, None, json.dumps(msg, default=_plain), _Lane(want)))
+            self.q.put_nowait((self.seq, sid, None, json.dumps(msg, default=_plain), _Made("lane", want)))
         except queue.Full:
             self.n["lane dropped"] += 1
         except Exception as e:                              # noqa: BLE001 - counted, never the timeline's problem
             self.reasons["lane unsent: %s" % type(e).__name__] += 1
+
+    def rows(self, sid, path, ps, events, first, starts, page, span, start, end, notes, narration):
+        """The rows build_session's loop made of turns `span` (from, the page's end, past what a late result fills), before anything is
+        stamped on the whole list: events[first:], for the other side to make too. Compared, never served; one tab a second at most,
+        and no list past ROWS_MOST."""
+        if not self.enabled() or time.monotonic() - self.rowed < ROWS_S:
+            return
+        made = events[first:]
+        if len(made) > ROWS_MOST:
+            self.n["rows long"] += 1
+            return
+        self.rowed = time.monotonic()
+        try:
+            msg = self.tree(sid, str(path or ""), ps, self.jd.parse_entry_for_leaf(str(path)) if path else None)
+            if isinstance(msg, str):
+                self.n["rows skipped"] += 1
+                self.reasons["rows skipped: " + msg] += 1
+                return
+            lo, hi, ext = span
+            want = json.dumps({"events": [{k: v for k, v in e.items() if k not in ROW_EXTRAS} for e in made], "starts": [starts[i] - first for i in sorted(starts)],
+                               "page": page - first if page is not None else None, "last_t": end[1], "last_model": end[2], "cursors": list(end[0])}, default=str)
+            before = next((e for e in reversed(events[:first]) if e.get("kind") != "thinking"), None)
+            uuids = {a.get("uuid") for t in ps["turns"][lo:ext] for a in t["atoms"]} if narration else ()
+            self.seq += 1
+            msg.update(id=self.seq, want=None, ask=True, turns=msg["turns"][-2:], turnCount=len(msg["turns"]),
+                       rows={"lo": lo, "hi": hi, "ext": ext, "cursors": list(start[0]), "last_t": start[1], "last_model": start[2],
+                             "notes": dict(zip(("orphans", "recoveries", "gaveups", "gestures", "efforts"), notes)),
+                             "afterInterrupt": bool((before or {}).get("interruptMarker")), "openSkill": any(e.get("kind") == "tool" and e.get("name") == "Skill" and not e.get("skillMd") for e in events[:first]),
+                             "narration": {u: sorted(narration[u]) for u in uuids if u in narration}})
+            self.q.put_nowait((self.seq, sid, None, json.dumps(msg, default=_plain), _Made("rows", want)))
+        except queue.Full:
+            self.n["rows dropped"] += 1
+        except Exception as e:                              # noqa: BLE001 - counted, never the chat's problem
+            self.reasons["rows unsent: %s" % type(e).__name__] += 1
 
     def files(self, since):
         """Where the files behind the stores, captions, names and flags are, and since when a change to one means another version."""
@@ -463,8 +500,8 @@ class Shadow:
                         break                               # the setting changed meanwhile: nobody asks any more
                     if isinstance(want, _Wait):
                         want.answer = a
-                    elif isinstance(want, _Lane):
-                        self.take_lane(sid, a, want.want)
+                    elif isinstance(want, _Made):
+                        self.take_made(sid, a, want.kind, want.want)
                     else:
                         self.take(sid, a, want)
                     fails = 0
@@ -486,18 +523,18 @@ class Shadow:
             if proc is not None:
                 proc.kill(); proc.wait()
 
-    def take_lane(self, sid, a, want):
+    def take_made(self, sid, a, kind, want):
         verdict, why = a.get("entry"), str(a.get("why") or "")
         if a.get("tree") == "diff":
             verdict = "diff"
         elif verdict == "given":
             verdict = "same" if a["part"] == want else "diff"
             if verdict == "diff":
-                why = differ(json.loads(want), json.loads(a["part"]), "lane") or "lane: the text alone"
-        self.n["lane %s" % verdict] += 1
-        self.lane_ms += (a.get("ms") or [0, 0])[1]
+                why = differ(json.loads(want), json.loads(a["part"]), kind) or kind + ": the text alone"
+        self.n["%s %s" % (kind, verdict)] += 1
+        self.made_ms[kind] += (a.get("ms") or [0, 0])[1]
         if verdict in ("diff", "refused"):
-            self.log(sid, {"lane": verdict}, why)
+            self.log(sid, {kind: verdict}, why)
 
     def take(self, sid, a, want=None):
         self.n["answered"] += 1
@@ -538,7 +575,7 @@ class Shadow:
     def report(self):
         n, all_s, worst = self.waited
         return {"on": self.on, "mode": self.mode, "serveMs": [round(all_s / n * 1e3, 1), round(worst * 1e3, 1)] if n else None, "why": self.why, "queued": self.q.qsize(), "parseMs": round(self.ms[0], 1), "deriveMs": round(self.ms[1], 1),
-                "laneMs": round(self.lane_ms, 1), "heldBytes": self.held, "counts": dict(self.n), "reasons": dict(self.reasons.most_common(12))}
+                "laneMs": round(self.made_ms["lane"], 1), "rowsMs": round(self.made_ms["rows"], 1), "heldBytes": self.held, "counts": dict(self.n), "reasons": dict(self.reasons.most_common(12))}
 
 
 def differ(a, b, at):

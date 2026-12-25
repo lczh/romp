@@ -3683,6 +3683,9 @@ The snapshot's fields, all plain numbers (`ms` is milliseconds of wall time):
   `lane` counts the same for the timeline: the bars, compactions and judges'
   marks of a living session's lane, compared when the kernel derives them, one
   a second at most, and never served (`laneMs` is the time spent on them).
+  `rows` counts the same for the chat: the rows a tab's build makes from the
+  transcript, before what comes from the disk or a backend is added to them
+  (`rowsMs`; `rows long` are the builds of more than 400 rows, not compared).
   `reasons` counts the causes, and each difference is a row in
   `rust-shadow.jsonl`, named by its place in the part and never by its text.
 - `jobs.gate`: the event-driven jobs pass, stage one, which observes and

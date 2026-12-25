@@ -107,6 +107,9 @@ fn lean(mut a: Value) -> Value {
         }
     }
     mark(&mut a);
+    if let Value::Object(o) = &mut a {
+        o.retain(|(k, _)| k != "toolUseResult" && k != "skillMd"); // the chat's, which reads its atoms whole (`Live::whole`)
+    }
     if let Value::Object(o) = &mut a
         && let Some((_, m)) = o.iter_mut().find(|(k, _)| k == "message")
     {
@@ -307,7 +310,11 @@ impl Live {
                 };
                 let (atom, done) = e.emit(u, &mut r)?;
                 self.stats.atoms_made += u64::from(atom.is_some());
-                *slot = Some(Made { key, atom: atom.map(|a| Atom::new(if self.lean { lean(a) } else { a })).transpose()?.map(Rc::new), done });
+                let mut atom = atom.map(|a| Atom::new(if self.lean { lean(a) } else { a })).transpose()?;
+                if let Some(a) = &mut atom {
+                    a.from = Some(u);
+                }
+                *slot = Some(Made { key, atom: atom.map(Rc::new), done });
             }
             self.atoms.extend(slot.as_ref().and_then(|m| m.atom.clone()));
         }
@@ -317,6 +324,33 @@ impl Live {
         self.landed.sort_unstable();
         self.postal = version;
         Ok(())
+    }
+
+    /// These atoms of the last tree as Python has them, nothing let go: each is made again from its record. The caller gives the same
+    /// `store`, `p` and `postal` as for that tree.
+    pub fn whole(&self, store: &Store, p: &Parse, postal: &Postal, atoms: &[&Atom]) -> Result<Vec<Value>, Refused> {
+        let asis = |a: &Atom| Value::Object(a.rec.iter().filter(|(k, _)| k != "_mids").cloned().collect());
+        if !self.lean || atoms.iter().all(|a| a.from.is_none()) {
+            return Ok(atoms.iter().map(|a| asis(a)).collect());
+        }
+        let g = self.g.as_ref().ok_or(Refused("no tree yet"))?;
+        let ask = Ask { session: Value::Str(self.whose.as_ref().expect("set").0.clone()), sdk_human: p.sdk_human, postal };
+        let mut e = Emit::new(g, &ask, &self.facts, None);
+        e.prepass(&kept_order(g).0);
+        let mut out = Vec::with_capacity(atoms.len());
+        for a in atoms {
+            let Some(u) = a.from else {
+                out.push(asis(a));
+                continue;
+            };
+            let (f, line) = self.source[u as usize];
+            let read = store.get(Path::new(&self.files[f as usize].0)).ok_or(Refused("a file left the store"))?.record(line as usize);
+            let Some(Value::Object(mut r)) = read else { return Err(Refused("a record no longer decodes")) };
+            let Some(Value::Object(mut made)) = e.emit(u, &mut r)?.0 else { return Err(Refused("a record makes another atom now")) };
+            made.retain(|(k, _)| k != "_seq");
+            out.push(Value::Object(made));
+        }
+        Ok(out)
     }
 
     /// The salvaged replies, the idle spans and the turns, over the transcript's atoms.
