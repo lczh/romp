@@ -25,6 +25,7 @@ PROMPTS = (
 ORIGINS = ({"kind": "peer", "name": "api"}, {"kind": "task-notification"}, {"kind": "coordinator"}, {"kind": "channel", "server": "s"}, {"kind": "human"}, {"kind": "some-other"})
 
 
+@unittest.skipUnless(REAL.exists(), "scripts/build-rust-ext.sh was not run")
 class ChatRows(ts._Shadowed):
     def session(self, r, sid):
         """A transcript, and the states log with the notes that have a time and no place in it."""
