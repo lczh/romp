@@ -10,7 +10,8 @@ use romp_views::record::{Num, OMap};
 use romp_views::snapshot::Store;
 use romp_views::tree::{Block, Content, Tree};
 use romp_views::{layer1, layer2};
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::cell::RefCell;
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 /// The top of a node's chain of parents, as Python walks it: a loop ends where it closes.
@@ -183,8 +184,25 @@ fn tree(root: &Path) -> Vec<PathBuf> {
     out
 }
 
-fn beside(leaf: &Path) -> PathBuf {
+pub fn beside(leaf: &Path) -> PathBuf {
     leaf.with_extension("").join("subagents")
+}
+
+/// What an answer read of the subagents folder: the folder itself, and the agents whose own files it looked for. The kernel keys the
+/// part on both (kernel._feed_sub_record).
+#[derive(Default)]
+pub struct Looked {
+    pub folder: bool,
+    pub agents: BTreeSet<String>,
+}
+
+thread_local! {
+    static LOOKED: RefCell<Looked> = RefCell::default();
+}
+
+/// What was read since this was last asked.
+pub fn looked() -> Looked {
+    LOOKED.take()
 }
 
 struct Side {
@@ -195,6 +213,7 @@ struct Side {
 /// kernel._subagent_meta_map: a launch's tool use to its agent, from the sidecars.
 fn sidecars(leaf: &Path) -> Vec<(String, Side)> {
     let mut out: Vec<(String, Side)> = Vec::new();
+    LOOKED.with_borrow_mut(|l| l.folder = true);
     for d in tree(&beside(leaf)) {
         let mut names: Vec<String> = std::fs::read_dir(&d).into_iter().flatten().flatten().filter_map(|e| e.file_name().into_string().ok()).collect();
         names.sort();
@@ -221,6 +240,7 @@ pub struct Launches {
 
 impl Launches {
     fn of(&mut self, leaf: &Path, agent: &str) -> HashSet<String> {
+        LOOKED.with_borrow_mut(|l| l.agents.insert(agent.into()));
         let Some(p) = agent_file(leaf, agent) else { return HashSet::new() };
         self.files.read(&p);
         let Some(e) = self.files.get(&p) else { return HashSet::new() };

@@ -55569,7 +55569,10 @@ def _feed_session_key(s, tm, ctx, prev_entry):
         #                                              snapshot key it was served from (None: the live file)
         closer = bool(live and ps and not who_working and not jactive
                       and _closer_pending(fsid, path, now, st if st is not None else {"nodes": {}, "status": {}}))
-    ctx.update(ps=ps, who_working=who_working, interrupting=interrupting, store=st, closer=closer, hide=hide,
+    ctx.update(ps=ps, who_working=who_working, interrupting=interrupting, store=st, closer=closer, hide=hide, ask=ask,
+               # whether `store` says what its file says: no pending rewind's cards held back, and no snapshot of a judge pass the
+               # file has moved on from or a gesture was replayed onto (rust_shadow reads the file)
+               store_as_filed=(not hold and ((snap_key is None and fsid not in (_goals_snap[0] or ())) or (snap_key == (sident[0], alias) and _goals_snap_done.get(fsid) is None))),
                leaf_ok=(transcript is not None and transcript[0] is not None),   # the leaf stat'ed (2026-09-21): the body's
                #                                                                   warm ask is gated on it, see there
                leaf_head=((str(path), transcript[0][0]) if transcript is not None and transcript[0] is not None
@@ -57390,15 +57393,21 @@ def build_feed(now, live_map=None):
                 _feed_memo_miss(ent[0] if ent is not None else None, key)
                 _feed_memo_count("derived")
                 _rust_shadow().body()
-                with _feed_sub_reads() as sub_reads:     # what the derivation reads of the subagents trees (2026-10-23)
-                    entry = _feed_session_entry(s, ctx)
-                _rust_shadow().offer(s, ctx, entry)      # before the entry takes what this loop adds to it
+                served = _rust_shadow().serve(s, ctx, key)   # by the Rust side, where STATE/rust-shadow says `serve`
+                js_new = None
+                if served is not None:
+                    entry, sub_reads, js_new = served    # `entry`: what the key below reads of it, no more
+                else:
+                    with _feed_sub_reads() as sub_reads:     # what the derivation reads of the subagents trees (2026-10-23)
+                        entry = _feed_session_entry(s, ctx)
+                    _rust_shadow().offer(s, ctx, entry, sub_reads)   # before the entry takes what this loop adds to it
                 ctx["sub_reads"] = sub_reads
                 sub_rec = _feed_sub_record(sub_reads)
                 if entry is not None and sub_rec is not None:
                     entry.setdefault("reads", {})["subagents"] = sub_rec   # the next build's key re-takes these
                 key = _feed_key_with_deps(key, ctx, entry)   # the peers and reads THIS derivation recorded
-                js_new = json.dumps(entry, default=_wire_default_in("_feed_memo"))   # str() of an unencodable value, said once
+                if js_new is None:
+                    js_new = json.dumps(entry, default=_wire_default_in("_feed_memo"))   # str() of an unencodable value, said once
                 if not (entry or {}).get("faults"):      # a derivation that met a body-read fault is served but not kept:
                     _feed_memo_put(fsid, key, js_new)    #   the next build re-derives it (the anchor memo skipped it too)
                 js, dec = js_new, None                   # the fold's objects come from the string on a miss too, so a hit and

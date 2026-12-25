@@ -88,6 +88,7 @@ pub struct Atom {
 }
 
 /// A turn, its atoms shared with whoever made them.
+#[derive(Clone)]
 pub struct Turn {
     pub id: String,
     /// The trigger's uuid, for a turn an opener started.
@@ -96,9 +97,14 @@ pub struct Turn {
     pub t: Num,
     pub end: Num,
     pub ended: bool,
+    /// The unsent messages the kernel placed here by their time (`placedEchoes`), and that the turn is of nothing else (`echoTurn`):
+    /// never of a parse.
+    pub placed: Option<Vec<Option<String>>>,
+    pub echo: bool,
 }
 
 /// `parse_session`'s answer.
+#[derive(Clone)]
 pub struct Tree {
     pub rompuuid: String,
     pub name: String,
@@ -218,6 +224,14 @@ impl Atom {
         Ok(self.hash.get().expect("just set"))
     }
 
+    /// From a dict of the kernel's own, a live message it shows ahead of the transcript: its place is where it is put.
+    pub fn live(v: &Value) -> Result<Atom, Refused> {
+        let Value::Object(o) = v else { return Err(Refused("an atom is not an object")) };
+        let mut o: Rec = o.iter().filter(|(k, _)| k != "_seq").cloned().collect();
+        o.push(("_seq".into(), Value::Int(0)));
+        Atom::new(Value::Object(o))
+    }
+
     pub fn t(&self) -> Num {
         self.t
     }
@@ -260,6 +274,8 @@ pub(crate) fn segment(atoms: &[Rc<Atom>], plant: Option<Plant>) -> Vec<Turn> {
     let open = |a: &Rc<Atom>, trigger: Option<Value>| Turn {
         id: String::new(),
         trigger,
+        placed: None,
+        echo: false,
         atoms: vec![a.clone()],
         t: a.t,
         end: a.t,

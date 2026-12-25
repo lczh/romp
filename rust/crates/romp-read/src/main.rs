@@ -3,7 +3,7 @@
 //! files Python read, the inputs this side does not read itself yet, and Python's answer. This side parses the transcript itself,
 //! derives the same part, and answers one line: whether the tree and the part are the same.
 //!
-//! It serves nothing and writes nothing but those lines, which carry no text of a session: a difference is named by its path.
+//! It writes nothing but those lines; a difference is named by its path, never by a text.
 //!
 //!     {"id", "sid", "leaf", "files", "sdk", "cut", "now", "states", "postal", "seen": [[path, mtime, size]…],
 //!      "turns": [[id, t, end, ended, atoms]…] | null, "case": {"snapshot", "trees": {}} | null, "want": text | null}
@@ -12,7 +12,9 @@
 //!
 //!     and "mem": the facts only the kernel's memory has, for helpers.rs, whose verdicts come back as "helpers": {key: verdict}
 //! With "ask": true nothing is handed over that this side can read: the snapshot's session holds only what the kernel's memory has,
-//! `want` is null, and the answer carries the part itself, "part": text (null when refused).
+//! `want` is null, and the answer carries the part itself, "part": text (null when refused), with what the kernel keeps beside it:
+//! "anchors" {node: [prompt, work]}, "looked" {"folder", "agents"} and "refusedLogin". With "serve": true as well the part is the next line, as it is, with its "head":
+//! what the kernel reads of it. A line {"shared": …} brings what the questions after it share, and has no answer.
 //! `inputs` is whether the files read here say what the kernel handed over. The part is derived over them where they do.
 //! `tree`, `inputs` and `entry` are "same", "diff", "refused", "raced" (a file moved on since Python read it) or "none" (not asked).
 
@@ -26,7 +28,7 @@ mod waits;
 use awaiting::Launches;
 use background::Tasks;
 use helpers::World;
-use inputs::{Both, Files, Own, moved};
+use inputs::{Both, Files, Own, Stamp, fit, moved, stamp};
 use romp_events::author::Postal;
 use waits::Waits;
 use romp_events::live::Live;
@@ -34,7 +36,8 @@ use romp_events::tree::{Parse, Tree, postal_index};
 use romp_json::{Value, dumps};
 use romp_transcript::{Store, decode, py_mtime};
 use romp_views::record::{Num, OMap};
-use romp_views::snapshot::CaptionRow;
+use romp_views::snapshot::{Board, CaptionRow, LiveRow, Snapshot};
+use romp_views::layer4::AnchorTable;
 use romp_views::{layer6, load};
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -49,12 +52,16 @@ const KEEP_BYTES: usize = 400 << 20;
 /// Of each transcript this much of the end stays held after an answer: what the next one looks back at is nearly always there.
 const KEEP_TAIL: usize = 256 << 10;
 
+type At = (Stamp, Option<Num>);
+
 struct Session {
     tasks: Tasks,
     launches: Launches,
     typed: typed::Typed,
     store: Store,
     live: Live,
+    /// The states log as last read, with its stamp, and the time now of the last question.
+    states: Option<(At, Vec<Value>)>,
     used: u64,
 }
 
@@ -209,16 +216,18 @@ fn sorted(v: &Value) -> Value {
 }
 
 /// Python's turns, by their ids, times and sizes, against the tree's.
-fn turns_differ(want: &Value, tree: &Tree) -> Option<String> {
+/// `count`: how many there are, where `want` is only the last of them.
+fn turns_differ(want: &Value, count: &Value, tree: &Tree) -> Option<String> {
     let rows = list(want);
-    if rows.len() != tree.turns.len() {
-        return Some(format!("{} turns against {}", rows.len(), tree.turns.len()));
+    let all = if let Value::Int(n) = count { *n as usize } else { rows.len() };
+    if all != tree.turns.len() || rows.len() > all {
+        return Some(format!("{all} turns against {}", tree.turns.len()));
     }
     let n = |t: Num| match t {
         Num::Int(i) => Value::Int(i),
         Num::Float(f) => Value::Float(f),
     };
-    rows.iter().zip(&tree.turns).enumerate().find_map(|(i, (w, t))| {
+    rows.iter().zip(&tree.turns[all - rows.len()..]).enumerate().find_map(|(i, (w, t))| {
         let got = [s(&t.id), n(t.t), n(t.end), Value::Bool(t.ended), Value::Int(t.atoms.len() as i64)];
         let names = ["id", "t", "end", "ended", "atoms"];
         let k = list(w).iter().zip(&got).position(|(a, b)| dumps(a) != dumps(b))?;
@@ -240,6 +249,33 @@ fn member<'a>(v: &'a mut Value, k: &str) -> Option<&'a mut Value> {
     match v {
         Value::Object(o) => o.iter_mut().find(|(n, _)| n == k).map(|(_, v)| v),
         _ => None,
+    }
+}
+
+/// The facts every question of a build shares, sent ahead of them when they changed: `{"shared": {"liveMap", "board"}}`.
+struct Shared {
+    /// As it came, to begin again from.
+    came: Value,
+    live: Value,
+    /// Out of here only while a part is derived over them.
+    typed: Option<(Board, OMap<LiveRow>)>,
+    why: String,
+}
+
+impl Shared {
+    fn none(why: String) -> Shared {
+        Shared { came: Value::Null, live: Value::Null, typed: None, why }
+    }
+
+    fn new(v: &Value) -> Shared {
+        let live = get(v, "liveMap").clone();
+        let whole = obj(vec![("schema", s("romp-spike-snapshot/1")), ("world", obj(vec![("now", Value::Int(0))])), ("alive", Value::Array(vec![])),
+                             ("liveMap", live.clone()), ("board", get(v, "board").clone()), ("sessions", obj(vec![])), ("peers", obj(vec![])),
+                             ("frameKeys", Value::Array(vec![])), ("frame", obj(vec![]))]);
+        match load::snapshot_from_slice(dumps(&whole).as_bytes()) {
+            Ok(mut snap) => Shared { came: v.clone(), live, typed: snap.board.take().zip(snap.live_map.take()), why: String::new() },
+            Err(why) => Shared { came: Value::Null, live, typed: None, why },
+        }
     }
 }
 
@@ -291,7 +327,11 @@ fn own_inputs(msg: &Value, snap: &mut Value, sid: &str, files: &mut Files) -> Re
                 let same = *o != Value::Null && verdict(&handed, read.as_ref().map(|b| &*b.json), what, &own.store_files(id));
                 out.stores.insert(id.to_string(), match read {
                     Ok(b) if same => b,
-                    _ => given(handed)?,
+                    _ => {
+                        let b = given(handed)?;
+                        fit(&b.typed)?;
+                        b
+                    }
                 });
             } else {
                 let read = if *o == Value::Null { Err(String::new()) } else { own.captions(files, id) };
@@ -305,7 +345,7 @@ fn own_inputs(msg: &Value, snap: &mut Value, sid: &str, files: &mut Files) -> Re
             }
         }
         if *o != Value::Null {
-            for (what, got, on) in [("names", own.names(id), PathBuf::from(own.names).join(id)), ("flags", own.flags(files, id), PathBuf::from(own.flags))] {
+            for (what, got, on) in [("names", own.names(files, id), PathBuf::from(own.names).join(id)), ("flags", own.flags(files, id), PathBuf::from(own.flags))] {
                 if verdict(get(facts, what), got.as_ref(), what, &[on])
                     && let Ok(v) = got
                 {
@@ -348,32 +388,89 @@ fn peers_of(store: &Value, live: &Value, sid: &str) -> Vec<String> {
 
 /// For an ask: everything read here, nothing compared. The verdict is "raced" when a file changed after the kernel's own derivation
 /// began ("since"; absent where the kernel makes no part of its own).
-fn read_all(msg: &Value, snap: &mut Value, sid: &str, files: &mut Files) -> Result<(Readings, &'static str, String), String> {
+fn read_all(msg: &Value, snap: &mut Value, live: &Value, sid: &str, files: &mut Files) -> Result<(Readings, &'static str, String), String> {
     let o = get(msg, "own");
     let dir = |k: &str| text(get(o, k)).unwrap_or("");
     let own = Own { goals: dir("goals"), overrides: dir("overrides"), captions: dir("captions"), names: dir("names"), flags: dir("flags") };
     let mut out = Readings { captions: Some(own.captions(files, sid)?), ..Readings::default() };
-    let mut on = vec![own.captions_file(sid), PathBuf::from(own.flags), PathBuf::from(own.names).join(sid)];
+    let mut on = vec![own.captions_file(sid), PathBuf::from(own.flags)];
+    let mut names = vec![PathBuf::from(own.names).join(sid)]; // the kernel's are a little older: one snapshot for the whole cycle
     on.extend(own.store_files(sid));
     let mine = own.store(files, sid)?;
-    let peers = peers_of(&mine.json, get(snap, "liveMap"), sid);
+    let peers = peers_of(&mine.json, live, sid);
     out.stores.insert(sid.to_string(), mine);
     let facts = member(snap, "sessions").and_then(|g| member(g, sid)).ok_or("no session in the snapshot")?;
-    put(facts, "names", own.names(sid)?);
+    put(facts, "names", own.names(files, sid)?);
     put(facts, "flags", own.flags(files, sid)?);
     let mut rows = Vec::new();
     for p in peers {
         on.extend(own.store_files(&p));
-        rows.push((p.clone(), obj(vec![("names", own.names(&p)?), ("flags", own.flags(files, &p)?), ("store", Value::Null)])));
+        names.push(PathBuf::from(own.names).join(&p));
+        rows.push((p.clone(), obj(vec![("names", own.names(files, &p)?), ("flags", own.flags(files, &p)?), ("store", Value::Null)])));
         out.stores.insert(p.clone(), own.store(files, &p).map_err(|e| format!("a peer's {e}"))?);
     }
     put(snap, "peers", Value::Object(rows));
-    let raced = num(get(o, "since")).is_some_and(|t| moved(&on, t.as_f64()));
+    let raced = num(get(o, "since")).is_some_and(|t| moved(&on, t.as_f64())) || num(get(o, "sinceNames")).is_some_and(|t| moved(&names, t.as_f64()));
     Ok((out, if raced { "raced" } else { "same" }, String::new()))
+}
+
+/// The turns the kernel shows: the disk's, with the live messages it has ahead of them (rust_shadow.overlay).
+fn shown(tree: &Tree, over: &Value) -> Result<Tree, String> {
+    let run = |v: &Value, most: usize| match v {
+        Value::Array(r) => match r.as_slice() {
+            [Value::Int(a), Value::Int(b)] if 0 <= *a && a <= b && *b as usize <= most => Ok(*a as usize..*b as usize),
+            _ => Err("a run past what this side parsed".to_string()),
+        },
+        _ => Err("neither a run nor an object".into()),
+    };
+    let mut turns = Vec::new();
+    for t in list(over) {
+        if matches!(t, Value::Array(_)) {
+            turns.extend_from_slice(&tree.turns[run(t, tree.turns.len())?]);
+            continue;
+        }
+        let of = match get(t, "of") {
+            Value::Int(i) => tree.turns.get(*i as usize).ok_or("a turn past what this side parsed")?.atoms.as_slice(),
+            _ => &[],
+        };
+        let mut atoms = Vec::new();
+        for a in list(get(t, "atoms")) {
+            if matches!(a, Value::Array(_)) {
+                atoms.extend_from_slice(&of[run(a, of.len())?]);
+            } else {
+                atoms.push(Rc::new(romp_events::tree::Atom::live(a).map_err(|e| e.0.to_string())?));
+            }
+        }
+        let at = |k: &str| num(get(t, k)).ok_or("a turn without its times");
+        turns.push(romp_events::tree::Turn {
+            id: text(get(t, "id")).ok_or("a turn without its id")?.to_string(),
+            trigger: match get(t, "trigger") {
+                Value::Null => None,
+                v => Some(get(v, "uuid").clone()),
+            },
+            atoms,
+            t: at("t")?,
+            end: at("end")?,
+            ended: *get(t, "ended") == Value::Bool(true),
+            placed: match get(t, "placedEchoes") {
+                Value::Array(ids) => Some(ids.iter().map(|u| text(u).map(str::to_string)).collect()),
+                _ => None,
+            },
+            echo: *get(t, "echoTurn") == Value::Bool(true),
+        });
+    }
+    Ok(Tree { turns, rompuuid: tree.rompuuid.clone(), name: tree.name.clone(), dir: tree.dir.clone(), color: tree.color.clone(),
+              leaf_fsid: tree.leaf_fsid.clone(), landed: tree.landed.clone(), skill_loads: tree.skill_loads.clone() })
 }
 
 struct Answer {
     part: Option<String>,
+    /// For a part that is served: what the kernel reads of it (`reads`, `peers`, `faults`), so that it need not decode the rest.
+    head: Value,
+    /// What the kernel keeps beside a part: the jump targets new to it, the agents' files read, and whether the API refused the login.
+    anchors: Value,
+    looked: Value,
+    refused_login: bool,
     tree: &'static str,
     inputs: &'static str,
     /// Each helper answered here, by its key in the snapshot.
@@ -383,8 +480,8 @@ struct Answer {
     ms: [f64; 2],
 }
 
-fn answer(msg: &Value, sessions: &mut HashMap<String, Session>, mail: &mut Mail, cache: &mut Files, tick: u64) -> Answer {
-    let mut a = Answer { part: None, tree: "none", inputs: "none", helpers: vec![], entry: "none", why: String::new(), ms: [0.0; 2] };
+fn answer(msg: &Value, sessions: &mut HashMap<String, Session>, mail: &mut Mail, cache: &mut Files, shared: &mut Shared, tick: u64) -> Answer {
+    let mut a = Answer { part: None, head: Value::Null, anchors: Value::Null, looked: Value::Null, refused_login: false, tree: "none", inputs: "none", helpers: vec![], entry: "none", why: String::new(), ms: [0.0; 2] };
     let raced = |mut a: Answer| {
         a.tree = "raced";
         if *get(msg, "want") != Value::Null || *get(msg, "ask") == Value::Bool(true) {
@@ -400,6 +497,7 @@ fn answer(msg: &Value, sessions: &mut HashMap<String, Session>, mail: &mut Mail,
     let files: Vec<String> = list(get(msg, "files")).iter().filter_map(text).map(str::to_string).collect();
     let refuse = |mut a: Answer, why: String| {
         a.tree = "refused";
+        (a.head, a.part) = (Value::Null, None);
         if *get(msg, "want") != Value::Null || *get(msg, "ask") == Value::Bool(true) {
             a.entry = "refused";
         }
@@ -410,12 +508,21 @@ fn answer(msg: &Value, sessions: &mut HashMap<String, Session>, mail: &mut Mail,
     if let Err(e) = mail.bring(text(get(msg, "postal")).unwrap_or("")) {
         return refuse(a, format!("the postal log: {e}"));
     }
-    let own = sessions.entry(sid.clone()).or_insert_with(|| Session { tasks: Tasks::default(), launches: Launches::default(), typed: Default::default(), store: Store::in_pieces(8 << 20), live: Live::slim(), used: 0 });
+    let own = sessions.entry(sid.clone()).or_insert_with(|| Session { tasks: Tasks::default(), launches: Launches::default(), typed: Default::default(), store: Store::in_pieces(8 << 20), live: Live::slim(), states: None, used: 0 });
     own.used = tick;
-    let states = match rows(&mut Store::new(), text(get(msg, "states")).unwrap_or("")) {
-        Ok(r) => r,
-        Err(e) => return refuse(a, format!("the states log: {e}")),
-    };
+    let path = Path::new(text(get(msg, "states")).unwrap_or(""));
+    let now = (stamp(path), num(get(msg, "now")));
+    let same = own.states.as_ref().is_some_and(|(at, _)| *at == now);
+    if own.states.as_ref().is_none_or(|(at, _)| at.0 != now.0) {
+        match rows(&mut Store::new(), &path.to_string_lossy()) {
+            Ok(r) => own.states = Some((now, r)),
+            Err(e) => return refuse(a, format!("the states log: {e}")),
+        }
+    }
+    let states = own.states.as_mut().map(|(at, r)| {
+        at.1 = now.1;
+        &*r
+    }).expect("just read");
     let ask = Parse {
         leaf: &leaf,
         files: Some(&files),
@@ -423,14 +530,14 @@ fn answer(msg: &Value, sessions: &mut HashMap<String, Session>, mail: &mut Mail,
         name: None,
         color: "#888888",
         dir: Some(""),
-        states: &states,
+        states,
         postal: &[],
         now: num(get(msg, "now")),
         sdk_human: *get(msg, "sdk") == Value::Bool(true),
         leaf_override: text(get(msg, "cut")),
         plant: None,
     };
-    let tree = match own.live.update(&mut own.store, &ask, &mail.index, mail.version) {
+    let tree = match own.live.kept(&mut own.store, &ask, &mail.index, mail.version, same) {
         Ok(t) => t,
         Err(e) => return refuse(a, e.0.to_string()),
     };
@@ -438,17 +545,27 @@ fn answer(msg: &Value, sessions: &mut HashMap<String, Session>, mail: &mut Mail,
     if !unmoved(get(msg, "seen")) {
         return raced(a);
     }
+    let over = match get(msg, "shown") {
+        Value::Null => None,
+        v => match shown(&tree, v) {
+            Ok(t) => Some(t),
+            Err(e) => return refuse(a, format!("the live messages: {e}")),
+        },
+    };
+    let seen = over.as_ref().unwrap_or(&tree);
     a.tree = "none";
     if *get(msg, "turns") != Value::Null {
         a.tree = "same";
-        if let Some(why) = turns_differ(get(msg, "turns"), &tree) {
+        if let Some(why) = turns_differ(get(msg, "turns"), get(msg, "turnCount"), seen) {
             (a.tree, a.why) = ("diff", why);
         }
     }
     let t1 = Instant::now();
     let mut snap = get(get(msg, "case"), "snapshot").clone();
     let asked = *get(msg, "ask") == Value::Bool(true);
-    let read = if asked { read_all(msg, &mut snap, &sid, cache) } else { own_inputs(msg, &mut snap, &sid, cache) };
+    let inline = get(&snap, "liveMap").clone(); // a question may bring its own
+    let live_map = if inline == Value::Null { &shared.live } else { &inline };
+    let read = if asked { read_all(msg, &mut snap, live_map, &sid, cache) } else { own_inputs(msg, &mut snap, &sid, cache) };
     let (readings, inputs, why) = match read {
         Ok(x) => x,
         Err(e) => return refuse(a, e),
@@ -466,7 +583,7 @@ fn answer(msg: &Value, sessions: &mut HashMap<String, Session>, mail: &mut Mail,
     let transcripts = &own.store;
     let world_state = text(get(get(msg, "mem"), "state")).unwrap_or("");
     let paths = get(msg, "own");
-    let typed = own.typed.bring(&tree);
+    let typed = own.typed.follow(&tree);
     let world = World {
         sid: &sid,
         state: Path::new(world_state).to_path_buf(),
@@ -475,12 +592,13 @@ fn answer(msg: &Value, sessions: &mut HashMap<String, Session>, mail: &mut Mail,
         launches: RefCell::new(&mut own.launches),
         typed: typed.as_ref().map(|t| *t).map_err(String::clone),
         leaf: &leaf,
-        live: get(snapped("liveMap"), &sid),
+        live: get(live_map, &sid),
         mem: get(msg, "mem"),
         now: num(get(snapped("world"), "now")).map_or(0.0, |n| n.as_f64()),
         tree: &tree,
+        shown: seen,
         store: readings.stores.get(&sid),
-        states: &states,
+        states,
         files: transcripts,
         states_path: text(get(msg, "states")).unwrap_or(""),
         goal_path: format!("{}/{sid}.json", text(get(paths, "goals")).unwrap_or("")),
@@ -507,24 +625,42 @@ fn answer(msg: &Value, sessions: &mut HashMap<String, Session>, mail: &mut Mail,
         return a;
     }
     let t1 = if asked { Instant::now() } else { t1 };
-    let answers = match world.all(get(facts, "recorded"), asked) {
+    awaiting::looked();
+    let mut answers = match world.all(get(facts, "recorded"), asked) {
         Ok(v) => v,
         Err(e) => return refuse(a, e),
     };
+    drop(world);
+    if asked && get(get(msg, "mem"), "interrupting") != &Value::Null && get(get(msg, "mem"), "interrupting") != get(&answers, "interrupting") {
+        return refuse(a, "interrupting: a click came or settled meanwhile".into());
+    }
+    let ask = get(get(msg, "mem"), "ask");
+    if *ask != Value::Null {
+        put(&mut answers, "currentAsk", ask.clone());
+    }
+    let l = awaiting::looked();
+    a.looked = obj(vec![("folder", Value::Bool(l.folder)), ("agents", Value::Array(l.agents.iter().map(|x| s(x)).collect()))]);
+    a.refused_login = truthy(get(get(&answers, "apiError"), "authErr"));
     if let Some(f) = member(&mut snap, "sessions").and_then(|x| member(x, &sid)) {
         put(f, "recorded", answers);
     }
-    match typed.and_then(|t| derive(msg, &snap, &readings, &sid, t)) {
+    let typed = if over.is_some() { own.typed.bring(seen) } else { own.typed.now() };
+    match typed.and_then(|t| derive(msg, &mut snap, &readings, &sid, t, shared)) {
         Err(e) => {
             a.entry = "refused";
             a.why = format!("{}{}{e}", a.why, if a.why.is_empty() { "" } else { "; " });
         }
-        Ok(got) => {
+        Ok((mut got, moved)) => {
+            a.anchors = moved;
+            if *get(msg, "serve") == Value::Bool(true) {
+                if got == Value::Null {
+                    return refuse(a, "a session that shows nothing".into());
+                }
+                keep_looked(&mut got, Path::new(&leaf), &a.looked);
+                a.head = obj(["reads", "peers", "faults"].iter().filter_map(|k| member(&mut got, k).map(|v| (*k, v.clone()))).collect());
+            }
             let text = dumps(&got);
             let Some(want) = want else {
-                if text.contains(layer6::NOT_RECORDED) {
-                    return refuse(a, "the part asked for what was not read".into());
-                }
                 a.part = Some(text);
                 a.entry = "given";
                 a.ms[1] = t1.elapsed().as_secs_f64() * 1e3;
@@ -542,9 +678,45 @@ fn answer(msg: &Value, sessions: &mut HashMap<String, Session>, mail: &mut Mail,
     a
 }
 
+/// kernel._feed_sub_record: what was read of the subagents folder goes with the part, last among its reads.
+fn keep_looked(part: &mut Value, leaf: &Path, looked: &Value) {
+    let agents = list(get(looked, "agents"));
+    let folder = truthy(get(looked, "folder"));
+    if !folder && agents.is_empty() {
+        return;
+    }
+    let trees = if folder { vec![s(&awaiting::beside(leaf).to_string_lossy())] } else { vec![] };
+    let agents = agents.iter().map(|a| Value::Array(vec![s(&leaf.to_string_lossy()), a.clone()])).collect();
+    if member(part, "reads").is_none() {
+        put(part, "reads", obj(vec![]));
+    }
+    put(member(part, "reads").expect("just put"), "subagents", obj(vec![("trees", Value::Array(trees)), ("agents", Value::Array(agents))]));
+}
+
 /// The session's part of the feed over this side's tree and the inputs sent.
-fn derive(msg: &Value, snap: &Value, readings: &Readings, sid: &str, typed: &romp_views::tree::Tree) -> Result<Value, String> {
-    let mut snap = load::snapshot_from_slice(dumps(snap).as_bytes())?;
+/// With it, the places its cards now jump to that are new to the kernel's memory of them (kernel._node_anchor_last, `mem.anchors`).
+fn derive(msg: &Value, facts: &mut Value, readings: &Readings, sid: &str, typed: &romp_views::tree::Tree, shared: &mut Shared) -> Result<(Value, Value), String> {
+    let apart = *get(facts, "board") == Value::Null;
+    if apart {
+        if shared.typed.is_none() {
+            return Err(format!("the shared facts: {}", if shared.why.is_empty() { "none came" } else { &shared.why }));
+        }
+        for k in ["board", "liveMap"] {
+            put(facts, k, obj(vec![]));
+        }
+    }
+    let mut snap = load::snapshot_from_slice(dumps(facts).as_bytes())?;
+    if apart {
+        (snap.board, snap.live_map) = shared.typed.take().unzip();
+    }
+    let got = over(msg, &mut snap, readings, sid, typed);
+    if apart {
+        shared.typed = snap.board.take().zip(snap.live_map.take());
+    }
+    got
+}
+
+fn over(msg: &Value, snap: &mut Snapshot, readings: &Readings, sid: &str, typed: &romp_views::tree::Tree) -> Result<(Value, Value), String> {
     for (id, s) in snap.sessions.iter_mut().flat_map(|m| m.0.iter_mut()) {
         s.store = Some(readings.stores.get(id).map(|b| b.typed.clone()));
         s.captions = Some(readings.captions.as_ref().map(|b| b.typed.clone()));
@@ -552,13 +724,23 @@ fn derive(msg: &Value, snap: &Value, readings: &Readings, sid: &str, typed: &rom
     for (id, p) in snap.peers.iter_mut().flat_map(|m| m.0.iter_mut()) {
         p.store = Some(readings.stores.get(id).map(|b| b.typed.clone()));
     }
-    romp_views::snapshot::validate(&snap)?;
-    layer6::validate(&snap)?;
+    layer6::validate_but_stores(snap)?; // those were looked at when they were read (inputs::fit)
     let none = *get(get(msg, "case"), "parsed") == Value::Bool(false); // Python had no parse to read
-    let build = layer6::Build::from_parts(&snap, (!none).then_some((sid, typed)), None);
-    let mut all = build.entries();
-    let (_, got) = all.pop().ok_or("no session in the snapshot")?;
-    Ok(layer6::answer_json(&got))
+    let build = layer6::Build::from_parts(snap, (!none).then_some((sid, typed)), None);
+    let mut table = AnchorTable::default();
+    if let Value::Object(kept) = get(get(msg, "mem"), "anchors") {
+        for (id, pair) in kept {
+            let [prompt, Value::Str(work)] = list(pair) else { return Err("a remembered place without its work".into()) };
+            table.0.insert(id.to_string(), (text(prompt).map(str::to_string), work.clone()));
+        }
+    }
+    let before = table.0.clone();
+    let got = build.entry(snap.alive().first().ok_or("no session in the snapshot")?, &mut table);
+    let got = got.map_err(|r| format!("the part: {}", r.exc))?; // Python raises there too, or a fact was not read
+    let mut moved: Vec<_> = table.0.into_iter().filter(|(id, p)| before.get(id) != Some(p)).collect();
+    moved.sort();
+    let moved = moved.into_iter().map(|(id, (prompt, work))| (id.into(), Value::Array(vec![prompt.map_or(Value::Null, Value::Str), Value::Str(work)])));
+    Ok((got, Value::Object(moved.collect())))
 }
 
 /// `romp-read --stores GOALS OVERRIDES`: for each session id on a line, the store as this side reads it, or why it will not. For the
@@ -584,24 +766,36 @@ fn main() {
     let mut sessions: HashMap<String, Session> = HashMap::new();
     let mut mail = Mail::default();
     let mut files = Files::default();
+    let mut shared = Shared::none(String::new());
     let (stdin, mut out) = (std::io::stdin().lock(), std::io::stdout().lock());
     for (tick, line) in stdin.lines().enumerate() {
         let Ok(line) = line else { return };
         let a = match decode(line.as_bytes()) {
+            Ok(msg) if *get(&msg, "shared") != Value::Null => {
+                shared = Shared::new(get(&msg, "shared"));
+                continue;
+            }
             Ok(msg) => {
                 // a panic in one session's port ends that answer, not the process, and its session starts over
-                let got = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| answer(&msg, &mut sessions, &mut mail, &mut files, tick as u64)));
+                let got = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| answer(&msg, &mut sessions, &mut mail, &mut files, &mut shared, tick as u64)));
                 let a = got.unwrap_or_else(|_| {
                     sessions.remove(text(get(&msg, "sid")).unwrap_or(""));
-                    Answer { part: None, tree: "refused", inputs: "none", helpers: vec![], entry: "refused", why: "a panic".into(), ms: [0.0; 2] }
+                    if shared.typed.is_none() && shared.came != Value::Null {
+                        shared = Shared::new(&shared.came); // it was out for the part that failed
+                    }
+                    Answer { part: None, head: Value::Null, anchors: Value::Null, looked: Value::Null, refused_login: false, tree: "refused", inputs: "none", helpers: vec![], entry: "refused", why: "a panic".into(), ms: [0.0; 2] }
                 });
                 (get(&msg, "id").clone(), a)
             }
+            Err(e) if line.starts_with("{\"shared\"") => {
+                shared = Shared::none(format!("unread: {}", e.reason())); // it has no answer, or the next question would take it for its own
+                continue;
+            }
             Err(e) => {
-                (Value::Null, Answer { part: None, tree: "refused", inputs: "none", helpers: vec![], entry: "refused", why: format!("the line: {}", e.reason()), ms: [0.0; 2] })
+                (Value::Null, Answer { part: None, head: Value::Null, anchors: Value::Null, looked: Value::Null, refused_login: false, tree: "refused", inputs: "none", helpers: vec![], entry: "refused", why: format!("the line: {}", e.reason()), ms: [0.0; 2] })
             }
         };
-        for x in sessions.values_mut() {
+        if let Some(x) = sessions.values_mut().max_by_key(|x| x.used) {
             for p in x.store.entries().map(|(p, _)| p.clone()).collect::<Vec<_>>() {
                 x.store.release(&p, KEEP_TAIL);
             }
@@ -611,19 +805,26 @@ fn main() {
             let oldest = sessions.iter().min_by_key(|(_, x)| x.used).map(|(k, _)| k.clone()).expect("not empty");
             sessions.remove(&oldest);
         }
-        let (id, a) = a;
+        let (id, mut a) = a;
+        let mut part = a.part.take();
+        let raw = a.head != Value::Null && part.is_some();
         let row = obj(vec![
             ("id", id),
             ("tree", s(a.tree)),
             ("inputs", s(a.inputs)),
             ("helpers", Value::Object(a.helpers.into_iter().map(|(k, v)| (k, s(v))).collect())),
             ("entry", s(a.entry)),
-            ("part", a.part.map_or(Value::Null, Value::Str)),
+            ("head", a.head),
+            ("part", if raw { Value::Null } else { part.take().map_or(Value::Null, Value::Str) }),
+            ("anchors", a.anchors),
+            ("looked", a.looked),
+            ("refusedLogin", Value::Bool(a.refused_login)),
             ("why", s(&a.why)),
             ("ms", Value::Array(a.ms.iter().map(|m| Value::Float((m * 100.0).round() / 100.0)).collect())),
             ("held", Value::Int(held(&sessions) as i64)),
         ]);
-        if writeln!(out, "{}", dumps(&row)).and_then(|()| out.flush()).is_err() {
+        let said = writeln!(out, "{}", dumps(&row)).and_then(|()| part.map_or(Ok(()), |p| writeln!(out, "{p}"))).and_then(|()| out.flush());
+        if said.is_err() {
             return;
         }
     }

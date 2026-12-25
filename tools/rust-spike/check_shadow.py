@@ -80,8 +80,34 @@ def real(state, claude):
         settle(sh, n0 + sh.n["derived"] - sh.n["skipped"] - sh.n["unsent"] - d0)
     print("%d sessions alive, modes %s" % (len(alive), {k: v for k, v in km.em.assembly_stats().items() if v and ":" not in k} if hasattr(km.em, "assembly_stats") else ""))
     print(json.dumps(sh.report(), indent=1))
+    good = HANDED or served(km, sh, state, now, live)
     Path(state, "rust-shadow").unlink()
-    return not (sh.n["entry diff"] or sh.n["entry refused"] or sh.n["tree refused"] or sh.n["tree diff"] or sh.n["lost"])
+    return good and not (sh.n["entry diff"] or sh.n["entry refused"] or sh.n["tree refused"] or sh.n["tree diff"] or sh.n["lost"])
+
+
+def served(km, sh, state, now, live):
+    """The same board with its parts served (the word `serve`) and by Python, five times each in turn: the same strings, and how long
+    each takes."""
+    Path(state, "rust-shadow").write_text("serve"); sh.looked = -9.0
+    km.rsh.CHECK = 10 ** 9
+    dw.clear_build_memos(km); km.build_feed(now, live)          # its own process: this board makes the sessions known to it
+    settle(sh, sh.n["derived"] - sh.n["skipped"] - sh.n["unsent"])
+    kept, took, serve, offer = {}, {"served": [], "python": []}, sh.serve, sh.offer
+    n0 = sh.n["served"]
+    for i in range(10):
+        who = ("served", "python")[i % 2]
+        if who == "python":
+            sh.serve = sh.offer = lambda *a: None
+        else:
+            sh.serve, sh.offer = serve, offer
+        km._feed_memo.clear()
+        t = time.perf_counter()
+        km.build_feed(now, live)
+        took[who].append(time.perf_counter() - t)
+        kept.setdefault(who, {k: v[1] for k, v in km._feed_memo.items()})
+    n, same = sh.n["served"] - n0, kept["served"] == kept["python"]
+    print("served %d of %d parts, the same: %s; a whole board in ms: %s" % (n, 5 * len(kept["python"]), same, {k: round(sorted(v)[2] * 1e3, 1) for k, v in took.items()}))
+    return same and n == 5 * len(kept["python"])
 
 
 def settle(sh, want, wait=60):

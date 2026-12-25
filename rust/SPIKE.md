@@ -4200,6 +4200,54 @@ move; a transcript's older bytes are let go after an answer. Warm, on 11 real se
 **What it does not show.** The live row is the backend's, and the board-wide inputs (cleared cards, the wait-for graph, nudge
 records, stalls) are still handed over. The part itself is served by Python.
 
+## M2.6: serving the feed's parts (2026-12-24)
+
+**The question.** M2.5 shows that `romp-read` makes the same part as Python. Can the kernel use that part in place of its own?
+
+**What stood in the way.**
+
+1. *Sessions in the middle of a reply.* The kernel shows messages its backend holds before they reach the transcript
+   (`_merge_live_atoms`). M2.5 skipped those: 234 of 384 derivations on the live kernel, the sessions that matter most. The shown
+   turns now go along as an overlay: runs of the disk's turns and messages by number, and the live ones whole
+   (`rust_shadow.overlay`). The merge itself stays in Python, since it also tells the backend what has landed.
+2. *What a derivation leaves behind.* Every module-level container was compared before and after Python's derivation, over
+   the tests' worlds and a copy of a real state. Beside caches one thing changes: `_node_anchor_last`, where a card that finds no place for its
+   newest work gets the last one it had. The other side had no such memory, and M2.5 had not met a card that needed it: the
+   first test with cards placed on real turns found 112 wrong parts in 360. The memory now goes with the question and what is new comes back.
+   A refused login is also written to disk; such a part is left to Python.
+3. *What the part is kept under.* The feed's memo keys a part on the agents' files its derivation read. The other side names those
+   it read. Their identities are the ones the key took before the question; a file new to the key is stored as unsettled, and
+   the next build makes the part once more.
+
+**What keeps it safe.** A session is served only after its part came out right once in this process. A refusal, a busy process, or
+no answer in 250 ms gives Python's part. One part in 16 is made by both, and the first difference ends the serving.
+
+**Speed.** The whole feed of 11 real sessions, nothing kept, median of five:
+
+| | ms |
+|---|---|
+| Python | 39 |
+| served, first version | 128 |
+| served, shared facts sent once and the part sent raw | 60 |
+| served, and what did not change kept over there | 42 |
+
+So serving is no gain in speed on its own. The time is spent outside Python's lock, but the kernel still parses every transcript for the
+chat and the timeline, and the process holds its own copy (250 MB at 30 s on the live kernel, 912 MB after an hour with the previous version).
+The gain comes when no Python reader needs the parse.
+
+**Checks.** 7,200 random parts of sessions in the middle of a reply, no difference; boards served against Python's own, with the
+kernel's memory and the kept strings, after every kind of change on its own; 25 planted mistakes, 24 caught (the other,
+an echo turn's mark, changes no part: its messages carry a mark of their own).
+
+**The review.** The checks above passed, and an independent review still found eight ways to a wrong part or a needless stop, each with
+a test that failed. The worst: the line of shared facts is not answered, but one that could not be decoded (an emoji cut in half) was,
+and from then on every session got the card of the one before it; answers now carry their question's number and are held to it.
+Others: the store of a judge pass under way, and the cards a pending rewind hides, are shown by the kernel otherwise than their file
+has them; the question a session asks on its card was not sent; a click or a jump target could land between the question's facts and
+the part's key; the text of a card could look like the port's own error; a rename could pass for a difference; and the parts
+served before a difference was found stayed. What the random worlds had in common is that none of them had a second writer or a
+state only the kernel's memory knows.
+
 ## H1: the session host in Rust (2026-12-24)
 
 **What it is.** The first part of romp that Rust runs whole. Each session has a host process that holds its Claude Code CLI while

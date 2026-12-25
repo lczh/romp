@@ -3656,18 +3656,29 @@ The snapshot's fields, all plain numbers (`ms` is milliseconds of wall time):
   signature components the print missed, by name: a component that shows
   there often belongs in the print.
 - `memos.rustShadow`: the Rust read side's shadow, off unless the file
-  `rust-shadow` under the state directory says `on` (read at most once a
-  second; it needs `scripts/build-rust-ext.sh` run once). On, each session's
+  `rust-shadow` under the state directory says `on` or `serve` (read at most
+  once a second; it needs `scripts/build-rust-ext.sh` run once). On, each session's
   part of the feed that the kernel derives is also derived by a separate
   low-priority process, `romp-read`, from the session's transcript, and the
-  two are compared. Nothing it answers is shown anywhere. `counts` holds
+  two are compared, and nothing it answers is shown anywhere. With `serve`
+  the parts themselves come from that process, once it has made a session's
+  part right one time. The kernel makes a part itself when the process says
+  no, is busy, or has not answered within a quarter of a second, and one part
+  in sixteen in any case, to compare the two. The first difference ends the
+  serving (`why` says so) until the file is written again. `counts` then also
+  holds `served`, `checks` (the one in sixteen), and why a part was not served:
+  `serve busy`, `serve late`, `serve refused` and `serve left` (a refused login,
+  which the kernel's own derivation marks). `serveMs` is the mean and the
+  longest time a served part took. `counts` holds
   `derived` (parts the kernel derived), `answered`, and `same`/`diff` for the
   `tree` (the parsed transcript), the `inputs` (the goal stores, captions,
   names and flags, which it reads from their files too), the `entry` (the
   part) and each of the fourteen helper answers behind it by name
   (`apiError`, `sessionAwaiting` and so on),
   `refused` (the port says why it cannot answer), `raced` (a file moved in
-  between), `skipped` (nothing to compare, by reason), `dropped` (its queue
+  between), `live` (parts of a session with messages not yet in its
+  transcript), `looked` (whether both read the same agent files), `skipped`
+  (nothing to compare, by reason), `dropped` (its queue
   of 32 was full) and `lost` (the process failed; five in a row stop it).
   `reasons` counts the causes, and each difference is a row in
   `rust-shadow.jsonl`, named by its place in the part and never by its text.
