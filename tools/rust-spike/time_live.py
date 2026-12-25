@@ -25,9 +25,10 @@ def python(src, work, k, restored=False):
     ck = Path(str(work) + ".ck")
     if restored:                                         # as after a restart: the entry comes from its document and holds the tail
         em.set_checkpoint_dir(lambda: ck)
-        em.parse_session(str(work), states=[], postal_log=[], sdk_human=True)
+        tree = em.parse_session(str(work), states=[], postal_log=[], sdk_human=True)
         why = []
-        if not em.asm_checkpoint_write(str(work), work.stem, True, reason_out=why):
+        # with the tree, as the kernel writes it: without, the restored entry parses the whole tail anew at every append
+        if not em.asm_checkpoint_write(str(work), work.stem, True, tree=tree, reason_out=why):
             em.set_checkpoint_dir(None)
             return {"no document": why}
         em._ASM_CACHE.clear(); em._JSONL_CACHE.clear()

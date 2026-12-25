@@ -736,10 +736,10 @@ class WarmTheCards(P.Harness):
         src = open(os.path.join(P.BIN, "romp-kernel")).read()
         send = src.rindex('_PERF_STATS.stage("push.send", time.monotonic() - _t_stage)')   # the send stage's close, after the bars; the feed's send closes the same stage earlier, before the timeline (2026-10-03)
         block = src[send:src.index("def _broadcast_restarting", send)]
-        self.assertIn("_warm_history_pages(_fs, now, live_map)", block, "the pusher warms AFTER its send stage")
+        self.assertIn("_warm_hand_over(_fs, now, live_map)", block, "the pusher hands the board to the warm AFTER its send stage")
         self.assertIn('if any(c["app"] in ("feed", "fleet") for c in targets) and _fs and not connect and any(c.get("proto") == 2 for c in chat_clients):', block,
                       "only with a board client (feed or fleet, never the chat alone) among the targets and a proto-2 chat client connected")
-        self.assertIn('_PERF_STATS.stage("push.warm", time.monotonic() - _t_stage)', block, "its own stage key")
+        self.assertIn('threading.Thread(target=_stage_marked("warmPages")(_warm_loop), daemon=True, name="warm-pages").start()', src, "its own thread, under its own stage")
         self.assertNotIn("_warm_history_pages(feed_src", src, "the hook before the ledgers and the timeline is gone")
         self.assertIn("lo, hi = _window_turns(j, floor)", src, "loadAround's window is the warm's")
         self.assertEqual(sorted(k for k in km._PAGE_STATS if k.startswith("warm")),

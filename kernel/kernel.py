@@ -646,12 +646,12 @@ class _PerfStats:
             "kernelSample", "autoPauseOnLimit", "usagePoll", "retryUpgrade", "autoPauseOnSpend", "spendGuard", "autoResumeRetry", "apiHealth",
             "autoResumeSession", "autoRetry", "idleQueueDrive", "clearDoneNotes", "heldWorking", "checkpointFirstSight",
             "settleWrites")   # the tick jobs, each a `jobs.<job>` stage (T398); settleWrites the document writer's (review of PR 155)
-    STAGES = ("prelude", "jobs", "push", "push.chat", "push.feed", "push.timeline", "push.send", "push.warm", "push.feedFirst",
-              "jobsPass", "jobs.prelude", "timelineBuild") \
+    STAGES = ("prelude", "jobs", "push", "push.chat", "push.feed", "push.timeline", "push.send", "push.feedFirst",
+              "jobsPass", "jobs.prelude", "timelineBuild", "warmPages") \
         + tuple("jobs." + j for j in JOBS)   # every stage a fresh snapshot lists at zero: the cycle's prelude, the containers, the sub-stages
     #                                          (`jobsPass` and `jobs.prelude` are the jobs thread's: its pass and its own opening;
     #                                          `timelineBuild` the timeline builder's passes, a thread that opens no cycle, so the
-    #                                          cumulative total alone, 2026-10-03)
+    #                                          cumulative total alone, 2026-10-03; `warmPages` the page warm's, the same, 2026-12-25)
     OWNERS = ("pusher", "jobs", "writer")    # the threads whose per-cycle splits the stats keep (the jobs thread since the split
     #                                          of the housekeeping off the pusher, 2026-09-13, see _jobs_loop; the document writer's
     #                                          since the review of PR 155, see _doc_writer_loop)
@@ -68303,10 +68303,10 @@ def _chat_history_page(sid, lo, hi, now, sess=None, live_map=None, sig=None, sta
         _page_dep_scope.rec = None
     evs = (page or {}).get("events") or []
     rec = _page_live_record(sid, evs, notes, _nrev) if sig is not None else None
+    nbytes = len(json.dumps(evs)) if sig is not None else 0   # before the lock: a page of a megabyte would hold every other reader
     with _page_lock:
         _PAGE_STATS["renderMs"] += (time.monotonic() - t0) * 1000
         if sig is not None:
-            nbytes = len(json.dumps(evs))
             old = _PAGE_CACHE.pop(key, None)              # a concurrent same-key miss: the old entry's bytes leave with it
             if old is not None:
                 _PAGE_STATS["bytes"] -= old[1]
@@ -68650,6 +68650,56 @@ def _warm_history_pages(feed, now, live_map=None):
     else:
         _WARM_MEMO.update(anchors=(), keys=frozenset(), sigs={}, asks=None)
     return st["rendered"]
+
+
+# THE WARM RUNS BESIDE THE PUSHER (2026-12-25). It rendered at the end of the push, on the pusher's thread, and the pusher is what sends
+# the chat: a page of old history takes half a second to render, and a board that opened after a restart had seven to warm, so one cycle
+# took 3,959 ms, and every chat on every page stood still for it, for pages nobody then opened. The pusher now hands the board over
+# (_warm_hand_over) and goes on; one thread (_warm_loop) runs the pass, as the readers' own requests always rendered theirs, on the
+# thread that asked. The pass alone writes the warm's records (_WARM_MEMO, _WARM_PIN, _WARM_ANCHOR_TURN), and one thread runs it, so they
+# need no lock beyond the cache's. It is asked for when the board it would warm is a new one, when a reader has asked for a page since
+# (which re-arms the windows that wait), or when the last pass left something undone, a second apart at least; and every five seconds
+# whatever happened, because a signature it stands on can move without either. A process with no such thread (a test that drives a
+# push by hand) runs the pass where it is asked, as before.
+_WARM_ASK = [None]                    # the board handed over and not yet taken: the newest alone
+_WARM_GO = threading.Event()
+_WARM_ON = [False]                    # the thread runs (main starts it)
+_WARM_LAST = {"feed": None, "asks": -1, "t": 0.0}   # the board handed over last, the readers' count then, and when (the pusher's alone)
+WARM_GAP_S, WARM_AGAIN_S = 1.0, 5.0
+
+
+def _warm_hand_over(feed, now, live_map):
+    """The pusher's side of the warm, after its send stage."""
+    if not _WARM_ON[0]:
+        _warm_history_pages(feed, now, live_map)
+        return
+    last, t = _WARM_LAST, time.monotonic()
+    moved = feed is not last["feed"] or _READER_ASKS[0] != last["asks"] or not _WARM_MEMO["anchors"]
+    if t - last["t"] < (WARM_GAP_S if moved else WARM_AGAIN_S):
+        return
+    last.update(feed=feed, asks=_READER_ASKS[0], t=t)
+    _WARM_ASK[0] = feed
+    _WARM_GO.set()
+
+
+def _warm_pass(feed):
+    """One pass on the warm's thread, over one world, as a cycle's: the memos the pusher opens for its own reads, on this thread for the pass."""
+    t0 = time.monotonic()
+    try:
+        with _listing_request_scope() as (live_map, _names):
+            _warm_history_pages(feed, int(time.time()), live_map)
+    except Exception:
+        sys.stderr.write("chat pages warm: %s\n" % traceback.format_exc().strip().splitlines()[-1])
+    _PERF_STATS.stage("warmPages", time.monotonic() - t0)
+
+
+def _warm_loop():
+    while True:
+        _WARM_GO.wait()
+        _WARM_GO.clear()
+        feed, _WARM_ASK[0] = _WARM_ASK[0], None
+        if feed is not None:
+            _warm_pass(feed)
 
 
 def _turn_of_uuid(turns, uuid):
@@ -73983,20 +74033,18 @@ def _push(targets, connect=False, live_map=None, only=None):
                 bars_down = True
             sys.stderr.write("push send bars (%s): %s\n" % (c.get("app"), traceback.format_exc()))
     _PERF_STATS.stage("push.send", time.monotonic() - _t_stage)
-    # the cards' windows, ahead of a click (the warming, 2026-09-11): AFTER the send stage, so the feed frame of the cycle a
-    # card moves never waits for the renders; only with a board to click on (a feed or fleet client among the targets;
-    # want_feed counts the chat too, which cannot click a card) and a proto-2 chat client to serve pages to; its own stage key
-    _t_stage = time.monotonic()
+    # the cards' windows, ahead of a click (the warming, 2026-09-11): handed over AFTER the send stage, and rendered on a thread of
+    # their own (_warm_loop), so no frame waits for the renders; only with a board to click on (a feed or fleet client among the targets;
+    # want_feed counts the chat too, which cannot click a card) and a proto-2 chat client to serve pages to
     try:
         _fs = feed_src
     except NameError:
         _fs = None
     if any(c["app"] in ("feed", "fleet") for c in targets) and _fs and not connect and any(c.get("proto") == 2 for c in chat_clients):
         try:
-            _warm_history_pages(_fs, now, live_map)
+            _warm_hand_over(_fs, now, live_map)
         except Exception:
             sys.stderr.write("chat pages warm: %s\n" % traceback.format_exc().strip().splitlines()[-1])
-        _PERF_STATS.stage("push.warm", time.monotonic() - _t_stage)
     with _clients_lock:
         _clients[:] = [c for c in _clients if c.get("alive", True)]
 
@@ -74798,14 +74846,21 @@ def _feed_needs_input_count_of(sid):
 _feed_wire = None   # (feed_src, ledgers, wire_feed, ms, sig, parts) — ms = a _LazyWire of json.dumps(wire_feed), made on the first whole-frame send; sig = _parts_sig(parts), or _dedup_sig over the whole dump when parts is None (unkeyable); parts = _delta_parts("feed", wire_feed), handed to _send_slot
 _bars_wire = None   # (timeline, warming, bars, ms, sig, parts) — the same shape for the bars
 _skel_wire = None   # (timeline, frame, pre, sig) — the lanes {type:"data"} frame projected from the same cached build
-# Each build is intrinsically ~1-1.6s (re-segments every session); the IDEAL is a per-session lane/card cache
-# (only the changed session rebuilds), but that's a big refactor of build_feed/build_timeline. Interim cap: a
-# minimum rebuild interval. With an ACTIVE fleet the fleet_sig busts on every push (the watched session keeps
-# writing), so without this the views rebuild every push — a fresh CONNECT then waits ~2.7s and the kernel
-# stays saturated (the user 2026-06-25, who found reload still very very slow). Reusing a <REBUILD_MIN_S build means a
-# connect serves a near-fresh cache instantly; the feed/timeline lag content by at most this window (the CHAT
-# is real-time on its own delta path, unaffected). Idle fleets still reuse indefinitely via the sig.
-REBUILD_MIN_S = 2.0
+# THE PACE OF THE SHARED VIEWS. With sessions at work the view signature moves on nearly every push, so without a floor the feed and the
+# timeline would be built on every push. In June 2026 a build took 1 to 1.6 s and the floor was two seconds; since the per-session parts
+# are kept (2026-09, 2026-10) one takes 15 to 40 ms, and the floor itself was then most of what a card or a bar waited for: half of them
+# over a second after the line they show was written. So the floor is half a second, and grows with what a build costs: ten times the
+# last one's own time, up to the two seconds it was, so the views take a tenth of the pusher at most and a board that grows slow is paced
+# as before. A connect serves a build younger than it, and the chat has its own path, neither is held by it. An idle board
+# reuses its build by the signature, whatever its age.
+REBUILD_MIN_S, REBUILD_MAX_S, REBUILD_COST = 0.5, 2.0, 10
+
+
+def _rebuild_floor(started, built):
+    """How long after `built` the build that began at `started` is served although the view signature has moved."""
+    return max(REBUILD_MIN_S, min(REBUILD_MAX_S, REBUILD_COST * (built - started)))
+
+
 # Monotonic id of each feed BUILD, assigned at build START (the user 2026-07-21). It is how a client tells
 # "this payload could not possibly know about my click yet" from "this payload is the kernel's answer to it":
 # a card-move ack carries the id of the newest build already underway, and only a payload with a HIGHER id
@@ -75018,7 +75073,7 @@ def _feed_servable(sig, connect):
     # back to Completed. REBUILD_MIN_S stays keyed on the FINISH (e[2]): it rate-limits build COST,
     # so back-to-back starts must not shrink its window.
     dirty = not connect and _dirty_since(e[3])
-    return e[1] is not None and not dirty and (connect or e[0] == sig or (time.time() - e[2]) < REBUILD_MIN_S)
+    return e[1] is not None and not dirty and (connect or e[0] == sig or (time.time() - e[2]) < _rebuild_floor(e[3], e[2]))
 
 
 def _build_feed_locked(now, live_map, sig):
@@ -75177,7 +75232,7 @@ def _pure_feed(now, live_map):
         # as there: a mutation landing mid-build may have been missed by it). Inside the floor the clock
         # answers and no sig is swept; past it, an unchanged sig answers (the idle board's case).
         if pf is not None and not _dirty_since(pf[2]):
-            if (time.time() - pf[1]) < REBUILD_MIN_S:
+            if (time.time() - pf[1]) < _rebuild_floor(pf[2], pf[1]):
                 return _served(pf[0])
             sig = _fleet_view_sig(now, live_map)
             if pf[3] == sig:
@@ -79376,7 +79431,7 @@ def _timeline_cache_fresh(sig):
     e = _built_timeline
     if e[1] is None or _dirty_since(e[3]):
         return False
-    return e[0] == sig or (time.time() - e[2]) < REBUILD_MIN_S
+    return e[0] == sig or (time.time() - e[2]) < _rebuild_floor(e[3], e[2])
 
 
 def _timeline_skeleton(tl):
@@ -79420,7 +79475,7 @@ def _timeline_cold_lanes(live_map, sig, world_t=None):
     m = _tl_cold_lanes[0]
     if m is not None and m[6] > world_t:              # the memo read a newer world than this caller's: served as it stands
         return m
-    if m is None or _dirty_since(m[1]) or (m[0] != sig and time.time() - m[5] >= REBUILD_MIN_S):
+    if m is None or _dirty_since(m[1]) or (m[0] != sig and time.time() - m[5] >= _rebuild_floor(m[1], m[5])):
         started = time.time()
         frame = {"type": "data", "data": build_timeline(int(world_t), live_map, with_bars=False, live_only=True)}
         pre = json.dumps(frame)
@@ -94294,7 +94349,7 @@ class Handler(BaseHTTPRequestHandler):
                 _refuse_setting(client, e, "the new order", "order")
             else:
                 # _mark_views_dirty, NOT _push_all: the feed/timeline order the grouped cards CLIENT-side by this
-                # list, but a plain push serves the CACHED feed — reused for REBUILD_MIN_S (2s) even though the sig
+                # list, but a plain push serves the CACHED feed — reused for REBUILD_MIN_S and more even though the sig
                 # changed — so the reordered cards lagged up to ~2s before the dirty mark. The dirty mark bypasses
                 # the throttle AND wakes the pusher, so the rebuilt payload (fresh order) ships right away.
                 _mark_views_dirty()
@@ -96222,6 +96277,8 @@ def main():
     _LIVE_SHARING[0] = True                  # the pusher publishes its cycle's liveness map for the other threads (THE SHARED
     #                                          LIVENESS SNAPSHOT); before the loops start, as the pusher is the backstop
     threading.Thread(target=_pusher, daemon=True, name="pusher").start()
+    _WARM_ON[0] = True
+    threading.Thread(target=_stage_marked("warmPages")(_warm_loop), daemon=True, name="warm-pages").start()   # the feed's cards' history pages, off the pusher
     threading.Thread(target=_timeline_builder, daemon=True, name="timeline-build").start()   # the cold timeline build, off the
     #                                                           pusher (see _cached_timeline); idle until a Sessions pane owes it
     threading.Thread(target=_doc_writer_loop, daemon=True, name="doc-writer").start()   # every document, off the jobs pass
