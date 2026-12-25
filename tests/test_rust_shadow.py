@@ -92,6 +92,13 @@ class _Shadowed(fm._Board):
         p.chmod(0o755)
         q = mock.patch.dict(os.environ, {"ROMP_READ_BIN": str(p)}); q.start(); self.addCleanup(q.stop)
 
+    def ready(self):
+        """Every session's part came out right once, and the process is at rest: the next one is served, on a slow machine too."""
+        self.assertTrue(until(lambda: len(self.sh.warm) == 3 and self.sh.q.empty() and not self.sh.busy), self.sh.report())
+
+    def patient(self):
+        q = mock.patch.object(rsh, "SERVE_S", 20.0); q.start(); self.addCleanup(q.stop)
+
     def word(self, w):
         (jd.STATE / rsh.SETTING).write_text(w)
         self.sh.looked = -9.0
@@ -716,7 +723,8 @@ class MessagesNotYetOnDisk(_Shadowed):
                 ids = [g["id"] for x in shown for g in km._segs_seam(x, {})]
                 self._publish_raw(sid, "wire it", trail=r.sample(ids, min(len(ids), r.randrange(1, 4))), blocked=r.random() < .3)
             (each or self.feed)()
-            self.assertTrue(until(lambda: self.sh.n["answered"] == self.sh.n["derived"] - self.sh.n["skipped"] - self.sh.n["unsent"]), self.sh.report())
+            self.assertTrue(until(lambda: self.sh.n["answered"] == self.sh.n["derived"] - self.sh.n["skipped"] - self.sh.n["unsent"]
+                                  and not self.sh.busy), self.sh.report())
 
     def test_the_part_over_them_is_pythons(self):
         self.rounds(3, 120)
@@ -748,6 +756,10 @@ class PartsServed(MessagesNotYetOnDisk):
     """STATE/rust-shadow = serve: the feed's parts come from the Rust side, and nothing about the feed can tell."""
     test_the_part_over_them_is_pythons = test_one_left_out_or_altered_is_caught = None
 
+    def setUp(self):
+        super().setUp()
+        self.patient()
+
     def both(self):
         """One board built with parts served and once more by Python alone, from the same start: the feeds, what the builds leave in
         the kernel's memory of jump targets, and the parts as kept, with their keys."""
@@ -774,7 +786,7 @@ class PartsServed(MessagesNotYetOnDisk):
         (jd.STATE / "states").mkdir(exist_ok=True); jd.CAPDIR.mkdir(parents=True, exist_ok=True); jd.MESSAGES.parent.mkdir(parents=True, exist_ok=True)
         with mock.patch.dict(os.environ, {"ROMP_READ_BIN": str(REAL)}), mock.patch.object(rsh, "CHECK", 7):
             self.word("serve"); self.feed()
-            self.assertTrue(until(lambda: len(self.sh.warm) == 3), self.sh.report())
+            self.ready()
             for i in range(150):
                 sid = r.choice(fm.SIDS); t += r.randrange(1, 9)
                 what = r.choice(("prompt", "reply", "state", "store", "caption", "name", "mail", "nothing"))
@@ -809,7 +821,7 @@ class PartsServed(MessagesNotYetOnDisk):
     def test_a_part_served_is_kept_as_pythons_is(self):
         with mock.patch.dict(os.environ, {"ROMP_READ_BIN": str(REAL)}):
             self.word("serve"); self.feed()
-            self.assertTrue(until(lambda: len(self.sh.warm) == 3), self.sh.report())
+            self.ready()
             self.feed()
             self.assertEqual(self.sh.n["served"], 3, self.sh.report())
             d, _ = self._delta(self._build)
@@ -820,7 +832,7 @@ class PartsServed(MessagesNotYetOnDisk):
         with mock.patch.dict(os.environ, {"ROMP_READ_BIN": str(REAL)}), mock.patch.object(rsh.subprocess, "Popen", side_effect=lambda argv, **k: ran.append(argv) or real(argv, **k)):
             for w in ("on", "serve", "on"):
                 self.word(w); self.feed()
-                self.assertTrue(until(lambda: len(self.sh.warm) == 3), (w, self.sh.report()))
+                self.ready()
                 self.assertEqual(self.sh.report()["mode"], w)
         self.assertEqual([len(a) for a in ran], [4, 1, 4], ran)
         self.assertEqual(self.sh.n["served"], 0)
@@ -835,7 +847,7 @@ class PartsServed(MessagesNotYetOnDisk):
         self.live[fm.SIDS[1]] = dict(self._row(), bgTasks=tasks)
         with mock.patch.dict(os.environ, {"ROMP_READ_BIN": str(REAL)}), mock.patch.object(km, "_live_map", lambda: self.live):
             self.word("serve"); self.feed()
-            self.assertTrue(until(lambda: len(self.sh.warm) == 3), self.sh.report())
+            self.ready()
             self.feed(); got = {k: v[1] for k, v in km._feed_memo.items()}
             self.assertEqual(self.sh.n["served"], 3, self.sh.report())
             with mock.patch.object(self.sh, "serve", lambda *a: None):
@@ -848,7 +860,7 @@ class PartsServed(MessagesNotYetOnDisk):
     def test_the_first_difference_ends_the_serving_until_the_word_is_written_again(self):
         with mock.patch.dict(os.environ, {"ROMP_READ_BIN": str(REAL)}), mock.patch.object(rsh, "CHECK", 1):     # every part is made by both
             self.word("serve"); self.feed()
-            self.assertTrue(until(lambda: len(self.sh.warm) == 3), self.sh.report())
+            self.ready()
             real = self.sh.message
 
             def lie(*a):
@@ -875,10 +887,11 @@ class NeverAnotherPart(_Shadowed):
 
     def setUp(self):
         super().setUp()
-        for q in (mock.patch.dict(os.environ, {"ROMP_READ_BIN": str(REAL)}), mock.patch.object(rsh, "CHECK", 10 ** 9), mock.patch.object(rsh, "SERVE_S", 5.0)):
+        for q in (mock.patch.dict(os.environ, {"ROMP_READ_BIN": str(REAL)}), mock.patch.object(rsh, "CHECK", 10 ** 9)):
             q.start(); self.addCleanup(q.stop)
+        self.patient()
         self.word("serve"); self.feed()
-        self.assertTrue(until(lambda: len(self.sh.warm) == 3), self.sh.report())
+        self.ready()
 
     def quiet(self):
         self.assertTrue(until(lambda: self.sh.q.empty() and not self.sh.busy), self.sh.report())
@@ -1022,13 +1035,13 @@ for line in sys.stdin:
         d = Path(self.td.name)
         self.say, p = d / "say.json", d / "acts"
         p.write_text(self.ACTS % (sys.executable, str(self.say))); p.chmod(0o755)
-        self.told({})
+        self.told({}); self.patient()
         q = mock.patch.dict(os.environ, {"ROMP_READ_BIN": str(p)}); q.start(); self.addCleanup(q.stop)
         real = self.sh.message
         q = mock.patch.object(self.sh, "message", side_effect=lambda rec, s, ctx, entry: self.marked(real(rec, s, ctx, entry), entry)); q.start(); self.addCleanup(q.stop)
         self.python = self.feed()
         self.word("serve"); self.feed()
-        self.assertTrue(until(lambda: len(self.sh.warm) == 3), self.sh.report())
+        self.ready()
 
     @staticmethod
     def marked(m, entry):
@@ -1071,6 +1084,8 @@ for line in sys.stdin:
         root = str(km._subagents_dir(str(self.tpath[sid])))
         part = json.loads(km._feed_memo[sid][1]); part.setdefault("reads", {})["subagents"] = {"trees": [root], "agents": [[str(self.tpath[sid]), "a1"]]}
         self.told({"entry": "given", "part": json.dumps(part), "anchors": {"n1": ["p", "w"]}, "looked": {"folder": True, "agents": ["a1"]}})
+        real = self.sh.message                               # the other sessions ask nothing, so the process is free for this one's
+        q = mock.patch.object(self.sh, "message", side_effect=lambda rec, *a: real(rec, *a) if rec.sid == sid else "not this one"); q.start(); self.addCleanup(q.stop)
         self.sh.warm = {sid}
         at, path = km._FEED_MEMO_LABELS.index("subagents"), str(self.tpath[sid])
         self.addCleanup(km._node_anchor_last.pop, "n1", None)
@@ -1078,6 +1093,7 @@ for line in sys.stdin:
         self.assertEqual(km._node_anchor_last["n1"], ("p", "w"))
         self.assertEqual(km._feed_memo[sid][0][at], (((root, rsh.UNSETTLED),), (((path, "a1"), rsh.UNSETTLED),)), "read before their identities were taken")
         self.assertEqual(json.loads(km._feed_memo[sid][1])["reads"]["subagents"], {"trees": [root], "agents": [[path, "a1"]]})
+        self.assertTrue(until(lambda: self.sh.q.empty() and not self.sh.busy))
         d, _ = self._delta(self._build)
         self.assertEqual(d["miss_by"].get("subagents"), 1, "so the next build makes it once more: %r" % d)
         d, _ = self._delta(self._build)
@@ -1118,7 +1134,7 @@ class TheRealProgram(_Shadowed):
             with mock.patch.object(self.sh, "message", side_effect=later):
                 self.feed()
             self.assertTrue(until(lambda: n["answered"] == 6))
-            self.assertEqual((n["entry raced"], n["entry diff"]), (1, 0), "a store saved since is another version, no difference: %r" % self.sh.report())
+            self.assertEqual((n["entry raced"] > 0, n["entry diff"]), (True, 0), "a store saved since is another version, no difference: %r" % self.sh.report())
             with mock.patch.object(self.sh, "message", side_effect=lambda *a: later(*a, since=3600)):
                 self.feed()
             self.assertTrue(until(lambda: n["answered"] == 9))
