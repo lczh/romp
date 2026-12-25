@@ -48,8 +48,12 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::time::Instant;
 
-/// Transcripts past this many bytes in all are not held: the session asked longest ago is dropped, and parsed again when it comes back.
+/// Sessions past this many bytes in all are not held: the one asked longest ago is dropped, and parsed again when it comes back.
 const KEEP_BYTES: usize = 400 << 20;
+
+/// What a record of a transcript leaves in memory, all it is kept in counted (measured: 220 MB in use over 89,000 records of 11 real sessions,
+/// 162 MB grown by over 60,000 of short ones).
+const RECORD: usize = 2600;
 
 /// Of each transcript this much of the end stays held after an answer: what the next one looks back at is nearly always there.
 const KEEP_TAIL: usize = 256 << 10;
@@ -64,6 +68,8 @@ struct Session {
     live: Live,
     /// The states log as last read, with its stamp, and the time now of the last question.
     states: Option<(At, Vec<Value>)>,
+    /// The last tree with its turns' digest (rust_shadow.outline).
+    digest: Option<(Rc<Tree>, String)>,
     used: u64,
 }
 
@@ -215,6 +221,16 @@ fn sorted(v: &Value) -> Value {
         }
         v => v.clone(),
     }
+}
+
+/// The digest of a tree's turns: their ids, times and sizes, as Python writes them down.
+fn outline(tree: &Tree) -> String {
+    let n = |t: Num| match t {
+        Num::Int(i) => Value::Int(i),
+        Num::Float(f) => Value::Float(f),
+    };
+    let row = |t: &romp_events::tree::Turn| Value::Array(vec![s(&t.id), n(t.t), n(t.end), Value::Bool(t.ended), Value::Int(t.atoms.len() as i64)]);
+    romp_views::sha1::hex(dumps(&Value::Array(tree.turns.iter().map(row).collect())).as_bytes())
 }
 
 /// Python's turns, by their ids, times and sizes, against the tree's.
@@ -510,7 +526,7 @@ fn answer(msg: &Value, sessions: &mut HashMap<String, Session>, mail: &mut Mail,
     if let Err(e) = mail.bring(text(get(msg, "postal")).unwrap_or("")) {
         return refuse(a, format!("the postal log: {e}"));
     }
-    let own = sessions.entry(sid.clone()).or_insert_with(|| Session { tasks: Tasks::default(), launches: Launches::default(), typed: Default::default(), store: Store::in_pieces(8 << 20), live: Live::slim(), states: None, used: 0 });
+    let own = sessions.entry(sid.clone()).or_insert_with(|| Session { tasks: Tasks::default(), launches: Launches::default(), typed: Default::default(), store: Store::in_pieces(8 << 20), live: Live::slim(), states: None, digest: None, used: 0 });
     own.used = tick;
     let path = Path::new(text(get(msg, "states")).unwrap_or(""));
     let now = (stamp(path), num(get(msg, "now")));
@@ -556,8 +572,19 @@ fn answer(msg: &Value, sessions: &mut HashMap<String, Session>, mail: &mut Mail,
     };
     let seen = over.as_ref().unwrap_or(&tree);
     a.tree = "none";
+    if let Some(want) = text(get(msg, "digest")) {
+        // the disk's turns, all of them: the live ones over them came with the question
+        if own.digest.as_ref().is_none_or(|(t, _)| !Rc::ptr_eq(t, &tree)) {
+            own.digest = Some((tree.clone(), outline(&tree)));
+        }
+        let same = own.digest.as_ref().is_some_and(|(_, d)| d == want);
+        a.tree = if same { "same" } else { "diff" };
+        if !same {
+            a.why = format!("the turns, {} here", tree.turns.len());
+        }
+    }
     if *get(msg, "turns") != Value::Null {
-        a.tree = "same";
+        a.tree = if a.tree == "none" { "same" } else { a.tree };
         if let Some(why) = turns_differ(get(msg, "turns"), get(msg, "turnCount"), seen) {
             (a.tree, a.why) = ("diff", why);
         }
@@ -908,7 +935,9 @@ fn main() {
                 x.store.release(&p, KEEP_TAIL);
             }
         }
-        let held = |m: &HashMap<String, Session>| m.values().flat_map(|x| x.store.entries()).map(|(_, e)| e.bytes_held()).sum::<usize>();
+        // a session is mostly its tree, of which a record leaves about RECORD bytes; the transcript's own bytes are let go
+        let size = |x: &Session| x.store.entries().map(|(_, e)| e.bytes_held() + e.records() * RECORD).sum::<usize>();
+        let held = |m: &HashMap<String, Session>| m.values().map(size).sum::<usize>();
         while sessions.len() > 1 && held(&sessions) > KEEP_BYTES {
             let oldest = sessions.iter().min_by_key(|(_, x)| x.used).map(|(k, _)| k.clone()).expect("not empty");
             sessions.remove(&oldest);

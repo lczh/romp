@@ -371,7 +371,7 @@ class Tools(Case):
             self.met["some" if n else "none"] += 1
         self.run_all("thinking_tokens", cases, lambda msg: K._thought_tokens(msg, set()), ["_thought_tokens"], meet, ("some", "none"))
         self.assertEqual(ask([json.dumps({"fn": "thinking_tokens", "args": [{"id": "m", "usage": {"output_tokens_details": {"thinking_tokens": 2**70}}}]})]),
-                         ['{"ok": 0}'], "the one count that is not Python's")
+                         ['{"refused": "a count of tokens past i64"}'])
 
     def rows(self, r, most=9):
         """Rows as the build has them when the seams are stamped, mostly about interrupts."""

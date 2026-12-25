@@ -4279,6 +4279,23 @@ page and grown, no difference. Every chat of a copy of a real state, whole and o
 five of nine planted mistakes pass, all about what they lacked (messages in flight, prompts taken in the middle of a turn, two thoughts of one message, tabs that grew); four are caught now, and
 the fifth is about a turn sealed right after an interruption, which the kernel does not do today.
 
+## M2.9: what the hand-over got wrong (2026-12-24)
+
+A second independent review went over the lanes and the rows. It found the ported logic sound (about 18,000 comparisons with damaged inputs of its own) and twelve
+faults around it, nearly all in how the kernel hands a question over; `tests/test_rust_handover.py` has them. The ones that mattered:
+
+- A question's number was read twice, and several threads ask: another's in between made the answer look like one to another question, and the process was killed for it.
+- The clock a tree was parsed by was guessed from its last turn, and the parse was looked up by its file. The kernel now keeps the clock on the parse and hands over
+  that very parse, or says that it is gone.
+- A tree that differs ended the serving for every session. It is no word on the parts, and has one harmless cause: a tree restored from a checkpoint keeps the end an idle
+  span had when the checkpoint was written. That session alone is now the kernel's, and a served part's tree is checked whole, by a digest, where only its last two turns were.
+- The process's memory limit counted the transcript bytes it held, which it lets go, and not the trees, which it keeps.
+- Rows were limited in number and not in bytes: a tab of screenshots was written down whole on the build's thread.
+- A store written aside and then renamed is older than its appearing: the change time is looked at as well.
+
+**Before lanes or rows can be served:** the chat's fold needs what its loop knew at each turn's start, not only at the end; the timeline's wire cache knows an unchanged bar by its being the
+same object; and the segment maps still walk the tree in Python first, so little would be saved yet.
+
 ## H1: the session host in Rust (2026-12-24)
 
 **What it is.** The first part of romp that Rust runs whole. Each session has a host process that holds its Claude Code CLI while

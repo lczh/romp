@@ -14,7 +14,6 @@ use std::collections::HashMap;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
-use std::time::UNIX_EPOCH;
 
 /// judge.PLACEMENTS_V, what a session without a store file is born with.
 const PLACEMENTS_V: i64 = 18;
@@ -297,7 +296,10 @@ impl Own<'_> {
 /// Whether any of the files changed after `since`: Python may have read the version before.
 pub fn moved(files: &[PathBuf], since: f64) -> bool {
     files.iter().any(|p| {
-        let at = std::fs::metadata(p).and_then(|m| m.modified()).ok().and_then(|t| t.duration_since(UNIX_EPOCH).ok());
-        at.is_some_and(|t| t.as_secs_f64() > since)
+        // the change time too: a file written aside and then put in place is as old as its writing, and changes as it is renamed
+        std::fs::metadata(p).is_ok_and(|m| {
+            let at = |s: i64, n: i64| s as f64 + n as f64 / 1e9;
+            at(m.mtime(), m.mtime_nsec()).max(at(m.ctime(), m.ctime_nsec())) > since
+        })
     })
 }

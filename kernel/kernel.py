@@ -49588,7 +49588,7 @@ def _merge_live_atoms(session, sid, shown_texts=(), live=None):
         if live_work:
             turns[-1]["ended"] = False
     streamed = frozenset(a.get("uuid") for a in fresh if a.get("uuid") and not a.get("_echo_text") and not a.get("command"))
-    return {**session, "turns": turns, "_placed": placed, "_streamed": streamed}
+    return {**session, "turns": turns, "_placed": placed, "_streamed": streamed, "_of": session}   # `_of`: the parse it stands on
 
 
 def _turn_activity_end(turn):
@@ -51296,6 +51296,8 @@ def build_session(sid, now, live_map=None, path_override=None, tail_cap_t=None, 
             _e = efforts[_ei]; _ei += 1
             events.append({"kind": "effortApplied", "effort": _e["effort"], "ts": iso(_e["t"]),
                            "uuid": "effort:%d:%d" % (_e["t"], _ei)})
+    if _rust_shadow().enabled():
+        _narr = dict(_narr)                   # the store's own dict grows meanwhile: this build and the Rust side read the same marks
     _rs_start = ((_ri, _gi, _ei, _oi, _cgi), last_t, last_model)   # what the loop starts from, for the Rust side to make the same rows
     _tstart = {}                              # turn index → len(events) at its start (raw, pre-hydration)
     _n_page = None                            # a page: len(events) where its fill turns begin
@@ -57302,12 +57304,15 @@ class _KernelSelf:
 
 
 _RUST_SHADOW = [None]
+_RUST_SHADOW_LOCK = threading.Lock()
 
 
 def _rust_shadow():
     """The process's one shadow (rust_shadow.Shadow), made when first asked for."""
     if _RUST_SHADOW[0] is None:
-        _RUST_SHADOW[0] = rsh.Shadow(_KernelSelf())
+        with _RUST_SHADOW_LOCK:
+            if _RUST_SHADOW[0] is None:
+                _RUST_SHADOW[0] = rsh.Shadow(_KernelSelf())
     return _RUST_SHADOW[0]
 
 
@@ -64108,6 +64113,7 @@ def build_timeline(now, live_map=None, with_bars=True, live_only=False):
                 branch_of[_k["sid"]] = {"fromId": _psid, "t": _k["t"], "cut": _k.get("cut") or ""}
     for s in alive:
         sid, name = s["sid"], s["name"]
+        lane_t0 = time.time()                        # before the lane's first read (its goals): what changes after may be another version
         tm = live_map.get(sid)
         live = tm is not None
         hexcol = (tm and tm["color"]) or (_name_color(sid) or {}).get("bg", "#888888")
@@ -64130,7 +64136,7 @@ def build_timeline(now, live_map=None, with_bars=True, live_only=False):
             full_prompts.update(cached.get("prompts") or {})   # the memoized lane's full prompts, for the binder (T278b)
         elif with_bars:
             # the lane prefix's leaf (_lane_segments): its path and inode, stat'd BEFORE the parse reads it (_msg_scan_head)
-            lane_head, lane_t0 = _msg_scan_head(s["path"]) if live else None, time.time()
+            lane_head = _msg_scan_head(s["path"]) if live else None
             try:
                 session = _parse(s["path"], sid, now)
             except Exception as e:

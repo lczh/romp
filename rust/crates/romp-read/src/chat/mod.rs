@@ -48,7 +48,7 @@ pub fn call(name: &str, args: &[Value]) -> Result<Value, String> {
             tools::ask_fill_chosen(&mut rows, str_at(1)?)?;
             rows
         }
-        "thinking_tokens" => Value::Int(tools::thinking_tokens(at(0))),
+        "thinking_tokens" => Value::Int(tools::thinking_tokens(at(0))?),
         "interrupt_settle" => Value::Bool(tools::interrupt_settle(list(at(0)), str_at(1)?, word(at(2)))),
         "stamp_interrupt_causes" => {
             let mut rows = list(at(0)).to_vec();

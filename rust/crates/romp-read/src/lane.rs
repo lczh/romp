@@ -8,7 +8,7 @@ use romp_views::pystr::{is_space, strip};
 use romp_views::record::Num;
 use romp_views::snapshot::Store;
 use romp_views::tree::{Atom, Author, Content, Turn};
-use romp_views::{layer1, layer2};
+use romp_views::{layer1, layer2, pyre};
 use std::cmp::Ordering;
 use std::collections::HashMap;
 use std::path::Path;
@@ -168,8 +168,13 @@ fn unmarked(t: &str) -> String {
     out + rest
 }
 
+/// `t.lower()` by Python's tables, not this toolchain's; None where a sigma's place in its word would decide.
+fn lower(t: &str) -> Option<String> {
+    (!t.contains('Σ')).then(|| t.chars().flat_map(|c| if c == 'İ' { vec!['i', '\u{307}'] } else { vec![pyre::lower(c)] }).collect())
+}
+
 /// kernel._wire_prompt, over kernel._collapse_repeat.
-fn wire(t: &str) -> String {
+fn wire(t: &str) -> Result<String, String> {
     const MOST: usize = 400;
     let mut t = unmarked(t);
     let label = t.trim_start_matches(is_space);
@@ -177,14 +182,28 @@ fn wire(t: &str) -> String {
         t = label[6..].trim_start_matches(is_space).to_string();
     }
     let toks: Vec<&str> = t.split(is_space).filter(|x| !x.is_empty()).collect();
-    if toks.len() > 1 && toks.iter().all(|x| x.to_lowercase() == toks[0].to_lowercase()) {
-        t = format!("{} ×{}", toks[0], toks.len());
+    if toks.len() > 1 {
+        let first = lower(toks[0]);
+        let mut same = true;
+        for x in &toks[1..] {
+            if x == &toks[0] {
+                continue;
+            }
+            let (Some(a), Some(b)) = (&first, lower(x)) else { return Err("a repeated word with a capital sigma".into()) };
+            if *a != b {
+                same = false;
+                break;
+            }
+        }
+        if same {
+            t = format!("{} ×{}", toks[0], toks.len());
+        }
     }
     let first = t.split('\n').map(strip).find(|l| !l.is_empty()).unwrap_or("");
-    match first.char_indices().nth(MOST) {
+    Ok(match first.char_indices().nth(MOST) {
         Some((at, _)) => format!("{}…", first[..at].trim_end_matches(is_space)),
         None => first.to_string(),
-    }
+    })
 }
 
 /// kernel._derive_judging_marks, less the captioner's: (the time the horizon asks about, the mark).
@@ -320,7 +339,7 @@ pub fn lane(a: &Ask) -> Result<Value, String> {
             let (cap, ask) = (caps.work(&seg.id)?, caps.ask(&seg.id));
             let (work, reply) = seg_anchors(&seg.atoms);
             let whole = prompt(seg);
-            let line = wire(&whole);
+            let line = wire(&whole)?;
             match prompt_at.get(&seg.id) {
                 Some(k) => prompts[*k].1 = Value::Str(whole),
                 None => {

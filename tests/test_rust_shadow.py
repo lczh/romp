@@ -1106,7 +1106,7 @@ class TimelineLanes(MessagesNotYetOnDisk):
     """The segment part of a timeline lane (_lane_segments), made by both over random sessions with all a lane shows."""
     test_the_part_over_them_is_pythons = test_one_left_out_or_altered_is_caught = None
     SAY = ("fix the parser", "retry Retry  RETRY", "<!-- romp-auto --> <!-- romp-injected -->\n [ROMP] keep going\nand then stop", "x" * 399 + "   yz", " \n\n  second line first ",
-           "from a peer <!-- romp-msg-id: %s --> and <!--romp-msg-id:%s-->", "<!-- romp-open", "é" * 401)
+           "from a peer <!-- romp-msg-id: %s --> and <!--romp-msg-id:%s-->", "<!-- romp-open", "é" * 401, "İstanbul i̇stanbul İSTANBUL", "\u1c89a \u1c8aA", "ÀÉ àé Àé")
 
     def session(self, r, sid):
         recs, prev, t, k = [], "a1", T0 + 60, 0

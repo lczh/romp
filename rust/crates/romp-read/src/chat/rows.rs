@@ -387,10 +387,10 @@ impl Rows<'_> {
     }
 
     /// The thinking a message cost, on the first row that tells of it.
-    fn tokens(&mut self, msg: &Value) -> i64 {
+    fn tokens(&mut self, msg: &Value) -> Res<i64> {
         match word(get(msg, "id")) {
             Some(id) if !id.is_empty() && self.counted.insert(id.to_string()) => tools::thinking_tokens(msg),
-            _ => 0,
+            _ => Ok(0),
         }
     }
 
@@ -420,7 +420,7 @@ impl Rows<'_> {
                         let given = if matches!(b, Value::Object(o) if o.iter().any(|(k, _)| k == "thinking")) { get(b, "thinking").clone() } else { s("") };
                         obj(vec![("kind", s("thinking")), ("text", given), ("encrypted", Value::Bool(truthy(get(b, "signature")) && blank)), ("uuid", uuid.clone()), ("ts", ts.clone())])
                     };
-                    let n = self.tokens(msg);
+                    let n = self.tokens(msg)?;
                     if n != 0 {
                         put(&mut row, "thinkTokens", Value::Int(n));
                     }

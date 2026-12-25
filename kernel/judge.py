@@ -4300,6 +4300,8 @@ def parsed_session(fsid, files, now, asm_mode_out=None, stats=None, states=None,
                                    states=str(states), postal_log=str(MESSAGES), now=now,
                                    sdk_human=(human := bool(sdk_human) if sdk_human is not None else bool(_sdk_owned(fsid))),   # the caller's answer, else the judges', read on a miss
                                    leaf_override=cut or None, asm_mode_out=(_am := asm_mode_out if asm_mode_out is not None else []))
+    if isinstance(session, dict):
+        session["_parsedAt"] = now                     # the clock an idle span still open was ended by (rust_shadow hands it over)
     if stats is not None:
         stats["miss"] = True
         stats["key"] = key                             # the key the fresh tree is stored under (None when a stat failed)

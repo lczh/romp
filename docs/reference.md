@@ -3685,7 +3685,11 @@ The snapshot's fields, all plain numbers (`ms` is milliseconds of wall time):
   a second at most, and never served (`laneMs` is the time spent on them).
   `rows` counts the same for the chat: the rows a tab's build makes from the
   transcript, before what comes from the disk or a backend is added to them
-  (`rowsMs`; `rows long` are the builds of more than 400 rows, not compared).
+  (`rowsMs`; `rows long` are the builds of more than 400 rows or 2 MB, not
+  compared). While parts are served, lanes and rows are compared ten times
+  less often. A session whose tree differs from the kernel's (`tree diff`,
+  `lane tree apart`, `rows tree apart`) is made by the kernel until the two
+  agree; the others go on being served.
   `reasons` counts the causes, and each difference is a row in
   `rust-shadow.jsonl`, named by its place in the part and never by its text.
 - `jobs.gate`: the event-driven jobs pass, stage one, which observes and

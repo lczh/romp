@@ -346,14 +346,15 @@ pub fn ask_fill_chosen(rows: &mut Value, output: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// kernel._thought_tokens without its memory of the messages already counted: 0 for none (and for a count past i64).
-pub fn thinking_tokens(message: &Value) -> i64 {
+/// kernel._thought_tokens without its memory of the messages already counted: 0 for none.
+pub fn thinking_tokens(message: &Value) -> Result<i64, String> {
     if text(get(message, "id")).is_none_or(str::is_empty) {
-        return 0;
+        return Ok(0);
     }
     match get(get(get(message, "usage"), "output_tokens_details"), "thinking_tokens") {
-        Value::Int(n) => (*n).max(0),
-        _ => 0,
+        Value::Int(n) => Ok((*n).max(0)),
+        Value::BigInt(n) if !n.starts_with('-') => Err("a count of tokens past i64".into()),
+        _ => Ok(0),
     }
 }
 
