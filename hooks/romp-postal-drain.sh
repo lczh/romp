@@ -36,21 +36,23 @@ postal="$(cd "$(dirname "$src")/../bin" 2>/dev/null && pwd)/romp-postal-service"
 
 # Loop-guarded, consuming drain (also autostarts the bus if needed).
 msgs="$("$postal" drain --id "$sid" 2>/dev/null || true)"
-[[ -n "${msgs//[[:space:]]/}" ]] || exit 0
+# A look for one character that is no space, never a substitution of them all: macOS's own bash (3.2) takes time that grows with the square
+# of the text for that one, 16 s for 7 KB. The hook is killed at 10, after the drain has consumed the mail, and the message was gone.
+[[ "$msgs" == *[![:space:]]* ]] || exit 0
 
-# JSON-escape in pure bash (no Homebrew/python dependency in the hook path). Backslash first, so
-# the escapes added after it are not doubled. Every other byte 0x01-0x1f becomes \u00XX: JSON
-# forbids a raw control character inside a string, and Claude Code drops a decision it cannot
-# parse without a word, AFTER the drain has already consumed the mail, so a message carrying
-# pasted terminal output (colour sequences, a form feed) used to vanish on the way to the
-# session. CR is dropped as before; NUL cannot reach this block ($(...) strips it) and DEL
-# (0x7f) is legal as it is. Builtins only (printf -v), no fork per byte.
-esc="$(printf '%s' "$msgs" | { s="$(cat)"
-    s="${s//\\/\\\\}"; s="${s//\"/\\\"}"; s="${s//$'\n'/\\n}"; s="${s//$'\t'/\\t}"; s="${s//$'\r'/}"
-    for i in 1 2 3 4 5 6 7 8 11 12 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30 31; do
-        printf -v o '%03o' "$i"; printf -v c "\\$o"; printf -v h '%04x' "$i"
-        s="${s//$c/\\u$h}"
-    done
-    printf '%s' "$s"; })"
+# JSON-escape with sed and awk, which every macOS and Linux has: no Homebrew or python in the hook path. Backslash first, so the
+# escapes added after it are not doubled. Every other byte 0x01-0x1f becomes \u00XX: JSON forbids a raw control character inside a
+# string, and Claude Code drops a decision it cannot parse without a word, AFTER the drain has already consumed the mail, so a
+# message carrying pasted terminal output (colour sequences, a form feed) used to vanish on the way to the session. CR is dropped as
+# before; NUL cannot reach this block ($(...) strips it) and DEL (0x7f) is legal as it is. In the C locale: bytes are bytes. It was
+# bash's own ${s//a/b}, once per control character, whose time grows with the square of the text: past some 15 KB on macOS's bash,
+# past 120 KB on a newer one, the hook ran into its ten seconds, the mail consumed. The newlines are awk's, which only joins lines:
+# what a backslash means in its replacements differs from one awk to the next, and in sed's it does not.
+edits='s/\\/\\\\/g;s/"/\\"/g;s/'$'\t''/\\t/g;s/'$'\r''//g'
+for i in 1 2 3 4 5 6 7 8 11 12 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30 31; do
+    printf -v o '%03o' "$i"; printf -v c "\\$o"; printf -v h '%04x' "$i"
+    edits+=";s/$c/\\\\u$h/g"
+done
+esc="$(printf '%s\n' "$msgs" | LC_ALL=C sed "$edits" | LC_ALL=C awk 'BEGIN { ORS = "" } NR > 1 { print "\\n" } { print }')"
 printf '{"decision":"block","reason":"%s"}\n' "$esc"
 exit 0
