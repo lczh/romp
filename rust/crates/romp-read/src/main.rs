@@ -616,7 +616,14 @@ fn answer(msg: &Value, sessions: &mut HashMap<String, Session>, mail: &mut Mail,
     }
     if *get(msg, "rows") != Value::Null {
         let whole = |atoms: &[&romp_events::tree::Atom]| own.live.whole(&own.store, &ask, &mail.index, atoms).map_err(|e| e.0.to_string());
-        let made = chat_rows(get(msg, "rows"), seen, &whole);
+        let mut made = chat_rows(get(msg, "rows"), seen, &whole);
+        if *get(get(msg, "rows"), "finish") != Value::Null {
+            made = made.and_then(|mut m| {
+                let done = finished(get(msg, "rows"), &sid, &m, &mut own.typed, &tree, seen)?;
+                put(&mut m, "done", done);
+                Ok(m)
+            });
+        }
         a.ms[1] = t1.elapsed().as_secs_f64() * 1e3;
         return match made {
             Ok(v) => {
@@ -803,7 +810,32 @@ fn chat_rows(ask: &Value, seen: &Tree, whole: &dyn Fn(&[&romp_events::tree::Atom
         open_skill: *get(ask, "openSkill") == Value::Bool(true),
         narration: get(ask, "narration"),
         landed: &|u| seen.landed.iter().any(|x| **x == *u),
+        after: *get(get(ask, "finish"), "page") == Value::Bool(false),
     })
+}
+
+/// The rows as the chat shows them, for `"finish"` beside what the rows were asked with; `made` is chat_rows's.
+fn finished(ask: &Value, sid: &str, made: &Value, own: &mut typed::Typed, tree: &Rc<Tree>, seen: &Tree) -> Result<Value, String> {
+    let facts = get(ask, "finish");
+    own.follow(tree)?;
+    let typed = if std::ptr::eq(&**tree, seen) { own.now()? } else { own.bring(seen)? };
+    let seams = obj(vec![("nodes", obj(vec![])), ("seams", get(facts, "seams").clone())]);
+    let seams: romp_views::snapshot::Store = serde_json::from_slice(dumps(&seams).as_bytes()).map_err(|e| format!("seams: {e}"))?;
+    let at = |k: &str| int(get(ask, k)).map(|n| n.max(0) as usize);
+    let starts = list(get(made, "starts")).iter().map(|n| int(n).map(|n| n as usize)).collect::<Result<Vec<_>, _>>()?;
+    let rows = [list(get(made, "events")), list(get(made, "late"))].concat();
+    chat::finish::finish(&chat::finish::Ask {
+        facts,
+        sid,
+        tree: seen,
+        typed: typed.turns.as_deref().unwrap_or_default(),
+        seams: &seams,
+        lo: at("lo")?,
+        hi: at("hi")?,
+        ext: at("ext")?,
+        page: *get(facts, "page") == Value::Bool(true),
+        starts: &starts,
+    }, rows).map(Value::Array)
 }
 
 /// The segment part of a session's timeline lane, for `"lane": {"live", "branch", "naps", "state"}`; None when a file it is read from moved

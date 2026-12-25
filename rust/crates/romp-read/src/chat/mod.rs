@@ -1,5 +1,6 @@
 //! The chat's rows from the transcript (kernel.build_session's loop over a range of turns). What asks the disk or a backend about a
 //! finished row (path links, previews, pins, task outputs, queue ids) stays the kernel's.
+pub mod finish;
 pub mod rows;
 pub mod text;
 pub mod tools;
@@ -60,6 +61,11 @@ pub fn call(name: &str, args: &[Value]) -> Result<Value, String> {
             tools::stamp_running_tools(&mut rows, str_at(1)?, *at(2) == Value::Bool(true));
             Value::Array(rows)
         }
+        "mail_ids" => Value::Array(finish::mail_ids(str_at(0)?).into_iter().map(s).collect()),
+        "postal_intent" => Value::Str(finish::intent(at(0), str_at(1)?)?),
+        "cli_send" => finish::cli_send(str_at(0)?).map_or(Value::Null, |(k, p, b)| Value::Array(vec![k.map_or(Value::Null, s), s(p), s(b)])),
+        "shell_unquote" => opt(finish::unquote(str_at(0)?)),
+        "reads_mail" => Value::Bool(finish::reads_mail(at(0))?),
         "uniq_event_uuids" => {
             let mut rows = list(at(0)).to_vec();
             tools::uniq_event_uuids(&mut rows)?;

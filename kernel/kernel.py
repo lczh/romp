@@ -41636,7 +41636,10 @@ def _cli_send_match(ev):
     _cli_send_card (which renders the card) and _chat_postal_relevant (which decides whether the chat
     fold keeps the raw event for re-hydration): a send the fold sealed away as a plain Bash row would
     never pick up the recipient's caption or colour, so the two must agree on what a send is."""
-    return _CLI_SEND_RE.search(ev.get("input") or "")
+    given = ev.get("input") or ""
+    if "romp" not in given or "mail" not in given:        # the words the pattern spells out: a plain look rules out nearly every command
+        return None                                       # (2026-12-25: a quarter of a long tab's first build went into the search)
+    return _CLI_SEND_RE.search(given)
 
 
 def _cli_send_card(ev):
@@ -41674,9 +41677,11 @@ def _reads_mail(ev):
     check_inbox, or a Bash mail-read subcommand. Everything else is text the agent merely read."""
     if ev.get("kind") != "tool":
         return False
-    if _INBOX_TOOL_RE.search(ev.get("name") or ""):
+    name = ev.get("name") or ""
+    if "check_inbox" in name and _INBOX_TOOL_RE.search(name):
         return True
-    return ev.get("name") == "Bash" and bool(_CLI_MAIL_READ_RE.search(_bash_command(ev)))
+    # the input is json.dumps' text (_bash_command), which leaves these letters as they are
+    return name == "Bash" and "romp" in (ev.get("input") or "") and bool(_CLI_MAIL_READ_RE.search(_bash_command(ev)))
 
 
 def _postal_addressed_to(rec, sid):
@@ -42791,9 +42796,10 @@ def _event_key(ev):
     return ev.get("key") or ev.get("uuid")
 
 
-def _key_counts(events):
-    """{key: count} over built events (the uuid pass's seen map for a sealed prefix, kept in the fold entry)."""
-    seen = {}
+def _key_counts(events, before=None):
+    """{key: count} over built events (the uuid pass's seen map for a sealed prefix, kept in the fold entry); `before`: the counts of the
+    events ahead of these, which are added to."""
+    seen = dict(before) if before else {}
     for ev in events:
         u = ev.get("uuid")
         if u:
@@ -42855,6 +42861,13 @@ def _asm_cut_turn(session):
     below is the same rule for a tree with no such field (a stub, a test's hand-built session)."""
     if isinstance(session.get("cutTurn"), int):
         return max(0, min(session["cutTurn"], len(session.get("turns") or []) - 1))
+    if isinstance(session.get("_cutScan"), int):          # scanned already: a tree is never given lazy atoms after it is made
+        return session["_cutScan"]
+    session["_cutScan"] = got = _asm_cut_scan(session)
+    return got
+
+
+def _asm_cut_scan(session):
     turns = session.get("turns") or []
     for i in range(len(turns) - 1, -1, -1):
         if any(a.get("lazy") is not None for a in turns[i].get("atoms") or []):
@@ -44227,7 +44240,7 @@ def _chat_pl_precheck(sid, pending, prev=None):
     for d in dirs:
         ident = memo.get(d, _DEPS_UNSET)
         if ident is _DEPS_UNSET:
-            ident = memo[d] = _chat_ident(d)
+            ident = memo[d] = _mention_dir_ident(d)
         idents[d] = ident
     return (cwd, k, per_msg, idents)
 
@@ -44260,7 +44273,7 @@ def _chat_sig_deps(sid, deps):
         _in_tree, _idx, _gen = _chat_repo_served(pre[0])  #  seeded with the push's read of them (the pre-check's cwd)
         memo["cwd"] = pre[0]
         if _in_tree:
-            memo["idx"] = _idx
+            memo["idx"], memo["gen"] = _idx, _gen
         for i, (u, md) in enumerate(deps["pl_pending"]):
             if redo is not None and u not in redo:
                 out.append(at[i])                        # no candidate directory moved: the recorded answer holds
@@ -50950,8 +50963,11 @@ def build_session(sid, now, live_map=None, path_override=None, tail_cap_t=None, 
     # the spend guard's cut records (_spend_cuts, the #169 review): they name a stop, never render a row of their own
     _cuts = _spend_cuts(sid)
     _live_cmd_keys = set()
-    for _t in session["turns"]:
-        if _t.get("pre"):
+    # only a turn the live merge changed can hold one: `_echo_text` is the backend's, no record carries it (2026-12-25: every atom of a
+    # long session was looked at on every build of its tab)
+    _disk_lists = {id(_t["atoms"]) for _t in parsed["turns"] if not _t.get("pre")} if session is not parsed else ()
+    for _t in session["turns"] if session is not parsed else ():
+        if _t.get("pre") or id(_t["atoms"]) in _disk_lists:
             continue                              # a live chip rides the backend's live tail, never a pre-cut turn (stage 4c: no atom built)
         for _a in _t["atoms"]:
             if _a.get("command") and _a.get("_echo_text"):
@@ -51180,8 +51196,13 @@ def build_session(sid, now, live_map=None, path_override=None, tail_cap_t=None, 
                     _fold_why = "path-preview"
             if _fold_why is None and _fe["pl_pending"]:
                 # unresolved path tokens are retried on every build BY DESIGN (a mention precedes the file):
-                # retry exactly those, and rebuild if one now resolves
-                for _u, _md, _ix in _fe["pl_pending"]:
+                # retry exactly those, and rebuild if one now resolves. Where no directory one of them could land in has moved, nor the
+                # listing, since they were last all found missing, they still are (_chat_pl_precheck, the tab signature's rule;
+                # 2026-12-25: a long session's few hundred were looked for one by one on every update of its tab)
+                _pl_was = _fe.get("pl_check")
+                _pl_now = _chat_pl_precheck(sid, [(_u, _md) for _u, _md, _ix in _fe["pl_pending"]], _pl_was)   # before the looks
+                _pl_held = _pl_was is not None and _pl_now[0] == _pl_was[0] and _pl_now[1] == _pl_was[1] and _pl_now[3] == _pl_was[3]
+                for _u, _md, _ix in () if _pl_held else _fe["pl_pending"]:
                     _hit = _PATH_LINK_CACHE.get((sid, _u))
                     if _hit is not None and not _hit[1]:
                         continue                      # no misses left to retry
@@ -51190,6 +51211,8 @@ def build_session(sid, now, live_map=None, path_override=None, tail_cap_t=None, 
                             (_path_pins(sid, _u) or None) != _ev0.get("pathPins"):
                         _fold_why = "path-link"
                         break
+                else:
+                    _fe["pl_check"] = _pl_now
             _fold_ok = _fold_why is None
         except Exception:
             _fold_ok, _fold_why = False, "fallback"
@@ -51669,16 +51692,20 @@ def build_session(sid, now, live_map=None, path_override=None, tail_cap_t=None, 
     # Agent/Task cards: the agent join, the running preview, the landed report (plans/subagent-transcripts.md).
     # Tail events only in fold mode — the sealed prefix's cards are gated by _chat_agents_moved and held
     # open by _chat_agent_open_at below.
+    _rs_rows = None                           # the Rust side's copy of these rows, to be finished as this list is and compared (rust_shadow.py)
     if not path_override and tail_first is None and thread_cut is None and not sidechain:
-        _rust_shadow().rows(sid, sess["path"], session, events, _pref_len, _tstart, _n_page, (_fk, _hi, _hi_ext), _rs_start,
-                            ((_ri, _gi, _ei, _oi, _cgi), last_t, last_model), (orphans, recoveries, gaveups, gestures, efforts), _narr)
+        _rs_rows = _rust_shadow().rows(sid, sess["path"], session, events, _pref_len, _tstart, _n_page, (_fk, _hi, _hi_ext), _rs_start,
+                                       ((_ri, _gi, _ei, _oi, _cgi), last_t, last_model), (orphans, recoveries, gaveups, gestures, efforts), _narr)
     _agent_states = _stamp_agents(by_tool, sess["path"], tm0, _sdk_spawned_at(sid), meta_path=meta_path)
+    _n_made = len(events)
     if page is None:
         _flush_recoveries(tail_cap_t)                   # a recovery on the still-open tail turn (t past the last atom) → bottom of the flow
     #                                                     (tail_cap_t: an episode render stops at its /clear — later notes belong to the next episode)
     # The post-passes run over the TAIL only (issue 903): the prefix was hydrated, stamped and tlId'd
     # when it was sealed, and its inputs were gated above. `_raw_tail` keeps the pre-hydration events
     # so the commit can record which of them the postal index can still change.
+    if _rs_rows is not None:
+        _rs_rows.agents(events[_n_made:])
     _prefix, events = events[:_pref_len], events[_pref_len:]   # `events` is the TAIL until the join below
     _raw_tail = list(events)
     _raw_turn = {}                            # id(raw event) / raw uuid → the turn index it was emitted in
@@ -51762,6 +51789,8 @@ def build_session(sid, now, live_map=None, path_override=None, tail_cap_t=None, 
         for _e in events[len(_prefix):]:
             if _e.get("uuid") in _streamed_uuids:
                 _e["streamed"] = True
+    if _rs_rows is not None and page is None:
+        _rs_rows.done(events[len(_prefix):], False, _turn_is_open, _tail_cuts, (_bs_store or {}).get("seams"), _streamed_uuids, None, _pidx, _msum)
     if not path_override and page is None and _n_pref > 0 and tail_first is None:
         # ── COMMIT the prefix: whole ENDED turns, sealed at a turn boundary the tail cannot reach back
         # across. Recorded from the events as built (a scan of the NEW part only), so the loop body above
@@ -51841,7 +51870,11 @@ def build_session(sid, now, live_map=None, path_override=None, tail_cap_t=None, 
                                   seen=(_fe.get("keyCounts") if _fold_ok and _fe.get("keyCounts") is not None else None))
                 _chat_fold_put(sid, {
                     "path": sess["path"], "parsed": parsed, "n": _np, "rf": _floor,
-                    "keyCounts": _key_counts(events[:_b]),   # the uuid pass's seen map for the sealed prefix (review find P)
+                    # the uuid pass's seen map for the sealed prefix (review find P): the entry's own, and the newly sealed part's
+                    "keyCounts": (_key_counts(_newpart, _fe["keyCounts"]) if _fold_ok and _fe.get("keyCounts") is not None
+                                  else _key_counts(events[:_b])),
+                    # what the pending path tokens were last found missing under: it covers these messages and no new one
+                    "pl_check": _fe.get("pl_check") if _fold_ok and len(_plp) == len(_fe["pl_pending"]) else None,
                     "fps": [_chat_turn_fp(_turns[_i]) for _i in range(_np)],
                     "events": events[:_b],
                     "seg": tuple(_seg_pref), "cursors": _cur, "last_t": _lt, "last_model": _lm,
@@ -51897,8 +51930,10 @@ def build_session(sid, now, live_map=None, path_override=None, tail_cap_t=None, 
                             if _raw_turn.get(id(_e), _raw_turn.get(_e.get("uuid"), _fk)) >= _hi), None)
             if _cut_at is not None:
                 del events[_cut_at:]
-        _branch_marker(sid, events)                     # a fork's departure chip sits after its cut event, in whichever page
+        _pg_fork = _branch_marker(sid, events)          # a fork's departure chip sits after its cut event, in whichever page
         _uniq_event_uuids(events)                       # every event addressable, once (the proto-2 wire keys on it)
+        if _rs_rows is not None:
+            _rs_rows.done(events, True, _turn_is_open, _tail_cuts, (_bs_store or {}).get("seams"), _streamed_uuids, _pg_fork, _pidx, _msum)
         return {"type": "chatPage", "id": sid, "events": events, "lo": _lo, "hi": _hi, "n": len(_turns)}
     if tail_first is not None:
         # tail-first: the transcript's events alone, like an episode render, with the fork's departure chip and the keys
@@ -72339,24 +72374,87 @@ def _resolve_path_token_once(tok, sid, memo):
         cwd = memo["cwd"] = _cwd_of(sid)                  # pusher's names snapshot this was a registry
         #                                                   file read per token (36k reads in one build,
         #                                                   measured on the issue-903 replay)
+    miss = _PATH_MISS.get((cwd, tok))
+    if miss is not None and miss[0] == _path_listing(cwd, memo)[1] and all(_path_dir_ident(d, memo) == at for d, at in miss[1]):
+        return None                                       # looked for before, and nothing has landed where it could be since
     ap = os.path.expanduser(str(tok))                     # _resolve_open_path's rule, with the cwd already in hand
     if not os.path.isabs(ap) and cwd:
         ap = os.path.join(cwd, ap)
-    if os.path.isabs(ap) and os.path.isfile(ap):
-        return tok                                        # tier 1 — exact, exactly today's click
+    dirs = []                                             # each directory's identity BEFORE its file is looked for: a file landing
+    if os.path.isabs(ap):                                 # after the look has moved it by the next one
+        d = os.path.dirname(ap)
+        dirs.append((d, _path_dir_ident(d, memo)))
+        if dirs[0][1] is not None and os.path.isfile(ap):
+            return tok                                        # tier 1 — exact, exactly today's click
     if not cwd:
         return None                                       # nowhere to resolve a repo-relative fix
-    if "idx" not in memo:
-        memo["idx"] = _repo_index_served(cwd)[0]         # the last completed listing: never git on this thread (2026-10-07)
-    idx = memo["idx"]
-    if idx is None:
-        return None
-    cands = idx.get(tok.rsplit("/", 1)[-1]) or []
-    if "/" in tok:                                        # tier 2 — unique suffix fixes a shortened path
-        cands = [p for p in cands if p == tok or p.endswith("/" + tok)]
-    if len(cands) == 1 and os.path.isfile(os.path.join(cwd, cands[0])):
-        return cands[0]                                   # tier 3 is the no-slash case of the same test
+    idx, gen = _path_listing(cwd, memo)
+    if idx is not None:
+        cands = idx.get(tok.rsplit("/", 1)[-1]) or []
+        if "/" in tok:                                    # tier 2 — unique suffix fixes a shortened path
+            cands = [p for p in cands if p == tok or p.endswith("/" + tok)]
+        if len(cands) == 1:
+            at = os.path.join(cwd, cands[0])
+            d = os.path.dirname(at)
+            dirs.append((d, _path_dir_ident(d, memo)))
+            if dirs[-1][1] is not None and os.path.isfile(at):
+                return cands[0]                           # tier 3 is the no-slash case of the same test
+    if len(_PATH_MISS) > 50000:                           # runaway backstop, as _PATH_LINK_CACHE's: each is looked for once more
+        _PATH_MISS.clear()
+    _PATH_MISS[(cwd, tok)] = (gen, tuple(dirs))
     return None
+
+
+# A PATH THAT WAS NOT THERE IS LOOKED FOR AGAIN WHEN ITS DIRECTORY MOVES (2026-12-25). An unresolved token is retried on every build (the
+# asymmetry in _path_links: the file is often written a moment after it is named), and an open tab is rebuilt at every update, so the
+# last turn of a long session stat'd every path it named and never found, each time: 950 stats and half the build's time on four large
+# tabs. A file appears by moving its directory's mtime, and tiers 2 and 3 answer from the listing the generation names, the rule the
+# tab signature's pre-check already keeps its answers by (_chat_pl_precheck): so a miss is remembered with the generation and the
+# directories it was judged under, and stands until one of them moves. What that leaves out is what it leaves out there: a dangling
+# link whose target appears elsewhere is found once its own directory moves.
+_PATH_MISS = {}                       # (cwd, token) -> (the listing's generation, ((directory, its _chat_ident), ...))
+
+
+def _path_listing(cwd, memo):
+    """(index, generation) of the listing a build pass resolves against, read once per pass and only when a token needs it."""
+    if "idx" not in memo:
+        memo["idx"], memo["gen"] = _repo_index_served(cwd)    # the last completed listing: never git on this thread (2026-10-07)
+    return memo["idx"], memo["gen"]
+
+
+def _path_dir_ident(d, memo):
+    """A directory's identity, taken once per build pass, or once per push where the pusher's shared slot is there to hold it."""
+    shared = getattr(_live_scope, "chat_shared", None)
+    seen = shared.setdefault("dirs", {}) if shared is not None else memo.setdefault("dirs", {})
+    if d not in seen:
+        seen[d] = _mention_dir_ident(d)
+    return seen[d]
+
+
+# WHERE A MAC'S AUTOMOUNTER ANSWERS (2026-12-25). /home there is an automount point: every look at a name under it that is not mounted
+# goes to automountd and takes about 11 ms, where any other missing directory takes 2 microseconds. A chat about work on a Linux
+# machine names many (/home/<user>/...), and the tabs that did paid for each such directory on every update: 44 ms on this kernel's largest.
+# The name right under the mount point decides for all below it, and is asked about once a minute at most: a file there, on a Mac that
+# does mount homes, becomes a link that much later.
+_AUTOMOUNTS = ("/home/", "/net/", "/Network/Servers/") if sys.platform == "darwin" else ()
+_AUTOMOUNT_S = 60.0
+_AUTOMOUNT_SEEN = {}                  # the name under a mount point -> (when it was asked about, whether it is there)
+
+
+def _mention_dir_ident(d):
+    """_chat_ident of a directory a message names, without a question to the automounter for each."""
+    for root in _AUTOMOUNTS:
+        if d.startswith(root) or d + "/" == root:
+            top = root + d[len(root):].split("/", 1)[0]
+            seen = _AUTOMOUNT_SEEN.get(top)
+            if seen is None or time.monotonic() - seen[0] > _AUTOMOUNT_S:
+                if len(_AUTOMOUNT_SEEN) > 4096:
+                    _AUTOMOUNT_SEEN.clear()
+                seen = _AUTOMOUNT_SEEN[top] = (time.monotonic(), os.path.isdir(top))
+            if not seen[1]:
+                return None
+            break
+    return _chat_ident(d)
 
 
 def _path_tokens(md):

@@ -480,6 +480,7 @@ class PathTokensOncePerPass(unittest.TestCase):
         km._cwd_of = lambda s: cwd
         km._repo_index_served = lambda c: (None, 0)
         target = os.path.join(cwd, "reports", "summary.md")
+        os.makedirs(os.path.dirname(target))                 # there: under a directory that is not, no file is looked for
         calls = []
         real = os.path.isfile
 
@@ -493,7 +494,6 @@ class PathTokensOncePerPass(unittest.TestCase):
                     out = km._path_links("message %d: see reports/summary.md" % k, sid, "u-%d-%s" % (k, td), memo)
                     self.assertEqual(out, {}, "unresolved: the verdict is rendered, no link")
             self.assertEqual(calls.count(target), 1, "one test of the file for the pass: %r" % calls)
-            os.makedirs(os.path.dirname(target))
             Path(target).write_text("x\n")
             self.assertEqual(km._path_links("again: reports/summary.md", sid, "u-next-" + td, {}),
                              {"reports/summary.md": "reports/summary.md"}, "a new pass sees the file")

@@ -140,7 +140,7 @@ broad `git add` will sweep up your work). Conventions:
      `origin`, which is then that repository itself), and a clone that keeps a fork as
      `origin` pushes there instead. Never push to its `main`: the server takes changes to
      `main` only through a pull request.
-  2. `gh pr create --repo lczh/romp --label <tier>` (gh detects the head's repository; a
+  2. `gh pr create --repo lczh/romp` with, where tiers are on, `--label <tier>` (gh detects the head's repository; a
      contributor who cannot label writes `Tier: fix` on a line of the body instead, and the
      tier workflow applies the label), then
      `gh pr merge --auto --merge`: it lands itself when the required checks pass, and
@@ -154,6 +154,11 @@ broad `git add` will sweep up your work). Conventions:
   as `upstream` when the clone has one, else `origin` (`_release_remote` in
   `kernel/kernel.py`, `canonical_remote` in `scripts/release.sh`); never a literal
   `origin`, which in a fork layout is a stale mirror nobody advances.
+- **On lczh/romp the tier checks are OFF and a tier label is optional** (the owner, 2026-12-25: the
+  "Tier policy" and "PR tier" workflows are disabled in the repository's Actions settings, their files
+  left in place; `gh workflow enable tier-policy.yml`, and the same for `pr-tier.yml`, brings them back).
+  Green CI alone lands any PR there. The next bullet, and what the publishing steps above say of labels
+  and of the Tier policy check, describe a repository where the two are on.
 - **Every PR carries exactly one tier label, and the tier is ENFORCED** (on lczh/romp, as on the
   safety-research copy before it since 2026-09-24, the two tier checks REPORT but are not required:
   the owner trusts every member of the organisation, so green CI alone lands any tier, and the rules
