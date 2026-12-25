@@ -4167,8 +4167,38 @@ is caught. On a copy of a real state directory with the real transcripts, 11 ses
 the same. The first run on real data refused every entry: a nudge record's `count` can be null there and never is in the
 synthetic worlds, so `NudgeRecord.count` and `.failed` now accept it.
 
-**What it does not show.** The helpers' answers are Python's, so an error in those is common to both sides. Replacing each of
-these inputs by the port's own read is the next step, checked the same way.
+**The files it reads itself (`inputs.rs`).** The goal stores, captions, names and flags of the session and of the peers its part
+names were handed over at first. The process now reads them too, compares each with what was handed, and derives over its own. The
+goal store is the one with rules: Python replays the journal of the user's gestures onto it at every load. On all 14 real stores
+that replay changes nothing, because the save beside each gesture survived, so the port proves that row by row and refuses a
+journal that would change the store. Over 1,500 random stores and journals every store it answered was Python's to the letter and
+every one Python changed was refused. The 22 real parts: inputs, trees and entries all the same.
+
+**The fourteen helpers (`helpers.rs`, `background.rs`, `awaiting.rs`, `waits.rs`).** What the part asks of the kernel (the API
+error a session sits on, who stopped it, what it waits on, which card owns a live task, the tops it started itself, and so on) was
+recorded from Python's own answers. The process now answers each itself from the files, the tree and the session's live row, and
+is compared by name. Facts that are nowhere but in the kernel's memory (a click on Stop, its boot time, the armed watches) come
+with the message as plain values.
+
+On real sessions nearly every answer is the uneventful one, so agreement there says little. The tests make eventful ones: 1,600
+sessions of API errors, retries, refusals, stops, restarts and spend cuts; 3,000 of background launches and returns; 1,500 small
+worlds with placed goals, live agents and their own files, watches and overlays; 2,800 readers of random mail; 180 growing files.
+No answer differs. Of 18 planted mistakes, 16 were caught at once and two only after the random worlds were made to reach them (a
+subagent's reply between a cap and its retry; a relayed message's recall).
+
+**Asked, not shown.** With all of that read on this side, the kernel now sends only what its own memory has (the live rows, the
+board, a click, its boot time) and gets the part back as text, which it holds against its own to the letter: the exchange a kernel
+that served these parts would use. A file saved between Python's reading and this one is a race, not a difference. Handing every
+input over and comparing each remains for finding where the two part (`check_shadow.py --handed`).
+
+**Speed and memory.** The first version took about 80 ms a part where Python takes 13: the logic was under 2 ms, the rest was the
+tree and the stores turned into text and back at every question, and transcripts read again because only six sessions were kept.
+An atom is now converted once and holds only what the types name; stores, captions and flags are read again only when their stamps
+move; a transcript's older bytes are let go after an answer. Warm, on 11 real sessions (400 MB of transcripts): 4 ms of work and
+7.5 ms with the exchange, whose message still carries the turns for comparison. 495 MB where it was 829.
+
+**What it does not show.** The live row is the backend's, and the board-wide inputs (cleared cards, the wait-for graph, nudge
+records, stalls) are still handed over. The part itself is served by Python.
 
 ## H1: the session host in Rust (2026-12-24)
 

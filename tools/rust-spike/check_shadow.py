@@ -47,6 +47,9 @@ def live_world(name, given):
         yield km, sids, live
 
 
+HANDED = False           # --handed: every input goes with the question, and each is compared (rust_shadow.Shadow.ask)
+
+
 def real(state, claude):
     """A private COPY of a real state directory (the caller made it, without its credentials; tools/perf-bench.py's docstring says
     how), transcripts read where they are: every living session's part, once. Prints counts and places, never a text."""
@@ -68,7 +71,7 @@ def real(state, claude):
     for s in alive:
         km._parse(s["path"], s["sid"], now)
     Path(state, "rust-shadow").write_text("on")
-    sh = km._rust_shadow(); sh.looked = -9.0
+    sh = km._rust_shadow(); sh.looked = -9.0; sh.ask = not HANDED
     for _ in range(2):                                         # twice: the second meets warm sessions on both sides
         dw.clear_build_memos(km)
         n0 = sh.n["answered"] + sh.n["lost"] + sh.n["dropped"]
@@ -94,7 +97,7 @@ def world(name):
     atexit.register(shutil.rmtree, given, ignore_errors=True)
     with live_world(name, given) as (km, sids, live):
         (km.jd.STATE / "rust-shadow").write_text("on")
-        sh = km._rust_shadow(); sh.looked = -9.0             # the setting is read at most once a second
+        sh = km._rust_shadow(); sh.ask = not HANDED; sh.looked = -9.0             # the setting is read at most once a second
         dw.clear_build_memos(km)
         km.build_feed(dw.NOW, live)
         got = settle(sh, sh.n["derived"] - sh.n["skipped"] - sh.n["unsent"])
@@ -127,7 +130,10 @@ def world(name):
 def main():
     ap = argparse.ArgumentParser(); ap.add_argument("--world", default="both")
     ap.add_argument("--state", metavar="COPY", help="a private copy of a real state directory instead of a world")
+    ap.add_argument("--handed", action="store_true", help="hand every input over and compare each")
     ap.add_argument("--claude-dir", default=os.path.expanduser("~/.claude")); a = ap.parse_args()
+    global HANDED
+    HANDED = a.handed
     if a.state:
         ok = real(os.path.realpath(a.state), a.claude_dir)
         print("check_shadow: %s" % ("OK" if ok else "FAILED"))

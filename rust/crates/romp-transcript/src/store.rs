@@ -29,6 +29,10 @@
 //! are never held (`Line::decode` builds one for the caller). Python's entry holds every decoded record (measured at
 //! 2.86 heap bytes per file byte) plus 16 bytes of offsets per record and a 64-byte tail copy.
 //!
+//! A reader that has taken what it needs may let the older bytes go (`Store::release`): the index and the identity stay, the last
+//! lines stay held, and a line before them is read from the file again when asked for (`Entry::text`), checked for its length and
+//! its line end. `Store::whole` holds everything again, checked against the CRC.
+//!
 //! How the held bytes grow (`Growth`, decided in S6, rust/SPIKE.md "S6 method"): by default each read's consumed
 //! bytes, whole lines only, become one block of exactly their size, so an append copies and frees nothing it held, a
 //! record never spans two blocks, and the index vectors are shrunk to fit after every read. `Growth::Double` keeps S3's
@@ -39,6 +43,7 @@ use crate::crc32;
 use crate::decode::{self, DecodeError};
 use crate::scan::{self, Kind, LineIndex, Scratch, Span};
 use romp_json::Value;
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::fs::{self, File, Metadata};
 use std::io;
@@ -148,6 +153,9 @@ pub struct Entry {
     blocks: Vec<Vec<u8>>,
     starts: Vec<u64>,
     held: usize,
+    /// Bytes before this offset were let go (0: none were).
+    gone: u64,
+    file: File,
     lines: Vec<LineIndex>,
     tools: Vec<Span>,
 }
@@ -159,6 +167,8 @@ pub struct Store {
     scratch: Scratch,
     plant: Option<Plant>,
     growth: Growth,
+    /// The most one block takes in, for a store that lets its blocks go: blocks of one size are used again by the next file.
+    piece: usize,
     pub stats: Stats,
 }
 
@@ -200,8 +210,14 @@ impl Store {
             scratch: Scratch::default(),
             plant: None,
             growth: Growth::default(),
+            piece: usize::MAX,
             stats: Stats::default(),
         }
+    }
+
+    /// A store that reads a file `piece` bytes at a time (more where one line is longer).
+    pub fn in_pieces(piece: usize) -> Self {
+        Store { piece, ..Store::new() }
     }
 
     /// A store whose entries grow by `growth` (S6 measures both policies).
@@ -228,6 +244,53 @@ impl Store {
     /// The entry the last read left, if any.
     pub fn get(&self, path: &Path) -> Option<&Entry> {
         self.entries.get(path)
+    }
+
+    /// Let go of the bytes of `path` but the last lines, about `keep` bytes of them.
+    pub fn release(&mut self, path: &Path, keep: usize) {
+        let Some(e) = self.entries.get_mut(path).filter(|e| e.held > keep.saturating_mul(2)) else { return };
+        // the line the kept bytes begin in, and at least what the tail guard compares
+        let from = e.offset.saturating_sub((keep as u64).max(TAIL_GUARD));
+        let i = e.lines.partition_point(|l| l.off <= from).saturating_sub(1);
+        let Some(at) = e.lines.get(i).map(|l| l.off).filter(|at| *at > e.gone) else { return };
+        let mut tail = Vec::with_capacity((e.offset - at) as usize);
+        for (b, s) in e.blocks.iter().zip(&e.starts) {
+            if s + b.len() as u64 > at {
+                tail.extend_from_slice(&b[at.saturating_sub(*s) as usize..]);
+            }
+        }
+        e.held = tail.len();
+        (e.blocks, e.starts, e.gone) = (vec![tail], vec![at], at);
+    }
+
+    /// Hold every byte of `path`'s entry again. False: the file no longer has them.
+    pub fn whole(&mut self, path: &Path) -> bool {
+        let Some(e) = self.entries.get_mut(path) else { return true };
+        if e.gone == 0 {
+            return true;
+        }
+        // block by block, each ending where a line does
+        let Ok(f) = File::open(path) else { return false };
+        let (mut blocks, mut starts, mut crc, mut at, mut i) = (Vec::new(), Vec::new(), 0, 0u64, 0);
+        while at < e.offset {
+            let most = at.saturating_add(self.piece as u64);
+            i += e.lines[i..].partition_point(|l| l.off + u64::from(l.len) <= most).max(1).min(e.lines.len() - i);
+            let end = e.lines.get(i).map_or(e.offset, |l| l.off);
+            let mut buf = vec![0u8; (end - at) as usize];
+            if !read_full_at(&f, &mut buf, at).is_ok_and(|n| n == buf.len()) {
+                return false;
+            }
+            crc = crc32::update(crc, &buf);
+            blocks.push(buf);
+            starts.push(at);
+            at = end;
+        }
+        if crc != e.crc {
+            return false;
+        }
+        self.stats.bytes_read += e.offset;
+        (e.held, e.blocks, e.starts, e.gone) = (e.offset as usize, blocks, starts, 0);
+        true
     }
 
     /// Drop `path`'s entry.
@@ -307,6 +370,8 @@ impl Store {
             blocks: Vec::new(),
             starts: Vec::new(),
             held: 0,
+            gone: 0,
+            file: file.try_clone()?,
             lines: Vec::new(),
             tools: Vec::new(),
         };
@@ -333,7 +398,20 @@ impl Store {
 
     /// Read the file from the entry's offset to `size` (the stat's), index its complete lines and hold their bytes.
     fn extend(&mut self, file: &File, e: &mut Entry, size: u64) -> io::Result<()> {
-        let want = size.saturating_sub(e.offset) as usize;
+        let mut most = self.piece;
+        loop {
+            let (at, left) = (e.offset, size.saturating_sub(e.offset) as usize);
+            self.extend_by(file, e, left.min(most))?;
+            if left <= most {
+                return Ok(());
+            }
+            if e.offset == at {
+                most = most.saturating_mul(2); // no line ends in the piece
+            }
+        }
+    }
+
+    fn extend_by(&mut self, file: &File, e: &mut Entry, want: usize) -> io::Result<()> {
         let mut buf = vec![0u8; want];
         let n = read_full_at(file, &mut buf, e.offset)?;
         self.stats.bytes_read += n as u64;
@@ -353,7 +431,9 @@ impl Store {
             }
             Growth::Blocks => {
                 if consumed > 0 {
-                    buf.shrink_to_fit();
+                    if want != self.piece {
+                        buf.shrink_to_fit();
+                    }
                     e.blocks.push(buf);
                     e.starts.push(at);
                 }
@@ -542,6 +622,28 @@ impl Entry {
         self.lines.len()
     }
 
+    /// Line `i` as the file has it, from memory or, once let go, from the file. An error: the file no longer has it there.
+    pub fn text(&self, i: usize) -> io::Result<Cow<'_, [u8]>> {
+        let l = self.line(i);
+        if l.ix.off >= self.gone {
+            return Ok(Cow::Borrowed(l.raw()));
+        }
+        let mut buf = vec![0u8; l.ix.len as usize];
+        let n = read_full_at(&self.file, &mut buf, l.ix.off)?;
+        if n < buf.len() || buf.last() != Some(&b'\n') {
+            return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "the file changed under a line"));
+        }
+        Ok(Cow::Owned(buf))
+    }
+
+    /// The record of line `i`, wherever its bytes are.
+    pub fn record(&self, i: usize) -> Option<Value> {
+        let raw = self.text(i).ok()?;
+        let (a, b) = scan::py_strip(&raw, None);
+        decode::decode(&raw[a..b]).ok()
+    }
+
+    /// A line whose bytes are held (`raw` panics on one let go: `text` is for those).
     pub fn line(&self, i: usize) -> Line<'_> {
         Line { e: self, ix: &self.lines[i] }
     }

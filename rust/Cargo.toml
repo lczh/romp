@@ -14,7 +14,7 @@ license = "MIT"
 publish = false
 
 [workspace.dependencies]
-serde = { version = "=1.0.229", features = ["derive"] }
+serde = { version = "=1.0.229", features = ["derive", "rc"] }
 serde_json = { version = "=1.0.154", features = ["preserve_order", "float_roundtrip"] }
 romp-json = { path = "crates/romp-json" }
 romp-transcript = { path = "crates/romp-transcript" }

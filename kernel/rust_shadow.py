@@ -21,6 +21,7 @@ LOG = "rust-shadow.jsonl"
 LOG_MAX = 1 << 20
 QUEUE = 32
 ANSWER_S = 60.0
+SINCE_S = 5.0
 # the kernel's helpers whose answers the port reads from the snapshot: name -> (its key there, where its session id stands:
 # an argument's index, "path" for a transcript path, "row" for a session row). tools/rust-spike/dump_world.py has the same table.
 RECORDED = {"_closer_pending": ("closerPending", 0), "_interrupting": ("interrupting", 0), "_session_retrying": ("sessionRetrying", 0),
@@ -51,7 +52,8 @@ class Shadow:
         self.ms = [0.0, 0.0]
         self.held = 0
         self.seq = 0
-
+        self.ask = True                                     # hand over only what this process's memory has, and compare the part that
+        #                                                     comes back; False hands over every input too, to find where they part
     # ── the setting ──
     def binary(self):
         over = os.environ.get("ROMP_READ_BIN")
@@ -147,6 +149,8 @@ class Shadow:
     # ── one session's derivation, on the feed's thread ──
     def begin(self, s):
         self.tl.rec = Record(s) if self.enabled() else None
+        if self.tl.rec is not None:                          # before the key asks: _interrupting forgets a click it finds settled
+            self.tl.rec.clicked = self.km._interrupt_clicked.get(self.tl.rec.sid)
 
     def body(self):
         """The key is taken and a derivation follows: from here the stores read are the body's."""
@@ -175,10 +179,13 @@ class Shadow:
             return
         self.seq += 1
         msg["id"] = self.seq
+        want = msg["want"]
+        if self.ask:
+            msg["want"], msg["ask"] = None, True
         line = json.dumps(msg, default=_plain)
         while True:
             try:
-                return self.q.put_nowait((self.seq, rec.sid, line))
+                return self.q.put_nowait((self.seq, rec.sid, line, want))
             except queue.Full:
                 try:
                     self.q.get_nowait()
@@ -219,21 +226,33 @@ class Shadow:
             return "live messages ahead of the disk"
         peers = {}
         for p, st in rec.peers.items():
-            if p != sid:
+            if p != sid and not self.ask:
                 peers[p] = {"names": km._names_parts(p), "flags": km._session_flags().get(p), "store": strip(st)}
-        for p in entry.get("peers") or ():
+        for p in (entry.get("peers") or ()) if not self.ask else ():
             if p not in peers and p != sid:
                 peers[p] = {"names": km._names_parts(p), "flags": km._session_flags().get(p), "store": strip(jd.load_goals_shared(p))}
         dbg = ctx["dbg_rows"]
+        if self.ask:
+            peers = {}
         snap = {"schema": "romp-spike-snapshot/1", "world": {"now": ctx["now"]},
                 "alive": [{"sid": sid, "name": s["name"], "anchor": s.get("anchor"), "mtime": s.get("mtime"), "tree": "sent apart", "transcript": ""}],
                 "liveMap": {k: v for k, v in ctx["live_map"].items() if v is not None},
                 "board": {"cleared": sorted(ctx["cleared"] or ()), "jactive": sorted(x for x in ctx["jactive"] or () if x), "jauth": ctx["jauth_map"],
                           "wmap": ctx["wmap"], "stalls": ctx["stalls"], "nudgeRecords": ctx.get("nudge_records"), "nudgeTimes": ctx.get("nudge_times"),
                           "debug": dbg is not None, "debugRows": dbg, "notifyCards": {}, "downtime": list(km._downtime)},
-                "sessions": {sid: {"names": km._names_parts(sid), "flags": km._session_flags().get(sid), "leafOk": ctx["leaf_ok"],
-                                   "store": strip(ctx["store"]), "captions": rec.captions, "recorded": rec.answers}},
+                "sessions": {sid: {"leafOk": ctx["leaf_ok"]} if self.ask else
+                             {"names": km._names_parts(sid), "flags": km._session_flags().get(sid), "leafOk": ctx["leaf_ok"],
+                              "store": strip(ctx["store"]), "captions": rec.captions, "recorded": rec.answers}},
                 "peers": peers, "frameKeys": [], "frame": {}}
+        # the files behind the stores, captions, names and flags above, for that side to read too. One changed after this session's
+        # derivation began (or in the seconds before, the names being the cycle's own snapshot) may be another version than Python's
+        msg["own"] = {"goals": str(jd.GOALDIR), "overrides": str(jd._overrides_dir()), "captions": str(jd.CAPDIR), "names": str(km.NAMES),
+                      "flags": str(jd.STATE / "session-flags.json"), "since": rec.since - (0 if self.ask else SINCE_S)}
+        # what the helpers know that no file says (helpers.rs)
+        msg["mem"] = {"clicked": rec.clicked, "boot": km._STARTED, "closerOn": bool(jd.CLOSER_ON), "keyPresent": bool(km._auth_key_present()),
+                      "usage": str(jd.STATE / "usage.json"), "state": str(jd.STATE),
+                      "watches": [dict(w) for w in list(km._watches) if str(w.get("sid")) == sid],
+                      "prWatches": [dict(w) for w in list(km._pr_watches) if str(w.get("sid")) == sid]}
         msg["case"], msg["want"] = {"snapshot": snap}, json.dumps(entry, default=str)
         return msg
 
@@ -252,7 +271,7 @@ class Shadow:
                 item = q.get()
                 if item is None or self.q is not q:
                     break
-                seq, sid, line = item
+                seq, sid, line, want = item
                 try:
                     if proc is None or proc.poll() is not None:
                         proc = self.spawn()
@@ -265,7 +284,7 @@ class Shadow:
                         watch.cancel()
                     if not back:
                         raise OSError("the process ended")
-                    self.take(sid, json.loads(back))
+                    self.take(sid, json.loads(back), want)
                     fails = 0
                 except Exception as e:                      # noqa: BLE001 - counted; the next part starts a fresh process
                     self.n["lost"] += 1
@@ -280,13 +299,21 @@ class Shadow:
             if proc is not None:
                 proc.kill(); proc.wait()
 
-    def take(self, sid, a):
+    def take(self, sid, a, want=None):
         self.n["answered"] += 1
-        for part in ("tree", "entry"):
-            self.n["%s %s" % (part, a.get(part))] += 1
+        if a.get("entry") == "given":                       # the part itself: held against this kernel's own, to the letter
+            a["entry"] = "same" if a.get("part") == want else "diff"
+            if a["entry"] == "diff":
+                a["why"] = "; ".join(x for x in (a.get("why"), differ(json.loads(want), json.loads(a["part"]), "$") or "the text alone") if x)
+        parts = [p for p in ("tree", "inputs", "entry") if a.get(p)]
+        for part in parts:
+            self.n["%s %s" % (part, a[part])] += 1
+        helped = a.get("helpers") or {}
+        for key, verdict in helped.items():
+            self.n["%s %s" % (key, verdict)] += 1
         self.ms[0] += (a.get("ms") or [0, 0])[0]; self.ms[1] += (a.get("ms") or [0, 0])[1]
         self.held = a.get("held") or 0
-        if "diff" in (a.get("tree"), a.get("entry")) or "refused" in (a.get("tree"), a.get("entry")):
+        if any(v in ("diff", "refused") for v in [*(a[p] for p in parts), *helped.values()]):
             why = str(a.get("why") or "")
             self.reasons[generic(why)] += 1
             p = self.jd.STATE / LOG
@@ -294,13 +321,27 @@ class Shadow:
                 if p.exists() and p.stat().st_size > LOG_MAX:
                     os.replace(p, str(p) + ".1")
                 with open(p, "a", encoding="utf-8") as f:
-                    f.write(json.dumps({"t": int(time.time()), "sid": sid, "tree": a.get("tree"), "entry": a.get("entry"), "why": why}) + "\n")
+                    f.write(json.dumps({"t": int(time.time()), "sid": sid, **{p: a[p] for p in parts}, **{k: v for k, v in helped.items() if v != "same"},
+                                        "why": why}) + "\n")
             except OSError:
                 pass
 
     def report(self):
         return {"on": self.on, "why": self.why, "queued": self.q.qsize(), "parseMs": round(self.ms[0], 1), "deriveMs": round(self.ms[1], 1),
                 "heldBytes": self.held, "counts": dict(self.n), "reasons": dict(self.reasons.most_common(12))}
+
+
+def differ(a, b, at):
+    """The first place two JSON values part, by keys and indexes alone, never by what stands there; None when equal."""
+    if isinstance(a, dict) and isinstance(b, dict):
+        if list(a) != list(b):
+            return "%s: keys, python alone %s rust alone %s" % (at, [k for k in a if k not in b][:3], [k for k in b if k not in a][:3])
+        return next((d for k in a if (d := differ(a[k], b[k], "%s.%s" % (at, k)))), None)
+    if isinstance(a, list) and isinstance(b, list):
+        if len(a) != len(b):
+            return "%s: %d items against %d" % (at, len(a), len(b))
+        return next((d for i, (x, y) in enumerate(zip(a, b)) if (d := differ(x, y, "%s[%d]" % (at, i)))), None)
+    return None if type(a) is type(b) and a == b else "%s: a %s against a %s" % (at, type(a).__name__, type(b).__name__)
 
 
 def generic(why):
@@ -331,6 +372,7 @@ class Record:
     def __init__(self, s):
         self.sid, self.path = str(s["sid"]), str(s.get("path") or "")
         self.answers, self.peers, self.captions, self.body, self.bad = {}, {}, None, False, ""
+        self.since, self.clicked = time.time(), None
 
     def answer(self, name, key, where, a, k, r):
         if where == "path":

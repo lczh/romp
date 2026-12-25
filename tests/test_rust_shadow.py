@@ -3,8 +3,12 @@
 derived part of the feed to a process and counts the answers, and whatever that process does the feed's bytes are the same. The
 process here is a script that answers as told; the real one is compared by tools/rust-spike/check_shadow.py, and by the last class
 where it is built."""
+import collections
+import io
 import json
 import os
+import random
+import subprocess
 import sys
 import tempfile
 import threading
@@ -18,7 +22,7 @@ from romp_load import load_source
 os.environ["XDG_STATE_HOME"] = tempfile.mkdtemp()   # before the load: the kernel resolves its state root at import time
 os.environ.pop("ROMP_STATE_DIR", None)
 fm = load_source("rust_shadow_board", os.path.join(os.path.dirname(os.path.realpath(__file__)), "test_feed_session_memo.py"))   # its board
-km, jd, NOW = fm.km, fm.jd, fm.NOW
+km, jd, NOW, T0 = fm.km, fm.jd, fm.NOW, fm.T0
 rsh = km.rsh
 REAL = Path(__file__).resolve().parent.parent / "rust" / "target" / "ext" / "romp-read"
 FAKE = '''#!%s
@@ -131,8 +135,9 @@ class On(_Shadowed):
         self.assertEqual({m["sid"] for m in asked}, set(fm.SIDS))
         for m in asked:
             self.assertEqual(len(m["seen"]), len(m["files"]) + 1)
-            self.assertEqual(json.loads(m["want"])["sid"] if "sid" in json.loads(m["want"]) else m["sid"], m["sid"])
-            self.assertEqual(set(m["case"]["snapshot"]["sessions"]), {m["sid"]})
+            self.assertEqual((m["ask"], m["want"]), (True, None), "it is asked for the part, not shown it")
+            self.assertEqual(m["case"]["snapshot"]["sessions"], {m["sid"]: {"leafOk": True}}, "and handed nothing it can read")
+            self.assertEqual(m["case"]["snapshot"]["peers"], {})
         self.assertEqual(self.sh.report()["heldBytes"], 7)
 
     def test_a_part_derived_before_any_parse_is_skipped(self):
@@ -230,7 +235,433 @@ class WhateverTheProcessDoes(_Shadowed):
         self.assertEqual(self.sh.n["unsent"], 3)
 
 
+@unittest.skipUnless(REAL.exists(), "scripts/build-rust-ext.sh was not run")
+class TheStoreAsRustReadsIt(_Shadowed):
+    """romp-read's own reading of a goal store and its journal, against jd.load_goals over random ones. It may refuse a journal that
+    changes the store; what it does answer must be Python's store to the letter, and it must refuse whenever Python wrote."""
+    OPS = ("resolve", "followup", "move", "unclear", "clear", "block", "redistill", "restore", "other")
+
+    def store(self, r, sid):
+        nodes = {}
+        for i in range(r.randrange(1, 6)):
+            nid = "%s:g%d" % (sid, i)
+            log = [{"src": r.choice(("user", "user", "planner", "nudge", "closer")), "kind": r.choice(("done", "reopen", "clear", "block")),
+                    "ev_t": r.randrange(1, 5), "at": r.choice((r.randrange(1, 5), r.randrange(1, 5) + 0.5)),
+                    **({"undo": True} if r.random() < .3 else {}), **({"msg": True} if r.random() < .4 else {})} for _ in range(r.randrange(5))]
+            nodes[nid] = {"id": nid, "text": "goal \u00e9 %d" % i, "t": 1, "mt": 2, "trail": [], "log": log,
+                          "parentId": r.choice([None] + list(nodes)), "nodeComplete": r.random() < .3, "blocked": False, "cleared": r.random() < .3,
+                          "summary": r.choice(("", None, "line")), "distilledMt": r.choice((None, 3)),
+                          "warns": r.choice(([], [{"kind": "summary-failed", "t": r.randrange(5)}], [{"kind": "stall-failed", "t": 2.5}, "x"]))}
+        return {"rompUuid": sid, "seq": 9, "placementsV": jd.PLACEMENTS_V, "nodes": nodes, "placements": {}, "status": {}, "rev": 3}
+
+    def journal(self, r, sid, store):
+        rows = []
+        for _ in range(r.randrange(5)):
+            op, node = r.choice(self.OPS), "%s:g%d" % (sid, r.randrange(7))
+            row = {"op": op, "node": node, "t": r.choice((r.randrange(1, 6), r.randrange(1, 5) + 0.25))}
+            if op == "restore":
+                row = {"op": op, "t": 2, "nodes": {node: dict(r.choice(list(store["nodes"].values())), id=node)}}
+            if op == "block" and r.random() < .5:
+                row["src"] = r.choice(("nudge", "planner"))
+            rows.append(json.dumps(row))
+        return rows + (["not json"] if r.random() < .2 else [])
+
+    def test_every_answer_is_pythons_store_and_every_write_is_refused(self):
+        r = random.Random(11)
+        want, kept = {}, 0
+        jd.GOALDIR.mkdir(exist_ok=True); jd._overrides_dir().mkdir(exist_ok=True)
+
+        def clean(st):
+            return {k: v for k, v in dict(st).items() if not k.startswith("_")}
+        with mock.patch.object(sys, "stderr", io.StringIO()):
+            for n in range(1500):
+                sid = "%08d-aaaa-bbbb-cccc-dddddddddddd" % n
+                st = self.store(r, sid); f, j = jd.GOALDIR / (sid + ".json"), jd._overrides_dir() / (sid + ".jsonl")
+                f.write_text(json.dumps(st)); j.write_text("".join(x + "\n" for x in self.journal(r, sid, st)))
+                got = clean(jd.load_goals(sid))
+                if n % 2:                                 # as a save leaves it: the journal's effects are in the file already
+                    f.write_text(json.dumps(got)); st, got = json.loads(json.dumps(got)), clean(jd.load_goals(sid))
+                want[sid] = (json.dumps(got), json.dumps(got) != json.dumps(st))
+        want["%08d-aaaa-bbbb-cccc-dddddddddddd" % 9999] = (json.dumps(clean(jd.load_goals("%08d-aaaa-bbbb-cccc-dddddddddddd" % 9999))), False)
+        out = subprocess.run([str(REAL), "--stores", str(jd.GOALDIR), str(jd._overrides_dir())], input="\n".join(want) + "\n",
+                             capture_output=True, text=True, timeout=60).stdout.split("\n")
+        seen = {"kept": 0, "refused": 0, "refused idle": 0}
+        for (sid, (text, wrote)), line in zip(want.items(), out):
+            if line.startswith("refused "):
+                seen["refused" if wrote else "refused idle"] += 1
+                continue
+            seen["kept"] += 1
+            self.assertFalse(wrote, "%s: Python changed the store and Rust said nothing would" % sid)
+            self.assertEqual(json.dumps(json.loads(line)), text, sid)
+        self.assertGreater(seen["kept"], 600, seen); self.assertGreater(seen["refused"], 200, seen)
+        self.assertLess(seen["refused idle"], 60, seen)
+
+
+@unittest.skipUnless(REAL.exists(), "scripts/build-rust-ext.sh was not run")
+class TheHelpersAsRustAnswersThem(_Shadowed):
+    """Each helper romp-read answers for itself, against the kernel's own over random sessions where things go wrong: API errors of
+    every kind, retries, refusals, stops, restarts, the spend guard's cuts, retry storms, turns the closer has or has not judged."""
+    ERRORS = ("API Error: 500 server_error", "Request timed out", "Prompt is too long", "You hit your spend limit", "raise it at settings/usage",
+              "You've reached your Fable 5 limit. Run /usage-credits", "Not logged in \u00b7 Please run /login", "OAuth token expired",
+              "The model's safeguards flagged this message", "Rate limit reached", "")
+    PROMPTS = ("do the thing", km.RETRY_MSG, "a notice\n\n" + km.RETRY_MSG, "nudge\n\n<!-- romp-injected -->", "[Request interrupted by user]",
+               "[Request interrupted by user for tool use]", "The kernel restarted and cut your turn.\n\n<!-- romp-injected -->",
+               "Your process died mid-turn.\n\n<!-- romp-injected -->", "<task-notification>done</task-notification>", "  ", "\u00e9 \U0001f600")
+
+    def session(self, r, n):
+        """One random transcript, states log and store on disk."""
+        sid, t, prev, out = "%08d-eeee-4444-8888-ffffffffffff" % n, T0, None, []
+        storm = n % 2                                    # a cap, romp's retries of it, and what comes between
+        for i in range(r.randrange(1, 14)):
+            t += r.choice((0, 1, 1, 7, 60)); u = "u%d-%d" % (n, i)
+            o = {"uuid": u, "parentUuid": prev, "sessionId": sid, "isSidechain": False,
+                 "timestamp": time.strftime("%Y-%m-%dT%H:%M:%S", time.gmtime(t)) + r.choice(("Z", ".123Z", ".000Z", ".999999Z"))}
+            k = r.randrange(12)
+            if k < 5:
+                text = r.choice(self.PROMPTS[:5] if storm else self.PROMPTS)
+                o.update(type="user", message={"role": "user", "content": text if r.random() < .5 else [{"type": "text", "text": text}]})
+                if r.random() < .3:
+                    o["promptSource"] = r.choice(("sdk", "typed", "system"))
+                if r.random() < .1:
+                    o["isMeta"] = True
+            elif k == 5:
+                o.update(type="user", message={"role": "user", "content": [{"type": "tool_result", "tool_use_id": "x", "content": "ok"}]})
+            elif k < 9:
+                o.update(type="assistant", isApiErrorMessage=True, error=r.choice(("server_error", "", None)), apiErrorStatus=r.choice((500, None)),
+                         message={"role": "assistant", "model": "<synthetic>", "id": "m" + u, "content": [{"type": "text", "text": r.choice(self.ERRORS[3:5] if storm else self.ERRORS)}]})
+                if r.random() < .1:
+                    o["rompNoRetry"] = True
+            elif k < 11:
+                o.update(type="assistant", message={"role": "assistant", "model": r.choice(("claude-x", "claude-x", "<synthetic>")), "id": "m" + u,
+                                                    "stop_reason": r.choice(("end_turn", None)),
+                                                    "content": r.choice(([{"type": "text", "text": "Done."}], [{"type": "thinking", "thinking": "hm"}], []))})
+            else:
+                o.update(type="system", subtype=r.choice(("model_refusal_no_fallback", "model_refusal_fallback", "other")))
+                o["parentUuid"] = r.choice([prev] + [x["parentUuid"] for x in out[-2:]])
+            if r.random() < (.35 if storm else .07) and k >= 5:
+                o["isSidechain"] = True
+            out.append(o)
+            if not o["isSidechain"] and o["type"] != "system":
+                prev = u
+        rows = []
+        for _ in range(r.randrange(6)):
+            at = r.choice((r.randrange(T0, t + 5), r.randrange(T0, t + 5) + 0.5))
+            rows.append(r.choice(({"t": at, "state": "retrying"}, {"t": at, "state": "retrying"}, {"t": at, "state": "working"}, {"t": at, "overlay": 1},
+                                  {"t": at, "machineCut": r.choice(("restart", "crash"))}, {"t": at, "spendCut": {"rate": "9"}})))
+        rows.sort(key=lambda x: x["t"])
+        return sid, t, out, rows
+
+    def test_every_answer_is_the_kernels_over_sessions_where_things_go_wrong(self):
+        r, d = random.Random(5), Path(self.td.name) / "wild"
+        d.mkdir(); (jd.STATE / "states").mkdir(exist_ok=True)
+        (jd.STATE / "usage.json").write_text(json.dumps({"five_hour": {"pct": 100, "resets_at": NOW + 50.5}, "seven_day": {"pct": 100, "resets_at": NOW + 900}}))
+        msgs, want, seen = [], [], collections.Counter()
+        mail = d / "mail.jsonl"; mail.write_text("")
+        with mock.patch.object(km, "_auth_key_present", lambda: True), mock.patch.object(km, "_live_map", lambda: self.live):
+            for n in range(1600):
+                sid, end, recs, rows = self.session(r, n)
+                leaf, st = d / (sid + ".jsonl"), jd.STATE / "states" / (sid + ".jsonl")
+                leaf.write_text("".join(json.dumps(o) + "\n" for o in recs)); st.write_text("".join(json.dumps(o) + "\n" for o in rows))
+                tree = jd.parsed_session(sid, [str(leaf)], NOW, states=str(st), sdk_human=False)
+                turns, last = tree["turns"], (tree["turns"] or [None])[-1]
+                store = {"nodes": {}, "status": {}}
+                if last and r.random() < .7:
+                    store["closedTurns"] = [x["id"] for x in turns if r.random() < .8]
+                    store["closedSig"] = {last["id"]: len(last["atoms"]) + r.choice((0, 0, 1))} if r.random() < .8 else {}
+                live = self.live[sid] = dict(self._row(), state=r.choice(("idle", "retrying", "working")), retryCount=r.choice((None, 3, 2.0)),
+                                             retryInfo=r.choice((None, {"max": 10, "status": 529, "networkDown": False})),
+                                             authLive=r.choice(("login", "", "key")), auth=r.choice(("login", "key")), authPending=r.random() < .2)
+                if r.random() < .5:
+                    live["interrupting"] = r.random() < .5
+                clicked = r.choice((None, end - 1.5, end + 0.5, NOW - 119.0, NOW - 121.0))
+                if r.random() < .3:
+                    live["snapT"] = (clicked or end) + r.choice((-1, 1))
+                boot = r.choice((0.0, time.time() + 1e6))
+                if clicked is not None:
+                    km._interrupt_clicked[sid] = clicked
+                km._intr_marks_memo.clear()
+                err = km._api_error(str(leaf))
+                with mock.patch.object(km, "_STARTED", boot):
+                    got = {"interrupting": km._interrupting(sid, tree, NOW, live), "sessionRetrying": km._session_retrying(sid, live),
+                           "apiError": err, "closerPending": km._closer_pending(sid, str(leaf), NOW, store),
+                           "interruptedBy": km._interrupted_by(turns, sid), "capSwitchOffer": km._cap_switch_offer(sid, err, NOW),
+                           "warmWanted": km._warm_wanted({"sid": sid, "path": str(leaf)}, live)}
+                km._interrupt_clicked.pop(sid, None)
+                want.append(got)
+                for k, v in got.items():
+                    seen["%s %s" % (k, "yes" if v else "no")] += 1
+                for k in ("tooLong", "spendLimit", "modelLimit", "authErr", "refusal", "noRetry", "afterRetry"):
+                    seen[k] += bool((err or {}).get(k))
+                seen["spend"] += got["interruptedBy"] == "spend"
+                msgs.append({"id": n, "sid": sid, "leaf": str(leaf), "files": [str(leaf)], "sdk": False, "cut": None, "now": NOW, "states": str(st),
+                             "postal": str(mail), "seen": [], "turns": None, "want": None, "own": {"goals": str(jd.GOALDIR)},
+                             "mem": {"clicked": clicked, "boot": boot, "closerOn": True, "keyPresent": True, "usage": str(jd.STATE / "usage.json")},
+                             "case": {"snapshot": {"world": {"now": NOW}, "liveMap": {sid: live}, "peers": {},
+                                                   "sessions": {sid: {"store": None, "recorded": got}}}}, "judged": store})
+        for m in msgs:                                    # the store the closer is read against, handed as the snapshot's
+            m["case"]["snapshot"]["sessions"][m["sid"]]["store"] = m.pop("judged"); m["own"] = None
+        out = subprocess.run([str(REAL)], input="".join(json.dumps(m) + "\n" for m in msgs), capture_output=True, text=True, timeout=100).stdout
+        bad = []
+        for line, m, got in zip(out.splitlines(), msgs, want):
+            a = json.loads(line)
+            self.assertEqual(set(a["helpers"]), set(got), a)
+            bad += [(m["id"], k, v, a["why"][:300], got[k]) for k, v in a["helpers"].items() if v != "same"]
+        self.assertEqual(len(out.splitlines()), len(msgs))
+        self.assertEqual(bad[:6], [], "%d of %d differ" % (len(bad), 7 * len(msgs)))
+        for k, v in seen.items():
+            self.assertGreater(v, 4, "too few of %r to mean anything: %r" % (k, dict(seen)))
+
+
+@unittest.skipUnless(REAL.exists(), "scripts/build-rust-ext.sh was not run")
+class BackgroundWorkAsRustReadsIt(_Shadowed):
+    """The launches still out, the tops a session started itself, and who still waits on whom, against the kernel's over random
+    transcripts, stores and mail."""
+    WORDS = "review parser tests docs build index deploy audit fuzz notes schema launch agents report tidy".split()
+
+    def ask(self, msgs):
+        out = subprocess.run([str(REAL)], input="".join(json.dumps(m) + "\n" for m in msgs), capture_output=True, text=True, timeout=100).stdout
+        self.assertEqual(len(out.splitlines()), len(msgs))
+        return [json.loads(x) for x in out.splitlines()]
+
+    def msg(self, n, sid, leaf, mail, live, store, got):
+        return {"id": n, "sid": sid, "leaf": str(leaf), "files": [str(leaf)], "sdk": False, "cut": None, "now": NOW, "states": str(leaf) + ".none",
+                "postal": str(mail), "seen": [], "turns": None, "want": None, "own": None, "mem": {"state": str(jd.STATE)},
+                "case": {"snapshot": {"world": {"now": NOW}, "liveMap": {sid: live}, "peers": {}, "sessions": {sid: {"store": store, "recorded": got}}}}}
+
+    def words(self, r, n=6):
+        return " ".join(r.sample(self.WORDS, r.randrange(1, n)))
+
+    def transcript(self, r, chained=False):
+        """Random launches, acks and returns; `chained`: one conversation, whose prompts open turns."""
+        out, ids = [], ["t%d" % i for i in range(7)]
+        note = lambda tid, status, result="": "<task-notification>\n<tool-use-id>%s</tool-use-id>%s<summary>%s</summary><output-file>/o</output-file>%s</task-notification>" % (   # noqa: E731
+            tid, "<status>%s</status>" % status if status else "", r.choice(("", self.words(r))), result)
+        t = int(time.time()) - r.choice((100, 5000))
+        for i in range(r.randrange(2, 16)):
+            t += r.randrange(0, 9); tid, k = r.choice(ids), r.randrange(12)
+            o = {"uuid": "u%d" % i, "timestamp": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(t))}
+            if k < 6:
+                name = r.choice(("Agent", "Task", "Workflow", "Bash", "Monitor"))
+                inp = {}
+                if r.random() < .7:
+                    inp["description"] = r.choice(("", " ", "Running ")) + self.words(r)
+                if name == "Workflow" and r.random() < .8:
+                    inp["script"] = r.choice(("export const meta = {name: 'n%d', phases: [{title: 'x'}], description: \"%s\"}\nx" % (i, self.words(r)),
+                                              "export  const meta={ name :'%s' } ; const y = {description: 'not me'}" % self.words(r), "no meta here"))
+                if name == "Workflow" and r.random() < .3:
+                    inp["scriptPath"] = r.choice(("/a/b.c/audit.run.js", "/x/.hidden", "plain"))
+                if r.random() < .5:
+                    inp["run_in_background"] = r.random() < .8
+                if name == "Monitor":
+                    inp.update(r.choice(({}, {"persistent": True}, {"timeout_ms": 5}, {"timeout_ms": 9e9}, {"timeout_ms": 60000.0})))
+                o.update(type="assistant", message={"content": [{"type": "text", "text": "x"}, {"type": "tool_use", "id": tid, "name": name, "input": inp}]})
+            elif k < 9:
+                tur = r.choice(({}, {}, "text", {"isAsync": True, "agentId": "a" + "0" * 16, "description": self.words(r)}, {"status": "async_launched"},
+                                {"status": "async_launched", "taskType": "local_workflow", "workflowName": "wf"}, {"isAsync": True, "summary": self.words(r)}))
+                c = r.choice(("ok", note(tid, r.choice(("completed", "failed", "", "Killed"))), [{"type": "text", "text": note(tid, "completed")}]))
+                o.update(type="user", toolUseResult=tur, message={"content": [{"type": "tool_result", "tool_use_id": tid, "content": c,
+                                                                               **({"is_error": True} if r.random() < .3 else {})}]})
+            elif k == 9:
+                o.update(type="user", message={"content": note(tid, r.choice(("completed", "", "running")), "<result>r</result>")})
+            elif k == 10:
+                o.update(type="queue-operation", operation=r.choice(("enqueue", "remove")), content=note(tid, "stopped"))
+            else:
+                o.update(type="user", message={"content": "plain"})
+            if chained:
+                if r.random() < .25 or not out:
+                    o = {"uuid": o["uuid"], "timestamp": o["timestamp"], "type": "user", "promptSource": "typed", "message": {"role": "user", "content": self.words(r)}}
+                o.update(parentUuid=out[-1]["uuid"] if out else None, sessionId="x", isSidechain=False)
+                if o["type"] == "queue-operation":
+                    del o["uuid"], o["parentUuid"]; o["uuid"] = out[-1]["uuid"]
+            out.append(o)
+        return out
+
+    def goals(self, r, sid):
+        nodes = {}
+        for i in range(r.randrange(1, 9)):
+            nid = "%s:g%d" % (sid, i)
+            nd = nodes[nid] = {"id": nid, "text": self.words(r, 9).title(), "t": r.randrange(5), "parentId": r.choice([None, None, None] + list(nodes)),
+                               "blocked": r.random() < .2, "cleared": r.random() < .1, "log": []}
+            for _ in range(r.randrange(3)):
+                nd["log"].append({"kind": r.choice(("block", "done")), "src": r.choice(("nudge", "closer", "interrupt", "planner"))})
+            nd["askAnchor"] = r.choice(("machine", "machine", "human", None))
+            nd.update(r.choice(({}, {}, {"born": {"kind": "x"}}, {"handoff": {"peer": "p"}}, {"origin": {"peer": "p"}, "userAsk": {"t": 1}}, {"origin": {"peer": "p"}})))
+            nd.update(r.choice(({}, {"promptUuid": "p1"}, {"promptUuid": "p2"}, {"followupAt": 3}, {"clearWrap": True})))
+            if r.random() < .3:
+                nd["askAnchorRecord"] = r.choice(({"kind": "skill-load", "skill": "tidy"}, {"kind": "skill-load"}, {"kind": "mail"}))
+        return {"nodes": nodes, "status": {k: r.choice(("blocked", "working", "completed")) for k in nodes if r.random() < .5}}
+
+    def test_tasks_and_the_tops_a_session_started(self):
+        r, d = random.Random(3), Path(self.td.name) / "tasks"
+        d.mkdir(); (jd.STATE / "sdk").mkdir(exist_ok=True); (jd.STATE / "gone").mkdir(exist_ok=True)
+        mail = d / "none"; msgs, want, seen = [], [], collections.Counter()
+        for n in range(3000):
+            sid = "%08d-abab-4444-8888-ffffffffffff" % n
+            leaf = d / (sid + ".jsonl"); recs = self.transcript(r)
+            leaf.write_text("".join(json.dumps(o) + "\n" for o in recs))
+            now = int(time.time()); reg = {}
+            if r.random() < .5:
+                reg["spawnedAt"] = now - r.choice((60, 3000, 90000))
+            if r.random() < .5:
+                reg["bgLedger"] = [{"toolUseId": "t%d" % i, "deadlineEpoch": r.choice((None, now + 500, now - 500)), "agentId": r.choice((None, "helper"))} for i in range(4)]
+            (jd.STATE / "sdk" / (sid + ".json")).write_text(json.dumps(reg))
+            if r.random() < .2:
+                (jd.STATE / "gone" / (sid + ".json")).write_text(json.dumps({"t": now - r.choice((50, 4000))}))
+            live = r.choice((None, {"state": "idle"}, {"state": "idle"}, {"bgTasks": [
+                {"toolUseId": "t%d" % i, "taskId": r.choice(("a" + "1f" * 8, "b1", None)), "desc": r.choice(("Running it", "x ", None)), "since": r.choice((5, 6.5, None)),
+                 "type": r.choice(("local_agent", "shell", "local_workflow", None))} for i in range(r.randrange(4))]}))
+            store = self.goals(r, sid)
+            with mock.patch.object(km, "_live_map", lambda: {sid: live} if live is not None else {}):
+                got = {"bgLive": km._bg_live_norm(sid, str(leaf)), "healSessionTops": km._heal_session_tops(str(leaf), store["nodes"], store["status"])}
+            got = json.loads(json.dumps(got))
+            for k, v in got.items():
+                seen[k] += bool(v)
+            for parent, born in got["healSessionTops"].values():
+                seen["nested" if parent else "alone"] += 1; seen["via " + born["via"]] += 1; seen["hidden"] += bool(born.get("hidden"))
+            seen["from the transcript"] += bool(got["bgLive"]) and "bgTasks" not in live
+            msgs.append(self.msg(n, sid, leaf, mail, live, store, got)); want.append(got)
+        bad = [(m["id"], a["helpers"], a["why"][:400]) for a, m in zip(self.ask(msgs), msgs) if set(a["helpers"].values()) != {"same"} or len(a["helpers"]) != 2]
+        self.assertEqual(bad[:4], [], "%d of %d" % (len(bad), len(msgs)))
+        for k, v in seen.items():
+            self.assertGreater(v, 8, dict(seen))
+
+    def test_which_card_owns_a_task_and_what_the_session_waits_on(self):
+        r, d = random.Random(12), Path(self.td.name) / "wait"
+        d.mkdir(); jd.GOALDIR.mkdir(exist_ok=True); (jd.STATE / "states").mkdir(exist_ok=True); (jd.STATE / "sdk").mkdir(exist_ok=True)
+        mail = d / "none"; msgs, seen = [], collections.Counter()
+        A = ["a" + c * 16 for c in "123f"]
+        for n in range(1500):
+            sid = "%08d-eded-4444-8888-ffffffffffff" % n
+            home = d / ("p%d" % n); home.mkdir(); leaf = home / (sid + ".jsonl"); recs = self.transcript(r, chained=True)
+            leaf.write_text("".join(json.dumps(o) + "\n" for o in recs))
+            rows = [r.choice(({"t": i, "awaiting": True, "why": r.choice(("a job", "")), "kind": r.choice(("job", "odd")), "count": r.choice((None, 2, 0))},
+                              {"t": i, "awaiting": False}, {"t": i, "state": "working"}, {"t": i, "state": "idle"})) for i in range(r.randrange(4))]
+            st = jd.STATE / "states" / (sid + ".jsonl"); st.write_text("".join(json.dumps(o) + "\n" for o in rows))
+            (jd.STATE / "sdk" / (sid + ".json")).write_text(json.dumps({"bgLedger": [{"toolUseId": "t%d" % i, "agentId": r.choice([None] + A)} for i in range(3)]}))
+            tree = km._parse(str(leaf), sid, NOW)
+            segs = [g["id"] for t in tree["turns"] for g in km._segs_seam(t, {})]
+            store = self.goals(r, sid); nodes = store["nodes"]; store["placements"] = {}
+            for g in segs:
+                if r.random() < .75:
+                    parts = g.split(":")
+                    key = g if r.random() < .7 else ":".join([parts[0], str(r.randrange(99)), parts[-1]])   # placed under another start time
+                    store["placements"][key + r.choice(("", "", "#p", "#d", "#live"))] = r.choice(list(nodes) + [None, "gone"])
+            for nd in nodes.values():
+                if r.random() < .3:
+                    nd.update(awaitingWhy="w", awaitingAt=r.choice((None, 5)), awaitingKind=r.choice((None, "peer", "task")), rolledUp=r.random() < .2)
+            store.update(rompUuid=sid, seq=9, placementsV=jd.PLACEMENTS_V, rev=1)
+            (jd.GOALDIR / (sid + ".json")).write_text(json.dumps(store))
+            # the agents' own files: a sidecar for some launches, and the launches each made itself, some one level down, some beside a sibling
+            for a in A:
+                root = home / (sid if r.random() < .8 else "older") / "subagents"
+                root = root / "workflows" / "wf_1" if r.random() < .3 else root
+                if r.random() < .5:
+                    root.mkdir(parents=True, exist_ok=True)
+                    (root / ("agent-%s.meta.json" % a)).write_text(json.dumps({"toolUseId": r.choice(("t%d" % r.randrange(7), "")),
+                                                                                "parentAgentId": r.choice([None, None] + A)}))
+                if r.random() < .5:
+                    root.mkdir(parents=True, exist_ok=True)
+                    (root / ("agent-%s.jsonl" % a)).write_text("".join(json.dumps({"type": "assistant", "message": {"content": [
+                        {"type": "tool_use", "id": "t%d" % r.randrange(7), "name": r.choice(("Bash", "Agent", "Read")), "input": {"run_in_background": True}}]}}) + "\n"
+                        for _ in range(r.randrange(3))))
+            live = {"state": "idle"}
+            if r.random() < .6:
+                live["bgTasks"] = [{"toolUseId": r.choice(("t%d" % i, None)), "taskId": r.choice(A + ["b1", None]), "desc": r.choice((self.words(r), "Running it", "")),
+                                    "since": r.choice((5, 90, None)), "type": r.choice(("local_agent", "local_agent", "shell", "shell", "local_workflow"))} for i in range(r.randrange(5))]
+            if r.random() < .6:
+                live["subagents"] = [{"agentId": a, "type": r.choice(("Explore", "")), "since": r.choice((50, 0, 7.5))} for a in r.sample(A, r.randrange(4))]
+                if r.random() < .1:
+                    live["subagents"].append({"type": "old"})
+            some = r.random() < .3
+            watches = [{"id": r.choice(("w1", None)), "sid": sid, "cmd": "x" * r.choice((3, 90)), "note": r.choice(("", " a note ")), "at": r.choice((9, 9.5, None))}
+                       for _ in range(r.randrange(3))] if some else []
+            prs = [{"sid": sid, "pr": 7, "repo": "o/r", "at": 3, "sent": r.choice((None, "merged", "lost"))} for _ in range(r.randrange(2))] if some else []
+            tree2 = km._parse(str(leaf), sid, NOW)
+            with mock.patch.object(km, "_live_map", lambda: {sid: live}), mock.patch.object(km, "_watches", watches), mock.patch.object(km, "_pr_watches", prs):
+                tasks = km._bg_live_norm(sid, str(leaf))
+                got = {"bgLive": tasks, "bgOwnerTops": km._bg_owner_tops(sid, str(leaf), tasks), "awaitingTaskDescs": km._awaiting_task_descs(sid, str(leaf)),
+                       "bgServiceDescs": km._bg_service_descs(sid, str(leaf)),
+                       "sessionAwaiting": {"idle=true": km._session_awaiting(sid, str(leaf), True), "idle=false": km._session_awaiting(sid, str(leaf), False)}}
+            self.assertIs(tree2, tree)
+            got = json.loads(json.dumps(got)); w = got["sessionAwaiting"]["idle=true"]
+            for k in ("bgOwnerTops", "awaitingTaskDescs", "bgServiceDescs"):
+                seen[k] += bool(got[k])
+            seen["waits: %s" % (w or {}).get("kind")] += 1
+            seen["nested"] += '"waits"' in json.dumps(w); seen["overlay"] += bool(w and not w["items"])
+            m = self.msg(n, sid, leaf, mail, live, json.loads((jd.GOALDIR / (sid + ".json")).read_text()), got)
+            m["states"] = str(st); m["sdk"] = bool(km._display_sdk_human(sid)); m["mem"].update(watches=watches, prWatches=prs)
+            msgs.append(m)
+        bad = [(m["id"], a["helpers"], a["why"][:500]) for a, m in zip(self.ask(msgs), msgs) if set(a["helpers"].values()) != {"same"} or len(a["helpers"]) != 5]
+        self.assertEqual(bad[:4], [], "%d of %d" % (len(bad), len(msgs)))
+        for k, v in seen.items():
+            self.assertGreater(v, 12, dict(seen))
+
+    def test_a_transcript_that_grows_is_paired_as_one_read_whole(self):
+        r, d = random.Random(8), Path(self.td.name) / "grow"
+        d.mkdir(); msgs = []
+        for n in range(60):
+            sid = "%08d-cdcd-4444-8888-ffffffffffff" % n; recs = self.transcript(r) + self.transcript(r); leaf = d / (sid + ".jsonl")
+            store = self.goals(r, sid)
+            for upto in sorted(r.sample(range(1, len(recs) + 1), 3)):
+                leaf.write_text("".join(json.dumps(o) + "\n" for o in recs[:upto]))
+                with mock.patch.object(km, "_live_map", lambda: {sid: {"state": "idle"}}):
+                    got = json.loads(json.dumps({"bgLive": km._bg_live_norm(sid, str(leaf)), "healSessionTops": km._heal_session_tops(str(leaf), store["nodes"], store["status"])}))
+                msgs.append((leaf, recs[:upto], self.msg(len(msgs), sid, leaf, d / "none", {"state": "idle"}, store, got)))
+        p = subprocess.Popen([str(REAL)], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+        self.addCleanup(p.stdout.close); self.addCleanup(p.wait, 10); self.addCleanup(p.stdin.close)
+        last = None
+        for leaf, recs, m in msgs:                        # one process: each file grows between two questions about it
+            text = "".join(json.dumps(o) + "\n" for o in recs)
+            if last != leaf:
+                leaf.write_text("")
+            with open(leaf, "a") as f:
+                f.write(text[leaf.stat().st_size:])
+            last = leaf
+            p.stdin.write(json.dumps(m) + "\n"); p.stdin.flush()
+            a = json.loads(p.stdout.readline())
+            self.assertEqual(set(a["helpers"].values()), {"same"}, a)
+
+    def test_who_still_waits_on_whom(self):
+        r, d, msgs, seen = random.Random(4), Path(self.td.name) / "mail", [], collections.Counter()
+        d.mkdir(); leaf = d / "leaf.jsonl"; leaf.write_text("")
+        for n in range(700):
+            who, rows = ["s%d" % i for i in range(4)], []
+            for i in range(r.randrange(1, 14)):
+                f, t = r.sample(who, 2); ts = r.choice((r.randrange(1, 30), r.randrange(1, 30) + 0.5)); k = r.randrange(10)
+                if k < 6:
+                    o = {"id": r.choice(("m%d", "m%d", "px-m%d")) % i, "from_id": f, "to_id": t, "t": ts, "body": r.choice(("QUESTION: x", " ask why", "Quit", "q", "hello", ""))}
+                    if r.random() < .7:
+                        o["kind"] = r.choice(("question", "delegate", "coordinate"))
+                    if r.random() < .35:
+                        o.update(to_id="peer:far", toName=r.choice(("far:web", "far:api", "far:gone")))
+                        if r.random() < .4:
+                            o["to_sid"] = t
+                elif k < 8:
+                    o = {"from_host": "far", "from": r.choice(("web", "api")), "from_id": f, "to_id": t, "t": ts, "kind": "coordinate"}
+                else:
+                    o = {"ev": r.choice(("bounced", "recall", "relayed")), "id": r.choice(("m%d", "px-m%d")) % r.randrange(14), "t": ts}
+                rows.append(o)
+            mail = d / ("m%d.jsonl" % n); mail.write_text("".join(json.dumps(o) + "\n" for o in rows))
+            with mock.patch.object(jd, "MESSAGES", mail), mock.patch.object(km, "_messages_rows", lambda path=None, rows=rows: rows):
+                km._POSTAL_WAIT_CACHE[:] = [None, None]
+                for sid in who:
+                    got = json.loads(json.dumps({"peerAnswered": km._peer_answered(sid)})); seen[len(got["peerAnswered"][1])] += 1
+                    msgs.append(self.msg(len(msgs), sid, leaf, mail, {"state": "idle"}, {"nodes": {}}, got))
+        km._POSTAL_WAIT_CACHE[:] = [None, None]
+        bad = [(m["id"], a["why"][:300]) for a, m in zip(self.ask(msgs), msgs) if a["helpers"] != {"peerAnswered": "same"}]
+        self.assertEqual(bad[:4], [], "%d of %d" % (len(bad), len(msgs)))
+        self.assertGreater(seen[1], 60, seen); self.assertGreater(seen[2], 10, seen)
+
+
 class Reasons(unittest.TestCase):
+    def test_a_difference_is_named_by_its_place(self):
+        a = {"x": [1, {"y": "secret"}], "z": 1}
+        self.assertIsNone(rsh.differ(a, json.loads(json.dumps(a)), "$"))
+        for b, at in (({"x": [1, {"y": "other"}], "z": 1}, "$.x[1].y"), ({"x": [1], "z": 1}, "$.x: 2 items"), ({"z": 1, "x": []}, "$: keys"),
+                      ({"x": [True, {"y": "secret"}], "z": 1}, "$.x[0]"), ({"x": [1.0, {"y": "secret"}], "z": 1}, "$.x[0]")):
+            got = rsh.differ(a, b, "$")
+            self.assertTrue(got.startswith(at), got); self.assertNotIn("secret", got)
+
     def test_equal_causes_read_the_same(self):
         self.assertEqual(rsh.generic("a[12].b[x-y].c: 41 against 7"), rsh.generic("a[3].b[z].c: 9 against 100"))
         self.assertNotEqual(rsh.generic("a[1].b"), rsh.generic("a[1].c"))
@@ -238,7 +669,33 @@ class Reasons(unittest.TestCase):
 
 @unittest.skipUnless(REAL.exists(), "scripts/build-rust-ext.sh was not run")
 class TheRealProgram(_Shadowed):
+    def test_the_part_it_makes_is_pythons_to_the_letter(self):
+        with mock.patch.dict(os.environ, {"ROMP_READ_BIN": str(REAL)}):
+            self.word("on"); self.feed(); n = self.sh.n
+            self.assertTrue(until(lambda: n["answered"] == 3), dict(n))
+            self.assertEqual((n["tree same"], n["entry same"]), (3, 3), self.sh.report())
+            f = jd.GOALDIR / (fm.SIDS[0] + ".json")          # its own reading: a store changed behind the kernel's back is a difference, by place
+            real = self.sh.message
+
+            def later(*a, since=0):
+                m = real(*a)
+                if m["sid"] == fm.SIDS[0]:
+                    st = json.loads(f.read_text()); next(iter(st["nodes"].values()))["text"] = "another %d" % since; f.write_text(json.dumps(st))
+                m["own"]["since"] += since
+                return m
+            with mock.patch.object(self.sh, "message", side_effect=later):
+                self.feed()
+            self.assertTrue(until(lambda: n["answered"] == 6))
+            self.assertEqual((n["entry raced"], n["entry diff"]), (1, 0), "a store saved since is another version, no difference: %r" % self.sh.report())
+            with mock.patch.object(self.sh, "message", side_effect=lambda *a: later(*a, since=3600)):
+                self.feed()
+            self.assertTrue(until(lambda: n["answered"] == 9))
+            self.assertEqual(n["entry diff"], 1, self.sh.report())
+            self.assertTrue(any(".text" in w or "title" in w for w in self.sh.reasons), self.sh.report())
+            self.assertNotIn("another", (jd.STATE / rsh.LOG).read_text())
+
     def test_it_agrees_with_python_and_a_planted_change_is_caught(self):
+        self.sh.ask = False                                  # every input handed over, and each compared
         with mock.patch.dict(os.environ, {"ROMP_READ_BIN": str(REAL)}):
             self.word("on"); self.feed()
             n = self.sh.n
@@ -254,6 +711,18 @@ class TheRealProgram(_Shadowed):
                 self.feed()
             self.assertTrue(until(lambda: n["answered"] == 6))
             self.assertEqual(n["entry diff"], 3, self.sh.report())
+            self.assertEqual((n["inputs same"], n["inputs diff"]), (6, 0), self.sh.report())
+            for what, change in (("store", lambda f: f["store"]["nodes"][next(iter(f["store"]["nodes"]))].update(text="another")),
+                                 ("names", lambda f: f["names"].__setitem__(0, "another")), ("flags", lambda f: f.update(flags={"x": 1}))):
+                def handed(*a):
+                    m = json.loads(json.dumps(real(*a), default=rsh._plain))      # its own copy: the store is the shared, frozen one
+                    change(m["case"]["snapshot"]["sessions"][m["sid"]]); m["own"]["since"] += 3600    # these files are seconds old
+                    return m
+                was = n["inputs diff"]
+                with mock.patch.object(self.sh, "message", side_effect=handed):
+                    self.feed()
+                self.assertTrue(until(lambda: n["inputs diff"] == was + 3), (what, self.sh.report()))
+                self.assertTrue(any(w.startswith(what) for w in self.sh.reasons), (what, self.sh.report()))
 
 
 if __name__ == "__main__":
