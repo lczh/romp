@@ -2082,6 +2082,17 @@ fn is_num(v: &J) -> bool {
 ///   it); an owner-tops answer that is not a dict of `{since: number, descs: [str]}`; a current-ask answer that is
 ///   truthy and not a dict.
 pub fn validate(snap: &Snapshot) -> Result<(), String> {
+    validate_but_stores(snap)?;
+    for (sid, s) in snap.sessions.iter().flat_map(OMap::iter) {
+        if let Some(Some(st)) = &s.store {
+            validate_store(&format!("sessions.{sid}.store"), st)?;
+        }
+    }
+    Ok(())
+}
+
+/// The same for a caller that has put each store through `validate_store` itself.
+pub fn validate_but_stores(snap: &Snapshot) -> Result<(), String> {
     let board = snap.board.as_ref().unwrap_or(&EMPTY_BOARD);
     for (sid, w) in board.wmap.iter().flat_map(OMap::iter) {
         if !w.as_object().is_some_and(|o| o.get("since").is_some_and(is_num)) {
@@ -2127,9 +2138,6 @@ pub fn validate(snap: &Snapshot) -> Result<(), String> {
         }
         if s.flags.as_ref().is_some_and(|f| py_truthy(f) && !f.is_object()) {
             return Err(format!("{at}.flags: truthy and not a dict"));
-        }
-        if let Some(Some(st)) = &s.store {
-            validate_store(&format!("{at}.store"), st)?;
         }
         if let Some(rec) = &s.recorded {
             for (k, v) in rec.session_awaiting.iter().flat_map(OMap::iter) {
@@ -2182,7 +2190,7 @@ pub fn validate(snap: &Snapshot) -> Result<(), String> {
     Ok(())
 }
 
-fn validate_store(path: &str, st: &Store) -> Result<(), String> {
+pub fn validate_store(path: &str, st: &Store) -> Result<(), String> {
     if st.confirming.iter().flatten().any(|c| !c.is_string()) {
         return Err(format!("{path}.confirming: an item that is not a string"));
     }

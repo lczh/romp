@@ -72,6 +72,8 @@ pub struct Live {
     landed: Vec<Rc<str>>,
     skill_loads: Option<Value>,
     postal: u64,
+    /// What `kept` gave last.
+    last: Option<Rc<Tree>>,
     pub stats: Stats,
 }
 
@@ -117,14 +119,30 @@ impl Live {
     /// The tree of the files as they stand. `postal` is the index and `version` a number that changes whenever it does.
     pub fn update(&mut self, store: &mut Store, p: &Parse, postal: &Postal, version: u64) -> Result<Tree, Refused> {
         self.stats.updates += 1;
-        let out = self.step(store, p, postal, version);
+        let out = self.step(store, p, postal, version).and_then(|(_, files)| self.finish(p, &files));
         if out.is_err() {
             self.start_over();
         }
         out
     }
 
-    fn step(&mut self, store: &mut Store, p: &Parse, postal: &Postal, version: u64) -> Result<Tree, Refused> {
+    /// The same, and the very tree of the last time where no file and no message moved. `asked_same`: the caller vouches that the rest
+    /// of `p` (the states, the time now, the name, the color, the directory) is what it was then.
+    pub fn kept(&mut self, store: &mut Store, p: &Parse, postal: &Postal, version: u64, asked_same: bool) -> Result<Rc<Tree>, Refused> {
+        self.stats.updates += 1;
+        let out = self.step(store, p, postal, version).and_then(|(moved, files)| match &self.last {
+            Some(t) if asked_same && !moved => Ok(t.clone()),
+            _ => self.finish(p, &files).map(Rc::new),
+        });
+        match &out {
+            Ok(t) => self.last = Some(t.clone()),
+            Err(_) => self.start_over(),
+        }
+        out
+    }
+
+    /// Bring the atoms up to date: whether any moved, and the files they are of.
+    fn step(&mut self, store: &mut Store, p: &Parse, postal: &Postal, version: u64) -> Result<(bool, Vec<String>), Refused> {
         let leaf_stem = stem(p.leaf);
         let rompuuid = p.rompuuid.unwrap_or(&leaf_stem).to_string();
         let links = resume_links(p.states)?;
@@ -165,8 +183,10 @@ impl Live {
             self.build(store, p, postal, version, &mut fresh)?;
         } else if self.postal != version {
             self.build(store, p, postal, version, &mut fresh)?;
+        } else {
+            return Ok((false, files));
         }
-        self.finish(p, &files, rompuuid, leaf_stem)
+        Ok((true, files))
     }
 
     /// Whether the files are the ones last read, all but the leaf untouched and the leaf at most appended to.
@@ -286,7 +306,9 @@ impl Live {
     }
 
     /// The salvaged replies, the idle spans and the turns, over the transcript's atoms.
-    fn finish(&self, p: &Parse, files: &[String], rompuuid: String, leaf_fsid: String) -> Result<Tree, Refused> {
+    fn finish(&self, p: &Parse, files: &[String]) -> Result<Tree, Refused> {
+        let leaf_fsid = stem(p.leaf);
+        let rompuuid = p.rompuuid.unwrap_or(&leaf_fsid).to_string();
         let g = self.g.as_ref().expect("taken");
         let sid = Value::Str(rompuuid.clone());
         let mut heads = || -> Result<Option<i64>, Refused> {

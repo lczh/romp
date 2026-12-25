@@ -31,6 +31,8 @@ how = %r
 with open(%r, "a") as log:
     for line in sys.stdin:
         m = json.loads(line)
+        if "shared" in m:                                # what the questions after it share: no answer
+            continue
         log.write(line); log.flush()
         if how == "die":
             sys.exit(3)
@@ -693,13 +695,13 @@ class MessagesNotYetOnDisk(_Shadowed):
                 lambda: dict(say("assistant", text, model="m", stop_reason=None), uuid=r.choice(disk or [u]))))())
         return out
 
-    def rounds(self, seed, n):
+    def rounds(self, seed, n, word="on", each=None):
         r, tails, be = random.Random(seed), {}, km._UNOWNED
         for p in (mock.patch.object(be, "live_atoms", lambda sid: tails.get(sid, []), create=True), mock.patch.object(be, "prune_live", lambda *a, **k: None, create=True),
                   mock.patch.dict(os.environ, {"ROMP_READ_BIN": str(REAL)})):
             p.start(); self.addCleanup(p.stop)
         bodies = {sid: self.tpath[sid].read_text() for sid in fm.SIDS}
-        self.word("on")
+        self.word(word)
         for _ in range(n):
             for sid in fm.SIDS:
                 self.tpath[sid].write_text(bodies[sid])
@@ -713,7 +715,7 @@ class MessagesNotYetOnDisk(_Shadowed):
                 shown = km._merge_live_atoms(km._parse(str(self.tpath[sid]), sid, NOW), sid)["turns"]      # a card whose trail runs through them
                 ids = [g["id"] for x in shown for g in km._segs_seam(x, {})]
                 self._publish_raw(sid, "wire it", trail=r.sample(ids, min(len(ids), r.randrange(1, 4))), blocked=r.random() < .3)
-            self.feed()
+            (each or self.feed)()
             self.assertTrue(until(lambda: self.sh.n["answered"] == self.sh.n["derived"] - self.sh.n["skipped"] - self.sh.n["unsent"]), self.sh.report())
 
     def test_the_part_over_them_is_pythons(self):
@@ -739,6 +741,348 @@ class MessagesNotYetOnDisk(_Shadowed):
             self.rounds(4, 10)
         self.assertGreater(over["left out"], 10)
         self.assertEqual(self.sh.n["tree diff"], over["left out"], self.sh.report())
+
+
+@unittest.skipUnless(REAL.exists(), "scripts/build-rust-ext.sh was not run")
+class PartsServed(MessagesNotYetOnDisk):
+    """STATE/rust-shadow = serve: the feed's parts come from the Rust side, and nothing about the feed can tell."""
+    test_the_part_over_them_is_pythons = test_one_left_out_or_altered_is_caught = None
+
+    def both(self):
+        """One board built with parts served and once more by Python alone, from the same start: the feeds, what the builds leave in
+        the kernel's memory of jump targets, and the parts as kept, with their keys."""
+        clicks, places = dict(km._interrupt_clicked), dict(km._node_anchor_last)
+        got = self.feed(), dict(km._node_anchor_last), {k: v[:2] for k, v in km._feed_memo.items()}
+        km._interrupt_clicked.clear(); km._interrupt_clicked.update(clicks)
+        km._node_anchor_last.clear(); km._node_anchor_last.update(places)
+        with mock.patch.object(self.sh, "serve", lambda *a: None):
+            want = self.feed(), dict(km._node_anchor_last), {k: v[:2] for k, v in km._feed_memo.items()}
+        self.assertEqual(got, want)
+
+    def test_the_board_is_the_one_python_builds(self):
+        self.rounds(6, 60, "serve", self.both)
+        n, why = self.sh.n, self.sh.report()
+        self.assertEqual({k: v for k, v in n.items() if k.endswith(("diff", "refused", "raced")) or k in ("lost", "unsent", "dropped")}, {}, why)
+        self.assertGreater(n["served"], 120, why)
+        self.assertGreater(n["checks"], 5, why)
+        self.assertEqual((self.sh.distrust, n["looked other"]), (False, 0), why)
+
+    def test_a_board_that_changes_a_little_at_a_time_is_the_one_python_builds(self):
+        """What stands is kept over there from one part to the next (the tree, its typed form, the states log, the stores, the names):
+        each kind of file moves on its own here, and the others do not."""
+        r, seen, t = random.Random(8), collections.Counter(), T0 + 60
+        (jd.STATE / "states").mkdir(exist_ok=True); jd.CAPDIR.mkdir(parents=True, exist_ok=True); jd.MESSAGES.parent.mkdir(parents=True, exist_ok=True)
+        with mock.patch.dict(os.environ, {"ROMP_READ_BIN": str(REAL)}), mock.patch.object(rsh, "CHECK", 7):
+            self.word("serve"); self.feed()
+            self.assertTrue(until(lambda: len(self.sh.warm) == 3), self.sh.report())
+            for i in range(150):
+                sid = r.choice(fm.SIDS); t += r.randrange(1, 9)
+                what = r.choice(("prompt", "reply", "state", "store", "caption", "name", "mail", "nothing"))
+                if what in ("prompt", "reply"):
+                    with open(self.tpath[sid], "a") as f:
+                        f.write(json.dumps(fm.uline(t, "step %d" % i, "s%d" % i, "a1") if what == "prompt" else fm.aline(t, "Did %d." % i, "s%d" % i, "a1", r.choice(("end_turn", "tool_use")))) + "\n")
+                elif what == "state":
+                    with open(jd.STATE / "states" / (sid + ".jsonl"), "a") as f:
+                        f.write(json.dumps({"t": t, "state": r.choice(("idle", "working", "retrying", "waiting"))}) + "\n")
+                elif what == "store":
+                    ids = [g["id"] for x in km._parse(str(self.tpath[sid]), sid, NOW)["turns"] for g in km._segs_seam(x, {})]
+                    self._publish_raw(sid, "goal %d" % i, trail=r.sample(ids, min(2, len(ids))), blocked=r.random() < .4)
+                elif what == "caption":
+                    ids = [g["id"] for x in km._parse(str(self.tpath[sid]), sid, NOW)["turns"] for g in km._segs_seam(x, {})]
+                    with open(jd.CAPDIR / (sid + ".jsonl"), "a") as f:
+                        f.write(json.dumps({"id": r.choice(ids), "caption": "does %d" % i}) + "\n")
+                elif what == "name":
+                    (km.NAMES / sid).write_text("%s\t%s\t%s\n" % (r.choice(("web", "api two", "x%d" % i)), self.cdir[sid], "#%06x" % r.randrange(1 << 24)))
+                elif what == "mail":
+                    with open(jd.MESSAGES, "a") as f:
+                        f.write(json.dumps({"id": "m%d" % i, "from_id": sid, "to_id": r.choice(fm.SIDS), "from": "a", "to": "b", "t": t, "kind": r.choice(("question", "coordinate"))}) + "\n")
+                before = self.sh.n["served"]
+                self.both()
+                seen[what, self.sh.n["served"] > before] += 1
+                self.assertTrue(until(lambda: self.sh.q.empty() and not self.sh.busy))
+        why = self.sh.report()
+        self.assertEqual({k: v for k, v in self.sh.n.items() if k.endswith(("diff", "refused", "late")) or k in ("lost", "unsent", "dropped")}, {}, why)
+        self.assertFalse(self.sh.distrust, why)
+        for what in ("prompt", "reply", "state", "store", "caption", "name", "mail", "nothing"):
+            self.assertGreater(seen[what, True], 5, (seen, why))
+
+    def test_a_part_served_is_kept_as_pythons_is(self):
+        with mock.patch.dict(os.environ, {"ROMP_READ_BIN": str(REAL)}):
+            self.word("serve"); self.feed()
+            self.assertTrue(until(lambda: len(self.sh.warm) == 3), self.sh.report())
+            self.feed()
+            self.assertEqual(self.sh.n["served"], 3, self.sh.report())
+            d, _ = self._delta(self._build)
+            self.assertEqual((d["derived"], d["hit"]), (0, 3), "an unchanged board is not made again: %r" % d)
+
+    def test_on_and_serve_are_two_processes_and_only_the_one_that_serves_runs_at_the_usual_priority(self):
+        ran, real = [], subprocess.Popen
+        with mock.patch.dict(os.environ, {"ROMP_READ_BIN": str(REAL)}), mock.patch.object(rsh.subprocess, "Popen", side_effect=lambda argv, **k: ran.append(argv) or real(argv, **k)):
+            for w in ("on", "serve", "on"):
+                self.word(w); self.feed()
+                self.assertTrue(until(lambda: len(self.sh.warm) == 3), (w, self.sh.report()))
+                self.assertEqual(self.sh.report()["mode"], w)
+        self.assertEqual([len(a) for a in ran], [4, 1, 4], ran)
+        self.assertEqual(self.sh.n["served"], 0)
+
+    def test_what_was_read_of_the_agents_folder_is_written_into_the_part_as_python_writes_it(self):
+        for sid in fm.SIDS[:2]:
+            d = self.tpath[sid].with_suffix("") / "subagents"; d.mkdir(parents=True)
+            (d / "agent-a1.meta.json").write_text(json.dumps({"toolUseId": "k1", "agentType": "Explore"}))
+            (d / "agent-a1.jsonl").write_text(json.dumps({"type": "assistant", "message": {"content": [{"type": "tool_use", "id": "k2", "name": "Bash", "input": {"run_in_background": True}}]}}) + "\n")
+        tasks = [{"toolUseId": "k1", "taskId": None, "desc": "look around", "type": "local_agent"}, {"toolUseId": "k2", "taskId": "b1", "desc": "build"}]
+        self.live[fm.SIDS[0]] = dict(self._row(), subagents=[{"agentId": "a1", "type": "Explore", "since": NOW - 50}], bgTasks=tasks[1:])
+        self.live[fm.SIDS[1]] = dict(self._row(), bgTasks=tasks)
+        with mock.patch.dict(os.environ, {"ROMP_READ_BIN": str(REAL)}), mock.patch.object(km, "_live_map", lambda: self.live):
+            self.word("serve"); self.feed()
+            self.assertTrue(until(lambda: len(self.sh.warm) == 3), self.sh.report())
+            self.feed(); got = {k: v[1] for k, v in km._feed_memo.items()}
+            self.assertEqual(self.sh.n["served"], 3, self.sh.report())
+            with mock.patch.object(self.sh, "serve", lambda *a: None):
+                self.feed()
+            self.assertEqual(got, {k: v[1] for k, v in km._feed_memo.items()})
+        reads = [json.loads(got[sid])["reads"]["subagents"] for sid in fm.SIDS[:2]]
+        self.assertEqual({a for x in reads for _, a in x["agents"]}, {"a1"}, reads)
+        self.assertIn(1, [len(x["trees"]) for x in reads], reads)
+
+    def test_the_first_difference_ends_the_serving_until_the_word_is_written_again(self):
+        with mock.patch.dict(os.environ, {"ROMP_READ_BIN": str(REAL)}), mock.patch.object(rsh, "CHECK", 1):     # every part is made by both
+            self.word("serve"); self.feed()
+            self.assertTrue(until(lambda: len(self.sh.warm) == 3), self.sh.report())
+            real = self.sh.message
+
+            def lie(*a):
+                m = real(*a)
+                m["case"]["snapshot"]["alive"][0]["name"] = "renamed"
+                return m
+            with mock.patch.object(self.sh, "message", side_effect=lie):
+                good = self.feed()
+            self.assertTrue(until(lambda: self.sh.distrust), self.sh.report())
+            with mock.patch.object(rsh, "CHECK", 10 ** 9), mock.patch.object(self.sh, "message", side_effect=lie):
+                self.assertEqual(self.feed(), good)
+                self.assertEqual(self.sh.n["served"], 0, self.sh.report())
+            self.assertIn("a difference was found", self.sh.report()["why"])
+            self.assertNotIn("renamed", (jd.STATE / rsh.LOG).read_text())
+            time.sleep(0.01); self.word("serve ")
+            with mock.patch.object(rsh, "CHECK", 10 ** 9):
+                self.assertTrue(until(lambda: self.sh.q.empty() and not self.sh.busy)); self.feed()
+            self.assertEqual((self.sh.distrust, self.sh.n["served"]), (False, 3), self.sh.report())
+
+
+@unittest.skipUnless(REAL.exists(), "scripts/build-rust-ext.sh was not run")
+class NeverAnotherPart(_Shadowed):
+    """What an independent review of the serving found (2026-12-24): each showed a wrong part, or stopped the serving for no reason."""
+
+    def setUp(self):
+        super().setUp()
+        for q in (mock.patch.dict(os.environ, {"ROMP_READ_BIN": str(REAL)}), mock.patch.object(rsh, "CHECK", 10 ** 9), mock.patch.object(rsh, "SERVE_S", 5.0)):
+            q.start(); self.addCleanup(q.stop)
+        self.word("serve"); self.feed()
+        self.assertTrue(until(lambda: len(self.sh.warm) == 3), self.sh.report())
+
+    def quiet(self):
+        self.assertTrue(until(lambda: self.sh.q.empty() and not self.sh.busy), self.sh.report())
+
+    def same(self, got=None):
+        """The board as it is served, or `got`, is Python's."""
+        got = got if got is not None else self.feed()
+        self.quiet()
+        with mock.patch.object(self.sh, "serve", lambda *a: None):
+            want = self.feed()
+        self.quiet()
+        self.assertEqual(got, want)
+        return {c["itemId"]: c for c in json.loads(got)["asks"]}
+
+    def test_a_shared_line_it_cannot_read_moves_no_answer_to_another_session(self):
+        self.live[fm.SIDS[0]] = dict(self._row(), bgTasks=[{"toolUseId": "k1", "taskId": "b1", "desc": "run \ud83d", "type": "shell", "since": NOW - 5}])
+        for w in ("serve", "on"):
+            self.word(w); self.sh.enabled(); self.sh.warm.update(fm.SIDS); self.sh.n.clear()
+            for _ in range(2):
+                self.feed(); self.quiet()
+                self.assertEqual({k: json.loads(v[1])["asks"][0]["name"] for k, v in km._feed_memo.items()}, fm.NAME_OF)
+            self.assertEqual((self.sh.n["entry diff"], self.sh.n["tree diff"], self.sh.n["served"], self.sh.n["lost"]), (0, 0, 0, 0), self.sh.report())
+        self.assertTrue(any("shared facts" in x for x in self.sh.reasons), self.sh.report())
+
+    def test_an_answer_to_another_question_ends_the_process_and_is_not_used(self):
+        real = json.loads
+        with mock.patch.object(rsh.json, "loads", side_effect=lambda x, *a, **k: (lambda v: dict(v, id=v["id"] - 1) if isinstance(v, dict) and "helpers" in v else v)(real(x, *a, **k))):
+            got = self.feed(); self.quiet()
+        self.assertEqual((self.sh.n["served"], self.sh.n["lost"] > 0), (0, True), self.sh.report())
+        self.same(got)
+
+    def test_the_store_of_a_judge_pass_under_way_is_the_one_shown(self):
+        api = fm.SIDS[1]
+        with km._goals_snap_lock:
+            km._goals_snap[0], km._goals_snap_at[0] = {s: json.loads((jd.GOALDIR / (s + ".json")).read_text()) for s in fm.SIDS}, time.time()
+        self.addCleanup(km._goals_snap.__setitem__, 0, None)
+        self._complete(api); time.sleep(.02)                 # what the pass wrote so far
+        self.assertEqual(self.same()[api + ":g1"]["column"], "working")
+        self.assertFalse(self.sh.distrust, self.sh.report())
+        # as a pass leaves it: each snapshot under its file's version, which the others' files still have
+        keys = {s: (jd._store_identity(s)[1], 0) for s in fm.SIDS}
+        was = km._goals_snap_key[0]; self.addCleanup(km._goals_snap_key.__setitem__, 0, was)
+        km._goals_snap_key[0] = dict(keys, **{api: ("an older version", 0)}); self.sh.n.clear()
+        self.assertEqual(self.same()[api + ":g1"]["column"], "working")
+        self.assertEqual(self.sh.n["served"], 2, "all but the one the pass has written: %r" % self.sh.report())
+
+    def test_the_cards_a_pending_rewind_hides_stay_hidden(self):
+        api = fm.SIDS[1]
+        s = jd.load_goals(api)
+        jd.apply_plan(s, "s2", T0 + 100, [{"do": "mint", "why": "x", "text": "a second goal after the cut"}], [])
+        jd.rollup_status(s, session_closed=False); jd.save_goals(api, s)
+        km._rewind_hold_set(api, T0 + 50, ""); self.addCleanup(km._rewind_hold_clear, api)
+        time.sleep(.02)
+        self.assertNotIn(api + ":g2", self.same())
+
+    def test_the_question_a_session_asks_is_on_its_card(self):
+        api = fm.SIDS[1]
+        f = jd.GOALDIR / (api + ".json"); st = json.loads(f.read_text()); st["nodes"], st["status"] = {}, {}; st.pop("lastNode", None); f.write_text(json.dumps(st))
+        self.tpath[api].write_text(json.dumps(dict(fm.uline(T0, "<system-reminder>x</system-reminder>", "u9"), isMeta=True, promptSource="system")) + "\n"
+                                   + json.dumps(fm.aline(T0 + 40, "On it.", "a9", "u9", "tool_use")) + "\n")
+        self.live[api] = dict(self._row(), state="picker")
+        with mock.patch.object(type(km.Sessions.backend_for(api)), "current_ask", lambda _, sid: {"question": "Which database?", "header": "DB"} if sid == api else None):
+            time.sleep(.02)
+            got = self.feed(); self.assertEqual(self.sh.n["served"], 3, self.sh.report())
+            self.assertEqual(self.same(got)["blocked:" + api]["text"], "Which database?")
+
+    def between(self, change):
+        """A build in which `change` comes from another thread after the session is begun and before its key is taken; then the next."""
+        real, api = km._feed_session_key, fm.SIDS[1]
+        for sid in fm.SIDS:
+            km._parse(str(self.tpath[sid]), sid, NOW)
+
+        def key(s, *a):
+            if s["sid"] == api:
+                change()
+            return real(s, *a)
+        fm._reset_memo()
+        with mock.patch.object(km, "_feed_session_key", key):
+            self._build()
+        self.same(fm._dump(self._build()))
+
+    def test_a_click_that_lands_before_the_key_is_in_the_part(self):
+        api = fm.SIDS[1]
+        self.live[api] = dict(self._row(), state="working", interrupting=True, snapT=NOW + 10)
+        with open(self.tpath[api], "a") as f:
+            f.write(json.dumps(fm.uline(T0 + 90, "go on", "u5", "a1")) + "\n")
+        self.addCleanup(km._interrupt_clicked.pop, api, None); time.sleep(.02)
+        self.between(lambda: km._interrupt_clicked.__setitem__(api, NOW - 1))
+
+    def test_a_jump_target_found_before_the_key_is_in_the_part(self):
+        gid = fm.SIDS[1] + ":g1"
+        km._node_anchor_last.pop(gid, None); self.addCleanup(km._node_anchor_last.pop, gid, None)
+        self.between(lambda: km._node_anchor_last.setdefault(gid, ("p", "w")))
+
+    def test_a_card_named_after_an_error_of_the_port_is_a_card(self):
+        self._publish_raw(fm.SIDS[1], "handle the NotRecorded error"); time.sleep(.02)
+        got = self.feed()
+        self.assertEqual(self.sh.n["served"], 3, self.sh.report())
+        self.same(got)
+
+    def test_a_rename_since_the_cycles_snapshot_is_no_difference(self):
+        km._live_scope.names = km._names_snapshot(); self.addCleanup(setattr, km._live_scope, "names", None)
+        time.sleep(.02); (km.NAMES / fm.SIDS[1]).write_text("api\t%s\t#112233\n" % self.cdir[fm.SIDS[1]]); time.sleep(.02)
+        with mock.patch.object(rsh, "CHECK", 1):
+            self.feed(); self.quiet()
+        self.assertEqual((self.sh.distrust, self.sh.n["entry raced"] > 0), (False, True), self.sh.report())
+
+    def test_what_was_served_before_a_difference_is_made_again(self):
+        self.feed(); self.assertEqual(self.sh.n["served"], 3, self.sh.report())
+        self.sh.doubt(fm.SIDS[0], {"why": "a test"})
+        d, _ = self._delta(self._build)
+        self.assertEqual((d["derived"], self.sh.n["served"]), (3, 3), d)
+        self.quiet(); self.sh.given.add(fm.SIDS[0])          # one kept in the very build that found it
+        self._build(); d, _ = self._delta(self._build)
+        self.assertEqual(d["derived"], 1, d)
+
+
+class ServingWhenThingsGoWrong(_Shadowed):
+    """The other side played by a script: right about every part it is shown, and asked for one it does as told."""
+    ACTS = '''#!%s
+import json, sys, time
+for line in sys.stdin:
+    m = json.loads(line)
+    if "shared" in m:
+        continue
+    a = {"id": m["id"], "tree": "same", "entry": "same", "why": "", "ms": [0, 0], "held": 0}
+    say = json.load(open(%r))
+    if "waited" in m:
+        time.sleep(say.pop("sleep", 0)); a.update(say)
+    if a.get("exit"):
+        sys.exit(3)
+    part = a.pop("part", None)
+    if part:
+        p = json.loads(part)
+        a["head"] = {k: p[k] for k in ("reads", "peers", "faults") if k in p}
+    print(json.dumps(a), *([part] if part else []), sep="\\n", flush=True)
+'''
+
+    def setUp(self):
+        super().setUp()
+        d = Path(self.td.name)
+        self.say, p = d / "say.json", d / "acts"
+        p.write_text(self.ACTS % (sys.executable, str(self.say))); p.chmod(0o755)
+        self.told({})
+        q = mock.patch.dict(os.environ, {"ROMP_READ_BIN": str(p)}); q.start(); self.addCleanup(q.stop)
+        real = self.sh.message
+        q = mock.patch.object(self.sh, "message", side_effect=lambda rec, s, ctx, entry: self.marked(real(rec, s, ctx, entry), entry)); q.start(); self.addCleanup(q.stop)
+        self.python = self.feed()
+        self.word("serve"); self.feed()
+        self.assertTrue(until(lambda: len(self.sh.warm) == 3), self.sh.report())
+
+    @staticmethod
+    def marked(m, entry):
+        return dict(m, waited=1) if entry == {} else m
+
+    def told(self, what):
+        self.say.write_text(json.dumps(what))
+
+    def test_a_part_that_does_not_come_in_time_is_pythons(self):
+        self.told({"sleep": 1.0, "entry": "given", "part": "{}"})
+        with mock.patch.object(rsh, "SERVE_S", 0.05):
+            self.assertEqual(self.feed(), self.python)
+        n = self.sh.n
+        self.assertEqual((n["serve late"], n["served"], n["serve busy"]), (1, 0, 2), "one waits, the others do not queue behind it: %r" % self.sh.report())
+        self.assertEqual(len(self.sh.warm), 2)
+
+    def test_a_refusal_a_part_of_nothing_and_a_dead_process_are_pythons(self):
+        for what, count in (({"entry": "refused", "why": "no words"}, "serve refused"), ({"entry": "given"}, "serve refused"), ({"exit": 1}, "lost")):
+            self.told(what); self.sh.n.clear()
+            self.assertTrue(until(lambda: not self.sh.busy and self.sh.q.empty()))
+            self.sh.warm.update(fm.SIDS)
+            self.assertEqual(self.feed(), self.python, what)
+            self.assertEqual(self.sh.n["served"], 0); self.assertGreater(self.sh.n[count], 0, (what, self.sh.report()))
+
+    def test_a_refused_login_is_marked_by_python(self):
+        part = json.dumps(json.loads(km._feed_memo[fm.SIDS[0]][1]))
+        self.told({"entry": "given", "part": part, "refusedLogin": True, "anchors": {}, "looked": {"folder": False, "agents": []}})
+        for sid in fm.SIDS:
+            self.live[sid] = dict(self._row(), authLogin="L1", authLoginLive="L1", authLabel="work")
+        self.feed()
+        self.assertEqual((self.sh.n["serve left"] > 0, self.sh.n["served"]), (True, 0), self.sh.report())
+        for sid in fm.SIDS:
+            self.live[sid] = self._row()
+        self.assertTrue(until(lambda: not self.sh.busy and self.sh.q.empty()))
+        self.feed()
+        self.assertGreater(self.sh.n["served"], 0, "a refusal of no stored login has nothing to mark: %r" % self.sh.report())
+
+    def test_the_agents_files_that_side_read_are_what_the_part_is_kept_under(self):
+        sid = fm.SIDS[0]
+        root = str(km._subagents_dir(str(self.tpath[sid])))
+        part = json.loads(km._feed_memo[sid][1]); part.setdefault("reads", {})["subagents"] = {"trees": [root], "agents": [[str(self.tpath[sid]), "a1"]]}
+        self.told({"entry": "given", "part": json.dumps(part), "anchors": {"n1": ["p", "w"]}, "looked": {"folder": True, "agents": ["a1"]}})
+        self.sh.warm = {sid}
+        at, path = km._FEED_MEMO_LABELS.index("subagents"), str(self.tpath[sid])
+        self.addCleanup(km._node_anchor_last.pop, "n1", None)
+        self.feed()
+        self.assertEqual(km._node_anchor_last["n1"], ("p", "w"))
+        self.assertEqual(km._feed_memo[sid][0][at], (((root, rsh.UNSETTLED),), (((path, "a1"), rsh.UNSETTLED),)), "read before their identities were taken")
+        self.assertEqual(json.loads(km._feed_memo[sid][1])["reads"]["subagents"], {"trees": [root], "agents": [[path, "a1"]]})
+        d, _ = self._delta(self._build)
+        self.assertEqual(d["miss_by"].get("subagents"), 1, "so the next build makes it once more: %r" % d)
+        d, _ = self._delta(self._build)
+        self.assertNotIn("subagents", d["miss_by"], "and from then on it stands")
+        self.assertEqual(self.sh.n["served"], 2, self.sh.report())
 
 
 class Reasons(unittest.TestCase):

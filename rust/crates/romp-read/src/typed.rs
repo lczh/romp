@@ -19,6 +19,8 @@ struct Held {
 pub struct Typed {
     tree: t::Tree,
     held: Vec<Held>,
+    /// The tree this is of, while the parser stands by it.
+    of: Option<Rc<Tree>>,
 }
 
 /// Drop what a record does not type, and the places it had.
@@ -60,8 +62,18 @@ impl Typed {
         self.tree.turns.is_some().then_some(&self.tree).ok_or_else(|| "no tree".into())
     }
 
+    /// The same, at no cost where it is the very tree of the last time.
+    pub fn follow(&mut self, now: &Rc<Tree>) -> Result<&t::Tree, String> {
+        if !self.of.as_ref().is_some_and(|t| Rc::ptr_eq(t, now)) {
+            self.bring(now)?;
+            self.of = Some(now.clone());
+        }
+        Ok(&self.tree)
+    }
+
     /// The tree as it is now.
     pub fn bring(&mut self, now: &Tree) -> Result<&t::Tree, String> {
+        self.of = None;
         let out = self.update(now);
         if out.is_err() {
             *self = Typed::default();

@@ -4,7 +4,11 @@ files it was derived from and the inputs that process does not read itself yet. 
 says whether the two are the same. Nothing it answers is served: it is counted on /perf (memos.rustShadow), and a difference is
 written to STATE/rust-shadow.jsonl by its place, never by its text.
 
-Off (no file, or anything but `on`) nothing here runs but one stat a second. On, the feed's thread pays for the recording and one
+With the word `serve` the parts themselves come from that process (Shadow.serve). Python makes a part whenever the process has not
+yet made this session's right once, says no, or takes longer than SERVE_S; and one part in CHECK all the same, to hold the two
+together: the first difference ends the serving until the setting is written again.
+
+Off (no file, or another word) nothing here runs but one stat a second. On, the feed's thread pays for the recording and one
 JSON dump per derived part; the process runs at the lowest priority, one part at a time, behind a short queue that drops the oldest."""
 import collections
 import json
@@ -22,6 +26,9 @@ LOG_MAX = 1 << 20
 QUEUE = 32
 ANSWER_S = 60.0
 SINCE_S = 5.0
+SERVE_S = 0.25
+CHECK = 16
+UNSETTLED = ("unsettled",)          # in a key, for a file read before its identity was taken: it matches nothing, so the next build derives again
 # the kernel's helpers whose answers the port reads from the snapshot: name -> (its key there, where its session id stands:
 # an argument's index, "path" for a transcript path, "row" for a session row). tools/rust-spike/dump_world.py has the same table.
 RECORDED = {"_closer_pending": ("closerPending", 0), "_interrupting": ("interrupting", 0), "_session_retrying": ("sessionRetrying", 0),
@@ -38,6 +45,13 @@ def _plain(o):
     return str(o)
 
 
+class _Wait:
+    """A question whose answer the feed's thread waits for."""
+
+    def __init__(self):
+        self.done, self.answer = threading.Event(), None
+
+
 class Shadow:
     def __init__(self, km):
         self.km, self.jd, self.em = km, km.jd, km.em
@@ -52,6 +66,14 @@ class Shadow:
         self.ms = [0.0, 0.0]
         self.held = 0
         self.seq = 0
+        self.mode = ""                                      # the setting's word while it holds
+        self.shared = (None, "")                            # a build's context, and the line of what its questions share
+        self.warm = set()                                   # the sessions this process has made right once
+        self.distrust = False                               # a difference was found: no more is served
+        self.given = set()                                  # the sessions whose kept part may be a served one
+        self.busy = False
+        self.turn = 0
+        self.waited = [0, 0.0, 0.0]                         # the parts served, the time waited for them, the longest
         self.ask = True                                     # hand over only what this process's memory has, and compare the part that
         #                                                     comes back; False hands over every input too, to find where they part
     # ── the setting ──
@@ -75,17 +97,21 @@ class Shadow:
         if key != self.key:
             self.key = key
             try:
-                want = key is not None and p.read_text().strip().lower() == "on"
+                word = p.read_text().strip().lower() if key is not None else ""
             except (OSError, ValueError):
-                want = False
+                word = ""
+            want = word in ("on", "serve")
             if want and not self.binary().exists():
                 self.why = "no romp-read: scripts/build-rust-ext.sh builds it"
                 want = False
             elif want:
                 self.why = ""
-            self.stopped = False
-            if want != self.on:
-                self.install() if want else self.uninstall()
+            self.stopped = self.distrust = False
+            if self.on and (not want or word != self.mode):
+                self.uninstall()                            # another word is another process: one that serves runs at the usual priority
+            self.mode = word if want else ""
+            if want and not self.on:
+                self.install()
         return self.on
 
     def install(self):
@@ -132,7 +158,8 @@ class Shadow:
                 return r
             return call
         patch(km, "_captions", caps)
-        self.on, self.q = True, queue.Queue(QUEUE)
+        self.on, self.busy, self.q = True, False, queue.Queue(QUEUE)
+        self.warm.clear()
         threading.Thread(target=self.loop, args=(self.q,), daemon=True, name="rust-shadow").start()
 
     def uninstall(self):
@@ -151,18 +178,87 @@ class Shadow:
         self.tl.rec = Record(s) if self.enabled() else None
         if self.tl.rec is not None:                          # before the key asks: _interrupting forgets a click it finds settled
             self.tl.rec.clicked = self.km._interrupt_clicked.get(self.tl.rec.sid)
-            self.tl.rec.anchors = dict(self.km._node_anchor_last)            # and the derivation adds to it
 
     def body(self):
         """The key is taken and a derivation follows: from here the stores read are the body's."""
         rec = getattr(self.tl, "rec", None)
         if rec is not None:
             rec.body = True
+            rec.anchors = dict(self.km._node_anchor_last)    # as the derivation finds it: it adds to it
 
     def end(self):
-        self.tl.rec = None
+        self.tl.rec, self.shared = None, (None, self.shared[1])
+        if self.distrust:
+            self.recall()                                   # one kept while the difference was being found
 
-    def offer(self, s, ctx, entry):
+    def serve(self, s, ctx, key):
+        """The part made by the Rust side, or None for Python to make it: what the kernel reads of it (its `reads`, `peers`, `faults`),
+        what was read of the subagents folders (the record _feed_sub_reads would have kept), and its text as it is kept. `key` is the
+        part's key, taken before anything here is read."""
+        rec, km = getattr(self.tl, "rec", None), self.km
+        if rec is None or self.mode != "serve" or self.distrust or rec.sid not in self.warm:
+            return None
+        self.turn += 1
+        if self.turn % CHECK == 0:
+            self.n["checks"] += 1
+            return None
+        if self.busy or not self.q.empty():
+            self.n["serve busy"] += 1
+            return None
+        t0 = time.monotonic()
+        try:
+            msg = self.message(rec, s, ctx, {})
+            if isinstance(msg, str):
+                return None                                 # Python makes it, and the offer that follows counts why
+            for k in ("want", "moved"):
+                msg.pop(k)
+            self.seq += 1
+            msg.update(id=self.seq, want=None, ask=True, serve=True, turns=msg["turns"][-2:], turnCount=len(msg["turns"]))
+            box = _Wait()
+            self.q.put_nowait((self.seq, rec.sid, self.share(ctx), json.dumps(msg, default=_plain), box))
+        except Exception as e:                              # noqa: BLE001 - counted, never the feed's problem
+            self.reasons["unserved: %s" % type(e).__name__] += 1
+            return None
+        if not box.done.wait(SERVE_S):
+            self.n["serve late"] += 1
+            self.warm.discard(rec.sid)                      # until it has caught up
+            return None
+        a = box.answer or {}
+        if a.get("tree") == "diff":
+            self.doubt(rec.sid, a)
+        part = a.get("part") if a.get("entry") == "given" and a.get("tree") == "same" else None
+        # a refused login is marked by Python's derivation (_login_refusal_label): the one thing it writes
+        if part is None or (a.get("refusedLogin") and km._login_refusal_label(ctx["live_map"].get(rec.sid), {"authErr": True})):
+            self.n["serve %s" % ("refused" if part is None else "left")] += 1
+            if a.get("why"):
+                self.reasons["unserved: " + generic(str(a["why"]))] += 1
+            return None
+        self.tl.rec = None
+        km._node_anchor_last.update({i: tuple(v) for i, v in (a.get("anchors") or {}).items()})
+        took = time.monotonic() - t0
+        self.waited = [self.waited[0] + 1, self.waited[1] + took, max(self.waited[2], took)]
+        self.n["served"] += 1
+        self.given.add(rec.sid)
+        # as identities the ones the key already took, for what the last derivation had read too
+        trees, agents = map(dict, key[km._FEED_MEMO_LABELS.index("subagents")] or ((), ()))
+        looked, path = a.get("looked") or {}, str(s.get("path") or "")
+        root = str(km._subagents_dir(path))
+        return a["head"], {"trees": {root: trees.get(root, UNSETTLED)} if looked.get("folder") else {},
+                      "agents": {(path, x): agents.get((path, x), UNSETTLED) for x in looked.get("agents") or ()}, "bg": {}}, part
+
+    def doubt(self, sid, a):
+        """The two sides differ: write it down, serve no more, and let go of what was served, for Python to make again."""
+        self.log(sid, {**{k: a[k] for k in ("tree", "inputs", "entry") if k in a}, **{k: v for k, v in (a.get("helpers") or {}).items() if v != "same"}},
+                 str(a.get("why") or ""))
+        if self.mode == "serve" and not self.distrust:
+            self.distrust, self.why = True, "a difference was found: Python makes every part until the setting is written again"
+            self.recall()
+
+    def recall(self):
+        while self.given:
+            self.km._feed_memo_drop(self.given.pop())
+
+    def offer(self, s, ctx, entry, sub_reads=None):
         rec = getattr(self.tl, "rec", None)
         if rec is None:
             return
@@ -180,19 +276,35 @@ class Shadow:
             return
         self.seq += 1
         msg["id"] = self.seq
-        want = (msg["want"], json.loads(json.dumps(msg.pop("moved"))))
+        shared = self.share(ctx)
+        looked = {"folder": bool(sub_reads["trees"]), "agents": sorted({x for _, x in sub_reads["agents"]})} if sub_reads is not None else None
+        want = (msg["want"], json.loads(json.dumps(msg.pop("moved"))), looked)
         if self.ask:
             msg["want"], msg["ask"] = None, True
         line = json.dumps(msg, default=_plain)
         while True:
             try:
-                return self.q.put_nowait((self.seq, rec.sid, line, want))
+                return self.q.put_nowait((self.seq, rec.sid, shared, line, want))
             except queue.Full:
                 try:
                     self.q.get_nowait()
                     self.n["dropped"] += 1
                 except queue.Empty:
                     pass
+
+    def share(self, ctx):
+        """The line that brings what a build's questions share, made once per build; the same string while it says the same."""
+        if self.shared[0] is not ctx:
+            dbg = ctx["dbg_rows"]
+            line = json.dumps({"shared": {
+                "liveMap": {k: v for k, v in ctx["live_map"].items() if v is not None},
+                "board": {"cleared": sorted(ctx["cleared"] or ()), "jactive": sorted(x for x in ctx["jactive"] or () if x), "jauth": ctx["jauth_map"],
+                          "wmap": ctx["wmap"], "stalls": ctx["stalls"], "nudgeRecords": ctx.get("nudge_records"), "nudgeTimes": ctx.get("nudge_times"),
+                          "debug": dbg is not None, "debugRows": dbg, "notifyCards": {}, "downtime": list(self.km._downtime)}}}, default=_plain)
+            line = self.shared[1] if line == self.shared[1] else line
+            self.shared = (ctx, line)
+            return line                                     # not read back: two threads may build at once
+        return self.shared[1]
 
     def message(self, rec, s, ctx, entry):
         """The line for romp-read, or a word for why this derivation is not one it can be asked."""
@@ -205,6 +317,8 @@ class Shadow:
             return "a faulted derivation"
         sid, ps, path = rec.sid, ctx["ps"], str(s.get("path") or "")
         ent = jd.parse_entry_for_leaf(path) if path else None
+        if self.ask and not ctx["store_as_filed"]:
+            return "a store shown otherwise than its file has it"
         if ps is None or ent is None or len(ent) < 5 or not isinstance(ent[0], (tuple, list)):
             return "no parse"
         merged = ps is not ent[1]                           # live messages merged ahead of the disk: this side has no such tree
@@ -234,15 +348,10 @@ class Shadow:
         for p in (entry.get("peers") or ()) if not self.ask else ():
             if p not in peers and p != sid:
                 peers[p] = {"names": km._names_parts(p), "flags": km._session_flags().get(p), "store": strip(jd.load_goals_shared(p))}
-        dbg = ctx["dbg_rows"]
         if self.ask:
             peers = {}
         snap = {"schema": "romp-spike-snapshot/1", "world": {"now": ctx["now"]},
                 "alive": [{"sid": sid, "name": s["name"], "anchor": s.get("anchor"), "mtime": s.get("mtime"), "tree": "sent apart", "transcript": ""}],
-                "liveMap": {k: v for k, v in ctx["live_map"].items() if v is not None},
-                "board": {"cleared": sorted(ctx["cleared"] or ()), "jactive": sorted(x for x in ctx["jactive"] or () if x), "jauth": ctx["jauth_map"],
-                          "wmap": ctx["wmap"], "stalls": ctx["stalls"], "nudgeRecords": ctx.get("nudge_records"), "nudgeTimes": ctx.get("nudge_times"),
-                          "debug": dbg is not None, "debugRows": dbg, "notifyCards": {}, "downtime": list(km._downtime)},
                 "sessions": {sid: {"leafOk": ctx["leaf_ok"]} if self.ask else
                              {"names": km._names_parts(sid), "flags": km._session_flags().get(sid), "leafOk": ctx["leaf_ok"],
                               "store": strip(ctx["store"]), "captions": rec.captions, "recorded": rec.answers}},
@@ -250,9 +359,10 @@ class Shadow:
         # the files behind the stores, captions, names and flags above, for that side to read too. One changed after this session's
         # derivation began (or in the seconds before, the names being the cycle's own snapshot) may be another version than Python's
         msg["own"] = {"goals": str(jd.GOALDIR), "overrides": str(jd._overrides_dir()), "captions": str(jd.CAPDIR), "names": str(km.NAMES),
-                      "flags": str(jd.STATE / "session-flags.json"), "since": rec.since - (0 if self.ask else SINCE_S)}
+                      "flags": str(jd.STATE / "session-flags.json"), "since": rec.since - (0 if self.ask else SINCE_S),
+                      "sinceNames": rec.since - (0 if getattr(km._live_scope, "names", None) is None else SINCE_S)}
         # what the helpers know that no file says (helpers.rs)
-        msg["mem"] = {"clicked": rec.clicked, "boot": km._STARTED, "closerOn": bool(jd.CLOSER_ON), "keyPresent": bool(km._auth_key_present()),
+        msg["mem"] = {"clicked": rec.clicked, "interrupting": bool(ctx["interrupting"]), "ask": json.loads(ctx["ask"]) if ctx["ask"] else None, "boot": km._STARTED, "closerOn": bool(jd.CLOSER_ON), "keyPresent": bool(km._auth_key_present()),
                       "usage": str(jd.STATE / "usage.json"), "state": str(jd.STATE),
                       "watches": [dict(w) for w in list(km._watches) if str(w.get("sid")) == sid],
                       "prWatches": [dict(w) for w in list(km._pr_watches) if str(w.get("sid")) == sid]}
@@ -265,32 +375,49 @@ class Shadow:
     # ── the process, on its own thread ──
     def spawn(self):
         argv = [str(self.binary())]
-        if os.path.exists("/usr/bin/nice"):
+        if self.mode != "serve" and os.path.exists("/usr/bin/nice"):
             argv = ["/usr/bin/nice", "-n", "19"] + argv
         self.n["spawned"] += 1
         return subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, start_new_session=True)
 
     def loop(self, q):
-        proc, fails = None, 0
+        proc, fails, told = None, 0, None                   # `told`: the shared line this process has
         try:
             while self.q is q:
                 item = q.get()
                 if item is None or self.q is not q:
                     break
-                seq, sid, line, want = item
+                seq, sid, shared, line, want = item
+                if self.q is q:
+                    self.busy = True
                 try:
                     if proc is None or proc.poll() is not None:
-                        proc = self.spawn()
+                        if self.q is not q:
+                            break
+                        self.warm.clear()                   # it knows no session yet
+                        proc, told = self.spawn(), None
                     watch = threading.Timer(ANSWER_S, proc.kill)       # an answer that never comes ends the process, not this thread
                     watch.start()
                     try:
+                        if shared is not told and shared != told:
+                            proc.stdin.write(shared.encode() + b"\n"); told = shared
                         proc.stdin.write(line.encode() + b"\n"); proc.stdin.flush()
                         back = proc.stdout.readline()
+                        a = json.loads(back) if back else None
+                        if a and a.get("head") is not None:           # a part to be served: the next line, as it is kept
+                            a["part"] = proc.stdout.readline().decode().rstrip("\n")
                     finally:
                         watch.cancel()
-                    if not back:
+                    if a is None or a.get("part") == "":
                         raise OSError("the process ended")
-                    self.take(sid, json.loads(back), want)
+                    if a.get("id") not in (seq, None):      # None: a question it could not read
+                        raise ValueError("an answer to another question")
+                    if self.q is not q:
+                        break                               # the setting changed meanwhile: nobody asks any more
+                    if isinstance(want, _Wait):
+                        want.answer = a
+                    else:
+                        self.take(sid, a, want)
                     fails = 0
                 except Exception as e:                      # noqa: BLE001 - counted; the next part starts a fresh process
                     self.n["lost"] += 1
@@ -301,6 +428,11 @@ class Shadow:
                     if fails >= 5:
                         self.why, self.stopped = "stopped after five failures in a row; write the setting again to retry", True
                         break
+                finally:
+                    if self.q is q:
+                        self.busy = False
+                    if isinstance(want, _Wait):
+                        want.done.set()
         finally:
             if proc is not None:
                 proc.kill(); proc.wait()
@@ -308,7 +440,9 @@ class Shadow:
     def take(self, sid, a, want=None):
         self.n["answered"] += 1
         if a.get("entry") == "given":                       # the part itself: held against this kernel's own, to the letter
-            text, moved = want
+            text, moved, looked = want
+            if looked is not None:
+                self.n["looked %s" % ("same" if a.get("looked") == looked else "other")] += 1
             a["entry"] = "same" if a.get("part") == text and a.get("anchors") == moved else "diff"
             if a["entry"] == "diff":
                 place = differ(json.loads(text), json.loads(a["part"]), "$") if a.get("part") != text else "the places remembered"
@@ -321,21 +455,27 @@ class Shadow:
             self.n["%s %s" % (key, verdict)] += 1
         self.ms[0] += (a.get("ms") or [0, 0])[0]; self.ms[1] += (a.get("ms") or [0, 0])[1]
         self.held = a.get("held") or 0
-        if any(v in ("diff", "refused") for v in [*(a[p] for p in parts), *helped.values()]):
-            why = str(a.get("why") or "")
-            self.reasons[generic(why)] += 1
-            p = self.jd.STATE / LOG
-            try:
-                if p.exists() and p.stat().st_size > LOG_MAX:
-                    os.replace(p, str(p) + ".1")
-                with open(p, "a", encoding="utf-8") as f:
-                    f.write(json.dumps({"t": int(time.time()), "sid": sid, **{p: a[p] for p in parts}, **{k: v for k, v in helped.items() if v != "same"},
-                                        "why": why}) + "\n")
-            except OSError:
-                pass
+        if any(a.get(p) == "diff" for p in ("tree", "entry")):
+            self.doubt(sid, a)
+        elif any(v in ("diff", "refused") for v in [*(a[p] for p in parts), *helped.values()]):
+            self.log(sid, {**{p: a[p] for p in parts}, **{k: v for k, v in helped.items() if v != "same"}}, str(a.get("why") or ""))
+        elif a.get("entry") == a.get("tree") == "same":
+            self.warm.add(sid)
+
+    def log(self, sid, verdicts, why):
+        self.reasons[generic(why)] += 1
+        p = self.jd.STATE / LOG
+        try:
+            if p.exists() and p.stat().st_size > LOG_MAX:
+                os.replace(p, str(p) + ".1")
+            with open(p, "a", encoding="utf-8") as f:
+                f.write(json.dumps({"t": int(time.time()), "sid": sid, **verdicts, "why": why}) + "\n")
+        except OSError:
+            pass
 
     def report(self):
-        return {"on": self.on, "why": self.why, "queued": self.q.qsize(), "parseMs": round(self.ms[0], 1), "deriveMs": round(self.ms[1], 1),
+        n, all_s, worst = self.waited
+        return {"on": self.on, "mode": self.mode, "serveMs": [round(all_s / n * 1e3, 1), round(worst * 1e3, 1)] if n else None, "why": self.why, "queued": self.q.qsize(), "parseMs": round(self.ms[0], 1), "deriveMs": round(self.ms[1], 1),
                 "heldBytes": self.held, "counts": dict(self.n), "reasons": dict(self.reasons.most_common(12))}
 
 

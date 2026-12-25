@@ -20,9 +20,9 @@ use std::time::UNIX_EPOCH;
 const PLACEMENTS_V: i64 = 18;
 
 /// A file as last read.
-type Stamp = Option<(i64, i64, u64, u64)>;
+pub type Stamp = Option<(i64, i64, u64, u64)>;
 
-fn stamp(p: &Path) -> Stamp {
+pub fn stamp(p: &Path) -> Stamp {
     std::fs::metadata(p).ok().map(|m| (m.mtime(), m.mtime_nsec(), m.len(), m.ino()))
 }
 
@@ -46,12 +46,15 @@ pub struct Files {
     stores: Cache<Store>,
     captions: Cache<OMap<CaptionRow>>,
     flags: Option<(Stamp, Result<Rc<Value>, String>)>,
+    names: HashMap<String, (Stamp, Value)>,
 }
 
 /// Sessions' readings kept; past it all are let go and read again as asked for.
 const MOST: usize = 256;
 
-fn kept<T: serde::de::DeserializeOwned>(cache: &mut Cache<T>, sid: &str, files: &[PathBuf], read: impl FnOnce() -> Result<Value, String>) -> Result<Both<T>, String> {
+fn kept<T: serde::de::DeserializeOwned>(
+    cache: &mut Cache<T>, sid: &str, files: &[PathBuf], check: impl FnOnce(&T) -> Result<(), String>, read: impl FnOnce() -> Result<Value, String>,
+) -> Result<Both<T>, String> {
     let now: Vec<Stamp> = files.iter().map(|p| stamp(p)).collect(); // before the read: what is read is that or newer
     if let Some((_, got)) = cache.get(sid).filter(|(at, _)| *at == now) {
         return got.clone();
@@ -60,6 +63,7 @@ fn kept<T: serde::de::DeserializeOwned>(cache: &mut Cache<T>, sid: &str, files: 
         let text = dumps(&v);
         romp_views::load::refuse_big_ints(text.as_bytes())?;
         let typed = serde_json::from_slice(text.as_bytes()).map_err(|e| e.to_string())?;
+        check(&typed)?;
         Ok(Both { json: Rc::new(v), typed: Rc::new(typed) })
     });
     if cache.len() >= MOST {
@@ -67,6 +71,12 @@ fn kept<T: serde::de::DeserializeOwned>(cache: &mut Cache<T>, sid: &str, files: 
     }
     cache.insert(sid.to_string(), (now, got.clone()));
     got
+}
+
+/// Whether the port reads this store as Python does: asked once of each version, since a part of a session looks at its peers' too.
+pub fn fit(st: &Store) -> Result<(), String> {
+    romp_views::snapshot::validate_store("store", st)?;
+    romp_views::layer6::validate_store("store", st)
 }
 
 pub struct Own<'a> {
@@ -197,7 +207,7 @@ impl Own<'_> {
 
     pub fn store(&self, files: &mut Files, sid: &str) -> Result<Both<Store>, String> {
         let [p, j] = self.store_files(sid);
-        kept(&mut files.stores, sid, &[p.clone(), j.clone()], || {
+        kept(&mut files.stores, sid, &[p.clone(), j.clone()], fit, || {
             let store = match bytes(&p)? {
                 Some(b) => decode(&b).map_err(|e| e.reason().to_string())?,
                 None => Value::Object(vec![("rompUuid".into(), s(sid)), ("seq".into(), Value::Int(0)), ("nodes".into(), Value::Object(vec![])),
@@ -224,7 +234,7 @@ impl Own<'_> {
 
     pub fn captions(&self, files: &mut Files, sid: &str) -> Result<Both<OMap<CaptionRow>>, String> {
         let p = self.captions_file(sid);
-        kept(&mut files.captions, sid, std::slice::from_ref(&p), || {
+        kept(&mut files.captions, sid, std::slice::from_ref(&p), |_| Ok(()), || {
             let (mut out, mut at): (Vec<(String, Value)>, HashMap<String, usize>) = Default::default();
             let b = bytes(&p)?.unwrap_or_default();
             for l in b.split(|c| *c == b'\n').filter(|l| !l.is_empty()) {
@@ -246,16 +256,25 @@ impl Own<'_> {
         .map_err(|e| format!("captions: {e}"))
     }
 
-    pub fn names(&self, sid: &str) -> Result<Value, String> {
+    pub fn names(&self, files: &mut Files, sid: &str) -> Result<Value, String> {
+        let p = PathBuf::from(self.names).join(sid);
+        let now = stamp(&p);
+        if let Some((at, v)) = files.names.get(sid)
+            && *at == now
+        {
+            return Ok(v.clone());
+        }
         let read = || -> Result<Value, String> {
-            let Some(b) = bytes(&PathBuf::from(self.names).join(sid))? else { return Ok(Value::Null) };
+            let Some(b) = bytes(&p)? else { return Ok(Value::Null) };
             let t = String::from_utf8(b).map_err(|_| "not UTF-8".to_string())?;
             if t.contains('\r') {
                 return Err("another line break".into());
             }
             Ok(Value::Array(t.trim_end_matches('\n').split('\t').map(s).collect()))
         };
-        read().map_err(|e| format!("names: {e}"))
+        let v = read().map_err(|e| format!("names: {e}"))?;
+        files.names.insert(sid.to_string(), (now, v.clone()));
+        Ok(v)
     }
 
     pub fn flags(&self, files: &mut Files, sid: &str) -> Result<Value, String> {
