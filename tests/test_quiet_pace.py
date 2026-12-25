@@ -29,7 +29,8 @@ class Base(unittest.TestCase):
         self.reset(); self.addCleanup(self.reset)
 
     def reset(self):
-        km._QUIET.update(streak=0, touched=0.0, resting=False, key=(), pace=0.0, rests=0)
+        km._QUIET.update(streak=0, touched=0.0, resting=False, key=(), pace=0.0, rests=0, paced=0)
+        km._PACE_DUE[0] = 0.0
         km._pusher_wake.clear()
 
     def set(self, word):
@@ -152,6 +153,55 @@ class TheRests(Base):
         self.assertLess(self.ends_after(km._jobs_rest, km._LOOPS_STOP.set, at=0.6), 0.9)
 
 
+class AHeldBackView(Base):
+    """The feed and the timeline are built again only a while after their last build (_rebuild_floor). A change that came sooner waits, and no
+    event says when it may be shown (2026-12-25: it waited for the pusher's next look, half a second on)."""
+    def setUp(self):
+        super().setUp()
+        now = time.time()
+        for name, slot in (("_built_feed", [("old",), {"cards": []}, now, now - 0.01]), ("_built_timeline", [("old",), {"lanes": []}, now, now - 0.01])):
+            p = mock.patch.object(km, name, slot); p.start(); self.addCleanup(p.stop)
+        p = mock.patch.object(km, "_dirty_since", lambda t: False); p.start(); self.addCleanup(p.stop)
+
+    def rest(self):
+        t = time.monotonic()
+        self.assertFalse(km._pusher_rest())
+        return time.monotonic() - t
+
+    def test_the_pusher_is_back_when_it_may_be_built(self):
+        for ask in (lambda sig: km._feed_servable(sig, False), km._timeline_cache_fresh):
+            with mock.patch.object(km, "REBUILD_MIN_S", 0.2), mock.patch.object(km, "LOOP_REST_S", 1.0):
+                for slot in (km._built_feed, km._built_timeline):
+                    slot[2] = time.time(); slot[3] = slot[2] - 0.001
+                self.assertTrue(ask(("new",)), "served as it was built, for now")
+                self.assertLess(self.rest(), 0.4)
+                self.assertFalse(ask(("new",)), "and now it is built")
+                self.assertEqual(km._PACE_DUE[0], 0.0)
+        self.assertEqual(km._QUIET["paced"], 2)
+
+    def test_what_holds_nothing_back_leaves_the_rest_as_it_is(self):
+        with mock.patch.object(km, "LOOP_REST_S", 0.3):
+            self.assertTrue(km._feed_servable(("old",), False)); self.assertTrue(km._timeline_cache_fresh(("old",)))   # nothing moved
+            self.assertTrue(km._feed_servable(("new",), True))                                                         # a connect takes what there is
+            self.assertEqual(km._PACE_DUE[0], 0.0)
+            self.assertGreaterEqual(self.rest(), 0.29)
+            km._PACE_DUE[0] = time.time() + 5                                                                          # later than the next look
+            self.assertLess(self.rest(), 0.5)
+        self.assertEqual(km._QUIET["paced"], 0)
+
+    def test_it_ends_the_long_rest_of_a_quiet_board(self):
+        self.set("5"); self.quiet()
+        with mock.patch.object(km, "REBUILD_MIN_S", 0.2):
+            km._feed_servable(("new",), False)
+            self.assertLess(self.rest(), 0.5)
+
+    def test_the_first_of_two_counts(self):
+        km._built_feed[2] -= km.REBUILD_MIN_S / 2
+        for ask in (km._timeline_cache_fresh, lambda sig: km._feed_servable(sig, False)):
+            ask(("new",))
+        self.assertAlmostEqual(km._PACE_DUE[0], km._built_feed[2] + km.REBUILD_MIN_S, places=3)
+
+
 class TheStandingBoard(Base):
     """A cycle no event started skips the push while nothing moved since a push that sent nothing (THE STANDING BOARD)."""
 
@@ -184,6 +234,11 @@ class TheStandingBoard(Base):
     def test_one_empty_push_stands_for_the_cycles_after_it(self):
         self.assertEqual(self.cycle(6), 1)
         self.assertEqual((km._BOARD["stood"], len(self.listed)), (5, 1), "and the listing with it")
+
+    def test_a_push_that_held_a_view_back_is_not_an_empty_one(self):
+        with mock.patch.object(km, "_push_all", lambda **k: (self.pushes.append(1), km._PACE_DUE.__setitem__(0, time.time() + 0.1))):
+            self.cycle(3)
+        self.assertEqual((len(self.pushes), km._BOARD["standing"]), (3, False))
 
     def test_a_push_that_sent_something_is_followed_by_another(self):
         self.sends = True

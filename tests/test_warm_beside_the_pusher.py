@@ -113,15 +113,16 @@ class Beside(unittest.TestCase):
 class Pace(unittest.TestCase):
     def test_the_floor_follows_what_a_build_costs(self):
         f = km._rebuild_floor
-        self.assertEqual([round(f(100.0, 100.0 + c), 3) for c in (0.0, 0.03, 0.05, 0.1, 0.2, 1.6)], [0.5, 0.5, 0.5, 1.0, 2.0, 2.0])
-        self.assertEqual(f(100.0, 0.0), 0.5, "a build stored with no built-at is past any floor by its age")
-        self.assertEqual(f(100.0, 99.0), 0.5, "a clock set back")
+        self.assertEqual([round(f(100.0, 100.0 + c), 3) for c in (0.0, 0.01, 0.03, 0.05, 0.1, 0.2, 1.6)], [0.2, 0.2, 0.3, 0.5, 1.0, 2.0, 2.0])
+        self.assertEqual(f(100.0, 0.0), 0.2, "a build stored with no built-at is past any floor by its age")
+        self.assertEqual(f(100.0, 99.0), 0.2, "a clock set back")
 
     def test_the_views_are_held_by_it(self):
         now = time.time()
-        for cost, age, held in ((0.03, 0.3, True), (0.03, 0.7, False), (0.15, 0.7, True), (0.15, 1.7, False), (1.0, 1.7, True), (1.0, 2.2, False)):
+        for cost, age, held in ((0.005, 0.1, True), (0.005, 0.3, False), (0.03, 0.2, True), (0.03, 0.4, False), (0.15, 0.7, True), (0.15, 1.7, False), (1.0, 1.7, True), (1.0, 2.2, False)):
             built = now - age; e = ["old", {"asks": []}, built, built - cost]
-            with mock.patch.object(km, "_built_feed", list(e)), mock.patch.object(km, "_built_timeline", list(e)), mock.patch.object(km, "_dirty_since", lambda t: False):
+            with mock.patch.object(km, "_built_feed", list(e)), mock.patch.object(km, "_built_timeline", list(e)), mock.patch.object(km, "_dirty_since", lambda t: False), \
+                    mock.patch.object(km, "_PACE_DUE", [0.0]):
                 self.assertEqual((km._feed_servable("new", False), km._timeline_cache_fresh("new")), (held, held), (cost, age))
                 self.assertTrue(km._feed_servable("old", False)); self.assertTrue(km._feed_servable("new", True), "a connect is served any build")
 
