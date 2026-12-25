@@ -160,6 +160,8 @@ pub struct Graph {
     dangling: FxSet<Id>,
     /// Adopted boundaries and their splice records (`_adopted`), in adoption order.
     adopted: Vec<(Id, Id)>,
+    /// The records a later one of the same uuid stands for: the uuid, their read order and `parentUuid`.
+    pub(crate) shadowed: Vec<(Id, u64, Option<Id>)>,
     plant: Option<Plant>,
 }
 
@@ -236,6 +238,7 @@ impl Graph {
             src_tool_links: FxSet::default(),
             dangling: FxSet::default(),
             adopted: Vec::new(),
+            shadowed: Vec::new(),
             plant,
         }
     }
@@ -408,7 +411,9 @@ impl Graph {
             let mut node = self.facts(r, ty, seq, ts)?;
             node.raw_parent = own_parent.and(p);
             let p = p.filter(|&p| p != u);
-            let known = self.nodes[u as usize].replace(node).is_some();
+            let was = self.nodes[u as usize].replace(node);
+            self.shadowed.extend(was.iter().map(|n| (u, n.seq, n.raw_parent)));
+            let known = was.is_some();
             repeated = known;
             if known && self.plant == Some(Plant::RepeatMoves) {
                 self.order.retain(|&x| x != u);

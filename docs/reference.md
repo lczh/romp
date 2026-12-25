@@ -3712,6 +3712,28 @@ The snapshot's fields, all plain numbers (`ms` is milliseconds of wall time):
   agree; the others go on being served.
   `reasons` counts the causes, and each difference is a row in
   `rust-shadow.jsonl`, named by its place in the part and never by its text.
+  With `on` in the file `rust-tree` beside it (read with it, and without effect
+  while the shadow is off), the parsed transcript itself is compared: when the
+  kernel has parsed a session, that process says its turns and messages as light
+  rows (each message's fields, ids and place in the file, without its body), and
+  a thread of its own holds them against the parse. Nothing is served from them.
+  One parse a second at most, and one in ten seconds while parts are served, never
+  while the process has a part to make. `treeRows` counts the parses: `same`,
+  `restored`, `diff`, `refused` (that side says it cannot), `raced` (a file moved
+  on meanwhile) and `skipped` (not asked about). All turns are compared, whichever
+  of them differ. A turn the kernel took from its checkpoint (its place ends in
+  `(a restored turn)`) keeps the idle spans that stood when that was written, such
+  as the end of one still open then; a parse with nothing else apart counts as
+  `restored`, anything else as `diff`. Each place is written down once for a
+  session, up to four of one parse, with how many there were (`apart`) and, where
+  the parse was restored from a checkpoint, the first turn that was not
+  (`cutTurn`). `cut behind` counts where the restored part reaches further than a
+  document written now would, which follows from taking turns back and is no
+  difference. `tree` has the time spent on each side (`thereMs`, `hereMs`), the
+  size of the answers (`meanBytes`, `mostBytes`), and how much is seen of the
+  sessions: how many were parsed (`sessions`), of how many no parse was ever
+  compared (`neverCompared`), and the most parses in a row that one of them now
+  has without a comparison (`mostMissed`).
 - `jobs.gate`: the event-driven jobs pass, stage one, which observes and
   skips nothing. The jobs loop rests half a second after a pass and then
   runs every job again, whether or not anything a job reads changed, so a

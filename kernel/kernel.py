@@ -57,6 +57,7 @@ pal = load_source("romp_palette", HERE / "palette.py")  # session-identity palet
 sb = load_source("romp_session_backend", HERE / "session_backend.py")  # the SessionBackend ABC
 lg = load_source("romp_logins", HERE / "logins.py")  # stored Claude logins (T346): the registry beside the machine's own login
 rsh = load_source("romp_rust_shadow", HERE / "rust_shadow.py")   # the Rust read side's shadow (STATE/rust-shadow, off by default)
+rtr = load_source("romp_rust_tree", HERE / "rust_tree.py")   # the parsed transcript from there, compared (STATE/rust-tree, off by default)
 gcf = load_source("romp_gc_freeze", HERE / "gc_freeze.py")  # Road B for #1735: freeze the loaded decoded heap out of the collector's walk
 cpr = load_source("romp_cli_prices", HERE / "cli_prices.py")  # Claude Code's own per-call prices: the one table that prices tokens
 # the progress-note store (2026-11-06): the SDK backend files the marks, the chat build reads them; one module object

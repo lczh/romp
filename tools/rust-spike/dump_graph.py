@@ -293,6 +293,13 @@ class World:
              "model": "x", "usage": {"output_tokens": 3, "rate": 0.1}, "type": "message"}
         return self.add("assistant", message=dict(rng.sample(list(m.items()), len(m))), **kw)
 
+    def result(self):
+        """What a tool gave back: nothing said, words, blocks, a structure, with mail in it now and then."""
+        rng = self.rng
+        post = "mail <!-- romp-msg-id: %s --> read" % rng.choice(["m-%d" % rng.randrange(12), "m-\u00e9"])
+        return rng.choice([{}, {}, {"content": None}, {"content": "done"}, {"content": post}, {"content": [{"type": "text", "text": post}, {"type": "text", "text": "\u00e9 " + post}]},
+                           {"content": [{"type": "image"}, post]}, {"content": {post: 1, "b": [post, 2]}}])
+
     def batch(self):
         rng, mid, calls = self.rng, "m%d" % self.n, []
         k = rng.randrange(1, 4)
@@ -302,7 +309,7 @@ class World:
             calls.append((self.add("assistant", message={"id": mid, "role": "assistant", "content": [{"type": "tool_use", "id": tid, "name": name}]}), tid))
         rng.shuffle(calls)
         for u, tid in calls[:rng.choice([k, k, rng.randrange(k + 1)])]:
-            self.add("user", parent=u, message={"role": "user", "content": [{"type": "tool_result", "tool_use_id": rng.choice([tid, tid, tid, "tx", None])},
+            self.add("user", parent=u, message={"role": "user", "content": [{"type": "tool_result", "tool_use_id": rng.choice([tid, tid, tid, "tx", None]), **self.result()},
                                                                          *rng.choice([[], [], [{"type": "text", "text": self.text()}]])]}, sourceToolUseID=tid,
                      **rng.choice([{}, {"toolUseResult": {"answers": {"q": 1.5}}}, {"toolUseResult": {"file": "x"}}, {"toolUseResult": "error"}]))
             if rng.random() < .3:

@@ -169,6 +169,8 @@ pub struct Store {
     growth: Growth,
     /// The most one block takes in, for a store that lets its blocks go: blocks of one size are used again by the next file.
     piece: usize,
+    /// The files that are there and whose last read failed, with the system's word for why.
+    pub failed: HashMap<PathBuf, String>,
     pub stats: Stats,
 }
 
@@ -211,6 +213,7 @@ impl Store {
             plant: None,
             growth: Growth::default(),
             piece: usize::MAX,
+            failed: HashMap::new(),
             stats: Stats::default(),
         }
     }
@@ -236,6 +239,7 @@ impl Store {
 
     /// Bring `path`'s entry up to date with the file (the module docs give the rules) and say how.
     pub fn read(&mut self, path: &Path) -> ReadKind {
+        self.failed.remove(path);
         let kind = self.read_inner(path);
         self.stats.reads[ReadKind::ALL.iter().position(|k| *k == kind).expect("listed")] += 1;
         kind
@@ -307,7 +311,7 @@ impl Store {
             Ok(m) => m,
             Err(e) => {
                 self.entries.remove(path);
-                return fail_kind(&e);
+                return self.fail(path, &e);
             }
         };
         if let Some(e) = self.entries.get(path)
@@ -322,13 +326,22 @@ impl Store {
                 self.entries.insert(path.to_path_buf(), entry);
                 kind
             }
-            Err(e) => fail_kind(&e), // the entry stays out, as Python pops it on an OSError
+            Err(e) => self.fail(path, &e), // the entry stays out, as Python pops it on an OSError
         }
+    }
+
+    fn fail(&mut self, path: &Path, e: &io::Error) -> ReadKind {
+        let kind = fail_kind(e);
+        if kind == ReadKind::Failed {
+            let why = e.to_string();
+            self.failed.insert(path.to_path_buf(), why.split(" (os error").next().unwrap_or("").to_string());
+        }
+        kind
     }
 
     fn refresh(&mut self, path: &Path, md: &Metadata, prev: Option<Entry>) -> io::Result<(Entry, ReadKind)> {
         if md.is_dir() {
-            return Err(io::Error::new(io::ErrorKind::IsADirectory, "a directory")); // Python's open() refuses it
+            return Err(io::Error::from_raw_os_error(21)); // EISDIR: Python's open() refuses it
         }
         let file = File::open(path)?;
         let (mtime, size, inode) = (py_mtime(md), md.len(), md.ino());

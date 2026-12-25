@@ -156,6 +156,7 @@ class Shadow:
         self.laned = self.rowed = self.cut = -9.0           # when a timeline lane, a chat's rows and a judge's units were last asked about
         self.turn = 0
         self.waited = [0, 0.0, 0.0]                         # the parts served, the time waited for them, the longest
+        self.trees = km.rtr.Trees(self)                     # the parsed transcript itself (rust_tree.py), behind a setting of its own
         self.ask = True                                     # hand over only what this process's memory has, and compare the part that
         #                                                     comes back; False hands over every input too, to find where they part
     # ── the setting ──
@@ -203,6 +204,7 @@ class Shadow:
             self.mode = word if want else ""
             if want and not self.on:
                 self.install()
+        self.trees.look(self.on)
 
     def install(self):
         km, jd, tl = self.km, self.jd, self.tl
@@ -268,6 +270,7 @@ class Shadow:
 
     def uninstall(self):
         self.on = False
+        self.trees.look(False)
         for mod, name, real in reversed(self.saved):
             setattr(mod, name, real)
         self.saved = []
@@ -397,8 +400,10 @@ class Shadow:
                 return self.q.put_nowait((n, rec.sid, shared, line, want))
             except queue.Full:
                 try:
-                    self.q.get_nowait()
+                    out = self.q.get_nowait()
                     self.n["dropped"] += 1
+                    if out is not None and isinstance(out[4], _Wait):
+                        out[4].done.set()                   # somebody waits for its answer: there is none
                 except queue.Empty:
                     pass
 
@@ -426,17 +431,10 @@ class Shadow:
         ent = jd._parse_entry(sid, session=parsed)
         if ent is None or len(ent) < 5 or not isinstance(ent[0], (tuple, list)) or path not in (None, ent[2]) or "_parsedAt" not in parsed:
             return "a parse no longer held"
-        path = ent[2]
         merged = ps is not parsed
-        (fileset, cut), sdk = ent[0], ent[3]
-        states = str(jd.STATE / "states" / (sid + ".jsonl"))
-        files = jd._judge_candidates(sid, [path])
-        here = len(fileset) == len(files) + 1               # the key names the states log only where there is one (jd._parse_key_files)
-        if not here and len(fileset) != len(files):
-            return "another file set"
-        rows = [[p, m, n] for p, (m, n) in zip(sorted([*files, states] if here else files), fileset)]
-        if not here:
-            rows.append([states, None, None])               # and it must still be absent over there
+        msg = self.about(sid, ent[2], jd._judge_candidates(sid, [ent[2]]), ent[0], ent[3], parsed)
+        if isinstance(msg, str):
+            return msg
         shown = overlay(ent[1]["turns"], ps["turns"]) if merged else None
         if isinstance(shown, str):
             return shown
@@ -444,8 +442,32 @@ class Shadow:
             self.n["live"] += 1
         if "_digest" not in parsed:                         # once for a parse, on it
             parsed["_digest"] = hashlib.sha1(json.dumps(outline(parsed)).encode()).hexdigest()
-        return {"sid": sid, "leaf": path, "files": files, "sdk": bool(sdk), "cut": cut or None, "now": parsed["_parsedAt"], "states": states, "digest": parsed["_digest"],
-               "postal": str(jd.MESSAGES), "seen": rows, "turns": None, "shown": shown, "case": None, "want": None}
+        return dict(msg, digest=parsed["_digest"], shown=shown)
+
+    def about(self, sid, path, files, key, sdk, parsed):
+        """The files a parse was read from, as `key` (the parse cache's) has them, and what else it hangs on."""
+        (fileset, cut), states = key, str(self.jd.STATE / "states" / (sid + ".jsonl"))
+        here = len(fileset) == len(files) + 1               # the key names the states log only where there is one (jd._parse_key_files)
+        if not here and len(fileset) != len(files):
+            return "another file set"
+        rows = [[p, m, n] for p, (m, n) in zip(sorted([*files, states] if here else files), fileset)]
+        if not here:
+            rows.append([states, None, None])               # and it must still be absent over there
+        return {"sid": sid, "leaf": path, "files": list(files), "sdk": bool(sdk), "cut": cut or None, "now": parsed["_parsedAt"], "states": states,
+                "postal": str(self.jd.MESSAGES), "seen": rows, "turns": None, "shown": None, "case": None, "want": None}
+
+    def ask_now(self, sid, msg, gone=lambda: False):
+        """Ask and wait for the answer, on a thread that can: None where there was no room for the question, or later no place for it, where the
+        process ended, or where nobody wants it any more (`gone`)."""
+        n, box, q, end = next(self.ids), _Wait(), self.q, time.monotonic() + ANSWER_S + SINCE_S
+        try:
+            q.put_nowait((n, sid, None, json.dumps(dict(msg, id=n, ask=True), default=_plain), box))
+        except queue.Full:
+            return None
+        while not box.done.wait(1.0):
+            if self.q is not q or gone() or time.monotonic() > end:   # another queue: nobody answers this one any more
+                return None
+        return box.answer
 
     def lane(self, sid, path, ps, value, prompts, live, branch, since):
         """A timeline lane's segment part (_lane_segments) as Python derived it, for the other side to make too: compared, never served.
@@ -625,6 +647,10 @@ class Shadow:
                         a = json.loads(back) if back else None
                         if a and a.get("head") is not None:           # a part to be served: the next line, as it is kept
                             a["part"] = proc.stdout.readline().decode().rstrip("\n")
+                        if a and a.get("light") is not None:          # a tree: its atoms' rows follow, as they are
+                            a["rows"] = proc.stdout.read(a["light"]["bytes"])
+                            if len(a["rows"]) < a["light"]["bytes"]:
+                                raise OSError("the process ended")
                     finally:
                         watch.cancel()
                     if a is None or a.get("part") == "":
@@ -732,7 +758,7 @@ class Shadow:
     def report(self):
         n, all_s, worst = self.waited
         return {"on": self.on, "mode": self.mode, "serveMs": [round(all_s / n * 1e3, 1), round(worst * 1e3, 1)] if n else None, "why": self.why, "queued": self.q.qsize(), "parseMs": round(self.ms[0], 1), "deriveMs": round(self.ms[1], 1),
-                "laneMs": round(self.made_ms["lane"], 1), "rowsMs": round(self.made_ms["rows"], 1), "unitsMs": round(self.made_ms["units"], 1), "heldBytes": self.held, "counts": dict(self.n), "reasons": dict(self.reasons.most_common(12))}
+                "laneMs": round(self.made_ms["lane"], 1), "rowsMs": round(self.made_ms["rows"], 1), "unitsMs": round(self.made_ms["units"], 1), "tree": self.trees.report(), "heldBytes": self.held, "counts": dict(self.n), "reasons": dict(self.reasons.most_common(12))}
 
 
 def differ(a, b, at):
