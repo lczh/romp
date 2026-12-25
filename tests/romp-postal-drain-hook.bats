@@ -86,3 +86,24 @@ if sys.argv[2]:
     assert_decision_carries_body '"\n\tnext: beta" in reason'
     grep -qx -- "drain --id $SID" "$DRAIN_LOG"
 }
+
+# The hook has ten seconds (install.sh), and the drain has consumed the mail before the first of them is up. Its look for a blank body and
+# its escaping were bash substitutions over the whole text, whose time grows with the square of it on macOS's bash (3.2): 16 s for a message
+# of 7 KB. Under every bash this machine has, since `env bash` finds a different one in every session's PATH.
+@test "a long message, in lines or in one, reaches the session well inside the hook's ten seconds, on macOS's own bash too" {
+    stub_drain 'x'
+    for between in lines spaces; do
+        python3 - "$between" "$TEST_DIR/body" <<'PY'
+import sys
+one = 'A "line" of mail, a \\ and a \x1b[31mcolor\x1b[0m and an \u00e9.'
+open(sys.argv[2], "w", encoding="utf-8").write({"lines": "\n", "spaces": " "}[sys.argv[1]].join([one] * 900))
+PY
+        for shell in /bin/bash "$(command -v bash)"; do
+            began=$SECONDS
+            run bash -c 'printf "%s" "$1" | "$2" "$3"' _ "$INPUT" "$shell" "$HOOK"
+            [ "$status" -eq 0 ]
+            [ $((SECONDS - began)) -lt 8 ]
+            assert_decision_carries_body ""
+        done
+    done
+}
