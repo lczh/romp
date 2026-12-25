@@ -1091,10 +1091,19 @@ for line in sys.stdin:
         mine = {"folder": True, "agents": ["a1", "a2"]}; sid = fm.SIDS[0]
         for theirs, count, ends in ((mine, "looked same", False), ({"folder": True, "agents": ["a1", "a2", "a3"]}, "looked more", False),
                                     ({"folder": True, "agents": ["a1"]}, "looked less", True), ({"folder": False, "agents": ["a1", "a2"]}, "looked less", True), (None, "looked less", True)):
-            self.sh.n.clear(); self.sh.reasons.clear(); self.sh.distrust, self.sh.why = False, ""
+            self.sh.n.clear(); self.sh.reasons.clear(); self.sh.more.clear(); self.sh.distrust, self.sh.why = False, ""
             self.sh.take(sid, {"entry": "given", "part": "{}", "anchors": {}, "tree": "same", "looked": theirs}, ("{}", {}, mine))
             self.assertEqual((self.sh.n[count], self.sh.distrust, self.sh.n["entry diff"]), (1, ends, int(ends)), (theirs, self.sh.report()))
             self.assertEqual(len(self.sh.reasons), int(count != "looked same"), self.sh.report())
+        rows = lambda: (jd.STATE / rsh.LOG).read_text().count("\n")      # noqa: E731
+        answer = {"entry": "given", "part": "{}", "anchors": {}, "tree": "same", "looked": {"folder": True, "agents": ["a1", "a2", "a3"]}}
+        self.sh.more.clear(); n = rows()
+        for _ in range(3):
+            self.sh.take(sid, dict(answer), ("{}", {}, mine))
+        self.assertEqual(rows(), n + 1, "the harmless one is written down once a session: it can come with every part")
+        self.sh.n.clear(); self.sh.reasons.clear()
+        self.sh.take(sid, dict(answer, tree="diff", why="turn 3 ends elsewhere", looked={"folder": False, "agents": []}), ("{}", {}, mine))
+        self.assertEqual((self.sh.n["looked less"], self.sh.n["entry diff"], list(self.sh.reasons)), (0, 0, [rsh.generic("turn 3 ends elsewhere")]), "two trees that differ say why, and no more")
         said = (jd.STATE / rsh.LOG).read_text()
         self.assertIn("1 by python alone", said); self.assertNotIn("a2", said, "counts, never which")
 

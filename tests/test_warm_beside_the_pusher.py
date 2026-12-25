@@ -30,7 +30,9 @@ class Beside(unittest.TestCase):
         self.addCleanup(self.gate.set)
         for q in (mock.patch.object(km, "_warm_history_pages", self.render), mock.patch.dict(km._WARM_LAST, {"feed": None, "asks": -1, "t": 0.0}),
                   mock.patch.dict(km._WARM_MEMO, {"anchors": (("s", "u"),)}), mock.patch.object(km, "_WARM_ON", [False]), mock.patch.object(km, "_WARM_ASK", [None]),
-                  mock.patch.object(km, "_WARM_GO", threading.Event()), mock.patch.object(km, "_READER_ASKS", [0])):
+                  mock.patch.object(km, "_WARM_GO", threading.Event()), mock.patch.object(km, "_READER_ASKS", [0]),
+                  mock.patch.object(km, "_card_anchors", lambda feed: [("s", "u")] if feed else []), mock.patch.dict(km._PERF_STATS.pusher, {"cycle_ms_last": 20.0}),
+                  mock.patch.object(km, "_live_shared", lambda: ({}, 1, 2.0))):      # the first real read loads the session backend: seconds, on a busy machine
             q.start(); self.addCleanup(q.stop)
 
     def render(self, feed, now, live_map=None):
@@ -72,6 +74,36 @@ class Beside(unittest.TestCase):
             self.assertTrue(at(107.2, b), "five seconds, whatever happened")
             km._WARM_MEMO["anchors"] = ()
             self.assertTrue(at(108.3, b), "the last pass left windows undone")
+
+    def test_a_board_with_nothing_to_warm_wakes_no_thread(self):
+        km._WARM_ON[0] = True; km._WARM_MEMO["anchors"] = (); go = mock.Mock()
+        with mock.patch.object(km, "_WARM_GO", go), mock.patch.object(km, "WARM_GAP_S", 0.0):
+            for _ in range(5):
+                km._warm_hand_over({}, 0, {})
+        self.assertEqual(go.set.call_count, 0)
+
+    def test_the_pass_reads_one_world_with_the_memos_a_cycle_opens(self):
+        seen = {}
+
+        def look(feed, now, live_map=None):
+            seen.update({k: getattr(km._live_scope, k, None) for k in ("snapshot", "sessions", "paths", "names", "auth", "subagent_trees", "msgsum")})
+        with mock.patch.object(km, "_warm_history_pages", look), mock.patch.object(km, "_live_shared", lambda: ({"s": {}}, 1, 2.0)):
+            km._warm_pass({"a": 1})
+        self.assertEqual([k for k, v in seen.items() if v is None], []); self.assertEqual(seen["snapshot"], {"s": {}})
+        self.assertIsNone(getattr(km._live_scope, "snapshot", None), "and closed after")
+
+    def test_a_pusher_over_its_budget_costs_the_pass_nothing(self):
+        km._PERF_STATS.pusher["cycle_ms_last"] = km.WARM_SKIP_MS + 1; n = km._PAGE_STATS["warmSkipped"]
+        with mock.patch.object(km, "_live_shared", side_effect=AssertionError("read")):
+            km._warm_pass({"a": 1})
+        self.assertEqual((self.ran, km._PAGE_STATS["warmSkipped"]), ([], n + 1))
+
+    def test_nothing_starts_beside_an_exit(self):
+        self.gate.set()
+        with mock.patch.object(km, "_LOOPS_STOP", threading.Event()):
+            t = threading.Thread(target=km._warm_loop, daemon=True); t.start()
+            km._WARM_ASK[0] = {"a": 1}; km._LOOPS_STOP.set(); km._WARM_GO.set(); t.join(5)
+        self.assertFalse(t.is_alive()); self.assertEqual(self.ran, [])
 
     def test_a_process_without_the_thread_renders_where_it_is_asked(self):
         self.gate.set(); km._warm_hand_over({"a": 1}, 0, {})

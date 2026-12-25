@@ -4335,7 +4335,9 @@ turn of lost messages as one the CLI ran when looking for the last stop, changes
 
 A served feed part is kept under the subagents' files its maker names, so a list that leaves one out would keep the part past a change to that file. Both lists were compared
 from the start and a difference was only counted: 8 of about 200 parts on the live kernel, none on the copy of a real state, and nothing said which side had read more. A list
-that lacks a file now counts as a difference like any other and ends the serving; one that has more is written down. Counts only, as everywhere in that log.
+that lacks a file now counts as a difference like any other and ends the serving; one that has more is written down, once a session. Counts only, as everywhere in that log.
+More is what is to be expected: `helpers.rs` answers what a session waits on for an idle turn and an open one alike, and reads the agents' files for it, where Python does not ask
+while a turn is open. That costs a part being made once more when such a file moves, nothing else.
 
 ## H1: the session host in Rust (2026-12-24)
 

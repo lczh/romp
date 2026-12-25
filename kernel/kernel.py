@@ -68442,6 +68442,16 @@ def _warm_turn_map(turns, floor):
     return out
 
 
+def _warm_stands_down():
+    """Whether the pusher's last cycle was over the warm's budget; counted."""
+    last_ms = _PERF_STATS.pusher.get("cycle_ms_last", 0.0) if hasattr(_PERF_STATS, "pusher") else 0.0
+    if last_ms <= WARM_SKIP_MS:
+        return False
+    with _page_lock:
+        _PAGE_STATS["warmSkipped"] += 1
+    return True
+
+
 def _warm_history_pages(feed, now, live_map=None):
     """Render, into the pages cache, the pages the feed's cards' anchors would ask for (the window loadAround serves,
     _window_turns, under the floor and page signature a click's reply keys on), so a click on one lands from the cache.
@@ -68486,10 +68496,7 @@ def _warm_history_pages(feed, now, live_map=None):
     anchors = _card_anchors(feed)[:WARM_ANCHORS_MAX]
     if not anchors:
         return 0
-    last_ms = _PERF_STATS.pusher.get("cycle_ms_last", 0.0) if hasattr(_PERF_STATS, "pusher") else 0.0
-    if last_ms > WARM_SKIP_MS:                    # the stand-down first: an over-budget pusher pays not even the probe (round 3, C)
-        with _page_lock:
-            _PAGE_STATS["warmSkipped"] += 1
+    if _warm_stands_down():                       # first: an over-budget pusher pays not even the probe (round 3, C)
         return 0
     t0 = time.monotonic()
     asks = _READER_ASKS[0]                        # the readers' count this pass runs under: a page rendered under it and gone waits
@@ -68678,15 +68685,19 @@ def _warm_hand_over(feed, now, live_map):
     if t - last["t"] < (WARM_GAP_S if moved else WARM_AGAIN_S):
         return
     last.update(feed=feed, asks=_READER_ASKS[0], t=t)
-    _WARM_ASK[0] = feed
-    _WARM_GO.set()
+    if _card_anchors(feed):                   # a board with nothing to warm leaves no memo, so it is looked at here, and no thread wakes for it
+        _WARM_ASK[0] = feed
+        _WARM_GO.set()
 
 
 def _warm_pass(feed):
-    """One pass on the warm's thread, over one world, as a cycle's: the memos the pusher opens for its own reads, on this thread for the pass."""
+    """One pass on the warm's thread, over one world with every memo a cycle opens for the chat, as a connecting page's push reads it: without
+    the subagents' trees sampled once, a page with forty agents' cards took 1,092 ms for 27 (the review of the thread)."""
+    if _warm_stands_down():
+        return
     t0 = time.monotonic()
     try:
-        with _listing_request_scope() as (live_map, _names):
+        with _connect_push_scope() as live_map:
             _warm_history_pages(feed, int(time.time()), live_map)
     except Exception:
         sys.stderr.write("chat pages warm: %s\n" % traceback.format_exc().strip().splitlines()[-1])
@@ -68694,11 +68705,11 @@ def _warm_pass(feed):
 
 
 def _warm_loop():
-    while True:
+    while not _LOOPS_STOP.is_set():
         _WARM_GO.wait()
         _WARM_GO.clear()
         feed, _WARM_ASK[0] = _WARM_ASK[0], None
-        if feed is not None:
+        if feed is not None and not _LOOPS_STOP.is_set() and not _EXIT_STAND_DOWN.is_set():   # nothing starts beside an exit
             _warm_pass(feed)
 
 
@@ -74850,8 +74861,8 @@ _skel_wire = None   # (timeline, frame, pre, sig) — the lanes {type:"data"} fr
 # timeline would be built on every push. In June 2026 a build took 1 to 1.6 s and the floor was two seconds; since the per-session parts
 # are kept (2026-09, 2026-10) one takes 15 to 40 ms, and the floor itself was then most of what a card or a bar waited for: half of them
 # over a second after the line they show was written. So the floor is half a second, and grows with what a build costs: ten times the
-# last one's own time, up to the two seconds it was, so the views take a tenth of the pusher at most and a board that grows slow is paced
-# as before. A connect serves a build younger than it, and the chat has its own path, neither is held by it. An idle board
+# last one's own time, up to the two seconds it was, so that a view's builds take a tenth of the pusher at most (its frames, bells and
+# badges come on top) and a board that grows slow is paced as before. A connect serves a build younger than it, and the chat has its own path, neither is held by it. An idle board
 # reuses its build by the signature, whatever its age.
 REBUILD_MIN_S, REBUILD_MAX_S, REBUILD_COST = 0.5, 2.0, 10
 
@@ -95832,6 +95843,7 @@ def _exit_quiesce():
         pass
     _EXIT_STAND_DOWN.set()
     _LOOPS_STOP.set()
+    _WARM_GO.set()
     try:
         em.asm_rebuild_wait_release()        # the rebuild starter waits on the gate's condition: it wakes, sees the stop, and ends
         _TAIL_FIRST_WAKE.set()               # the tail-first shadow's thread sleeps on its wake: the same
