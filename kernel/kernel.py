@@ -51606,10 +51606,10 @@ def build_session(sid, now, live_map=None, path_override=None, tail_cap_t=None, 
                     elif b.get("type") == "tool_use":
                         if b.get("name") in ("TaskCreate", "TaskUpdate"):
                             continue                     # folded into the one todo checklist (see _fold_tasks)
-                        given = b.get("input") or {}
+                        inp = b.get("input") or {}
                         # a call the harness refused stands in the transcript as the model wrote it: an input, or a list in it, can be
                         # a text (2026-12-25: one such call raised here on every build, and the tab stopped at the last frame before it)
-                        inp = given if isinstance(given, dict) else {}
+                        args = inp if isinstance(inp, dict) else {}
                         # A send_message tool's input is parsed WHOLE by _postal_out_card into an outgoing card,
                         # so it must stay valid JSON — truncating a long message body to 4000 chars cut it
                         # mid-string, json.loads failed, and the card silently fell back to a raw tool row (the
@@ -51617,13 +51617,13 @@ def build_session(sid, now, live_map=None, path_override=None, tail_cap_t=None, 
                         # send_message (it's dropped once _hydrate_postal swaps in the card → no payload bloat).
                         _full = bool(b.get("name") and _SEND_TOOL_RE.search(b.get("name")))
                         ev = {"kind": "tool", "name": b.get("name", "tool"),
-                              "desc": str(inp.get("description") or "")[:200],
-                              "input": json.dumps(given) if _full else json.dumps(given)[:4000], "output": "", "isError": False,
+                              "desc": str(args.get("description") or "")[:200],
+                              "input": json.dumps(inp) if _full else json.dumps(inp)[:4000], "output": "", "isError": False,
                               "uuid": a.get("uuid"), "ts": ts,
                               "toolUseId": b.get("id"),   # the tool_use BLOCK id (uuid is the record's) — the join
                               #   key a subagent's sidecar / a task-notification names (plans/subagent-transcripts.md)
-                              "file": inp.get("file_path") or inp.get("path") or "",
-                              "diff": _edit_diff(inp) if b.get("name") in ("Edit", "MultiEdit", "Write") else ""}
+                              "file": args.get("file_path") or args.get("path") or "",
+                              "diff": _edit_diff(args) if b.get("name") in ("Edit", "MultiEdit", "Write") else ""}
                         if b.get("name") == "AskUserQuestion":
                             # structured Q+A for the chat's "answered Claude's question" box (render reads
                             # this instead of regex-parsing the output). chosen is filled below once the
@@ -51639,7 +51639,7 @@ def build_session(sid, now, live_map=None, path_override=None, tail_cap_t=None, 
                                                 "options": [{"label": str(o.get("label") or ""),
                                                              "description": str(o.get("description") or "")}
                                                             for o in _dicts_of(q.get("options"))],
-                                                "chosen": []} for q in _dicts_of(inp.get("questions"))]
+                                                "chosen": []} for q in _dicts_of(args.get("questions"))]
                         by_tool[b.get("id")] = ev
                         events.append(ev)
             elif a["type"] == "system" and a.get("subtype") == "compact_boundary":
