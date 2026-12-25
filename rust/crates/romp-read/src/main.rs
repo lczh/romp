@@ -35,6 +35,7 @@ use romp_json::{Value, dumps};
 use romp_transcript::{Store, decode, py_mtime};
 use romp_views::record::{Num, OMap};
 use romp_views::snapshot::CaptionRow;
+use romp_views::layer4::AnchorTable;
 use romp_views::{layer6, load};
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -423,6 +424,7 @@ fn shown(tree: &Tree, over: &Value) -> Result<Tree, String> {
 
 struct Answer {
     part: Option<String>,
+    anchors: Value,
     tree: &'static str,
     inputs: &'static str,
     /// Each helper answered here, by its key in the snapshot.
@@ -433,7 +435,7 @@ struct Answer {
 }
 
 fn answer(msg: &Value, sessions: &mut HashMap<String, Session>, mail: &mut Mail, cache: &mut Files, tick: u64) -> Answer {
-    let mut a = Answer { part: None, tree: "none", inputs: "none", helpers: vec![], entry: "none", why: String::new(), ms: [0.0; 2] };
+    let mut a = Answer { part: None, anchors: Value::Null, tree: "none", inputs: "none", helpers: vec![], entry: "none", why: String::new(), ms: [0.0; 2] };
     let raced = |mut a: Answer| {
         a.tree = "raced";
         if *get(msg, "want") != Value::Null || *get(msg, "ask") == Value::Bool(true) {
@@ -579,7 +581,8 @@ fn answer(msg: &Value, sessions: &mut HashMap<String, Session>, mail: &mut Mail,
             a.entry = "refused";
             a.why = format!("{}{}{e}", a.why, if a.why.is_empty() { "" } else { "; " });
         }
-        Ok(got) => {
+        Ok((got, moved)) => {
+            a.anchors = moved;
             let text = dumps(&got);
             let Some(want) = want else {
                 if text.contains(layer6::NOT_RECORDED) {
@@ -603,7 +606,8 @@ fn answer(msg: &Value, sessions: &mut HashMap<String, Session>, mail: &mut Mail,
 }
 
 /// The session's part of the feed over this side's tree and the inputs sent.
-fn derive(msg: &Value, snap: &Value, readings: &Readings, sid: &str, typed: &romp_views::tree::Tree) -> Result<Value, String> {
+/// With it, the places its cards now jump to that are new to the kernel's memory of them (kernel._node_anchor_last, `mem.anchors`).
+fn derive(msg: &Value, snap: &Value, readings: &Readings, sid: &str, typed: &romp_views::tree::Tree) -> Result<(Value, Value), String> {
     let mut snap = load::snapshot_from_slice(dumps(snap).as_bytes())?;
     for (id, s) in snap.sessions.iter_mut().flat_map(|m| m.0.iter_mut()) {
         s.store = Some(readings.stores.get(id).map(|b| b.typed.clone()));
@@ -616,9 +620,19 @@ fn derive(msg: &Value, snap: &Value, readings: &Readings, sid: &str, typed: &rom
     layer6::validate(&snap)?;
     let none = *get(get(msg, "case"), "parsed") == Value::Bool(false); // Python had no parse to read
     let build = layer6::Build::from_parts(&snap, (!none).then_some((sid, typed)), None);
-    let mut all = build.entries();
-    let (_, got) = all.pop().ok_or("no session in the snapshot")?;
-    Ok(layer6::answer_json(&got))
+    let mut table = AnchorTable::default();
+    if let Value::Object(kept) = get(get(msg, "mem"), "anchors") {
+        for (id, pair) in kept {
+            let [prompt, Value::Str(work)] = list(pair) else { return Err("a remembered place without its work".into()) };
+            table.0.insert(id.to_string(), (text(prompt).map(str::to_string), work.clone()));
+        }
+    }
+    let before = table.0.clone();
+    let got = build.entry(snap.alive().first().ok_or("no session in the snapshot")?, &mut table);
+    let mut moved: Vec<_> = table.0.into_iter().filter(|(id, p)| before.get(id) != Some(p)).collect();
+    moved.sort();
+    let moved = moved.into_iter().map(|(id, (prompt, work))| (id.into(), Value::Array(vec![prompt.map_or(Value::Null, Value::Str), Value::Str(work)])));
+    Ok((layer6::answer_json(&got), Value::Object(moved.collect())))
 }
 
 /// `romp-read --stores GOALS OVERRIDES`: for each session id on a line, the store as this side reads it, or why it will not. For the
@@ -653,12 +667,12 @@ fn main() {
                 let got = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| answer(&msg, &mut sessions, &mut mail, &mut files, tick as u64)));
                 let a = got.unwrap_or_else(|_| {
                     sessions.remove(text(get(&msg, "sid")).unwrap_or(""));
-                    Answer { part: None, tree: "refused", inputs: "none", helpers: vec![], entry: "refused", why: "a panic".into(), ms: [0.0; 2] }
+                    Answer { part: None, anchors: Value::Null, tree: "refused", inputs: "none", helpers: vec![], entry: "refused", why: "a panic".into(), ms: [0.0; 2] }
                 });
                 (get(&msg, "id").clone(), a)
             }
             Err(e) => {
-                (Value::Null, Answer { part: None, tree: "refused", inputs: "none", helpers: vec![], entry: "refused", why: format!("the line: {}", e.reason()), ms: [0.0; 2] })
+                (Value::Null, Answer { part: None, anchors: Value::Null, tree: "refused", inputs: "none", helpers: vec![], entry: "refused", why: format!("the line: {}", e.reason()), ms: [0.0; 2] })
             }
         };
         for x in sessions.values_mut() {
@@ -679,6 +693,7 @@ fn main() {
             ("helpers", Value::Object(a.helpers.into_iter().map(|(k, v)| (k, s(v))).collect())),
             ("entry", s(a.entry)),
             ("part", a.part.map_or(Value::Null, Value::Str)),
+            ("anchors", a.anchors),
             ("why", s(&a.why)),
             ("ms", Value::Array(a.ms.iter().map(|m| Value::Float((m * 100.0).round() / 100.0)).collect())),
             ("held", Value::Int(held(&sessions) as i64)),

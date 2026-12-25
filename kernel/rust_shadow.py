@@ -151,6 +151,7 @@ class Shadow:
         self.tl.rec = Record(s) if self.enabled() else None
         if self.tl.rec is not None:                          # before the key asks: _interrupting forgets a click it finds settled
             self.tl.rec.clicked = self.km._interrupt_clicked.get(self.tl.rec.sid)
+            self.tl.rec.anchors = dict(self.km._node_anchor_last)            # and the derivation adds to it
 
     def body(self):
         """The key is taken and a derivation follows: from here the stores read are the body's."""
@@ -179,7 +180,7 @@ class Shadow:
             return
         self.seq += 1
         msg["id"] = self.seq
-        want = msg["want"]
+        want = (msg["want"], json.loads(json.dumps(msg.pop("moved"))))
         if self.ask:
             msg["want"], msg["ask"] = None, True
         line = json.dumps(msg, default=_plain)
@@ -255,7 +256,10 @@ class Shadow:
                       "usage": str(jd.STATE / "usage.json"), "state": str(jd.STATE),
                       "watches": [dict(w) for w in list(km._watches) if str(w.get("sid")) == sid],
                       "prWatches": [dict(w) for w in list(km._pr_watches) if str(w.get("sid")) == sid]}
+        ids = [i for nd in (ctx["store"].get("nodes") or {}).values() if (i := nd.get("id")) in km._node_anchor_last]
+        msg["mem"]["anchors"] = {i: rec.anchors[i] for i in ids if i in rec.anchors}
         msg["case"], msg["want"] = {"snapshot": snap}, json.dumps(entry, default=str)
+        msg["moved"] = {i: v for i in ids if (v := km._node_anchor_last.get(i)) != rec.anchors.get(i)}
         return msg
 
     # ── the process, on its own thread ──
@@ -304,9 +308,11 @@ class Shadow:
     def take(self, sid, a, want=None):
         self.n["answered"] += 1
         if a.get("entry") == "given":                       # the part itself: held against this kernel's own, to the letter
-            a["entry"] = "same" if a.get("part") == want else "diff"
+            text, moved = want
+            a["entry"] = "same" if a.get("part") == text and a.get("anchors") == moved else "diff"
             if a["entry"] == "diff":
-                a["why"] = "; ".join(x for x in (a.get("why"), differ(json.loads(want), json.loads(a["part"]), "$") or "the text alone") if x)
+                place = differ(json.loads(text), json.loads(a["part"]), "$") if a.get("part") != text else "the places remembered"
+                a["why"] = "; ".join(x for x in (a.get("why"), place or "the text alone") if x)
         parts = [p for p in ("tree", "inputs", "entry") if a.get(p)]
         for part in parts:
             self.n["%s %s" % (part, a[part])] += 1
@@ -411,7 +417,7 @@ class Record:
     def __init__(self, s):
         self.sid, self.path = str(s["sid"]), str(s.get("path") or "")
         self.answers, self.peers, self.captions, self.body, self.bad = {}, {}, None, False, ""
-        self.since, self.clicked = time.time(), None
+        self.since, self.clicked, self.anchors = time.time(), None, {}
 
     def answer(self, name, key, where, a, k, r):
         if where == "path":

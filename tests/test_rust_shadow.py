@@ -689,7 +689,7 @@ class MessagesNotYetOnDisk(_Shadowed):
                 lambda: dict(say("assistant", text, stop_reason="end_turn"), command=True),
                 lambda: dict(say("user", text), author="human", command="/model"),
                 echo, echo, lambda: echo(dropped=True),
-                lambda: dict(echo(dropped=True), t=t - 2000),                                     # an old loss: placed among the turns
+                *[lambda: dict(echo(dropped=True), t=r.randrange(T0 - 50, int(t) + 1))] * 2,        # an old loss: placed among the turns
                 lambda: dict(say("assistant", text, model="m", stop_reason=None), uuid=r.choice(disk or [u]))))())
         return out
 
@@ -710,6 +710,9 @@ class MessagesNotYetOnDisk(_Shadowed):
                 if r.random() < .3:
                     km._interrupt_clicked[sid] = r.choice((t + 1.0, NOW - 60.0))
                 self.addCleanup(km._interrupt_clicked.pop, sid, None)
+                shown = km._merge_live_atoms(km._parse(str(self.tpath[sid]), sid, NOW), sid)["turns"]      # a card whose trail runs through them
+                ids = [g["id"] for x in shown for g in km._segs_seam(x, {})]
+                self._publish_raw(sid, "wire it", trail=r.sample(ids, min(len(ids), r.randrange(1, 4))), blocked=r.random() < .3)
             self.feed()
             self.assertTrue(until(lambda: self.sh.n["answered"] == self.sh.n["derived"] - self.sh.n["skipped"] - self.sh.n["unsent"]), self.sh.report())
 
