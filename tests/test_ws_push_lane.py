@@ -173,7 +173,7 @@ class OpsOffTheReadLoop(unittest.TestCase):
                                    "qid": "echo:" + "b" * 32}),
                            WAIT])
         h.run()
-        self.assertTrue(h.wait_for(lambda ev: "send" in ev), "the send was dispatched")
+        self.assertTrue(h.wait_for(lambda ev: "send" in ev and "push" in ev), "the send was dispatched, and the push has begun")   # on two threads, in either order
         self.assertEqual([e for e in h.events if e != "send"], ["push"],
                          "the tab switch and the needFull wait behind the connect push, as they did on the handler thread")
         self.assertIsNone(h.client.get("active"), "the switch has not run yet")
