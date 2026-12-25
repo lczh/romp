@@ -47,8 +47,8 @@ test("kernel: the dirty floor keys on build START, so a mid-build mutation still
     "timeline: start stamped before the build reads anything");
   assert.match(tlBody, /_built_timeline\[:\] = \[sig, tl, time\.time\(\), started\]/);
   // the rebuild rate limit still keys on the finish, so back-to-back starts don't shrink its window
-  assert.match(feedBody, /\(time\.time\(\) - e\[2\]\) < REBUILD_MIN_S/);
-  assert.match(tlBody, /\(time\.time\(\) - e\[2\]\) < REBUILD_MIN_S/);
+  assert.match(feedBody, /\(time\.time\(\) - e\[2\]\) < _rebuild_floor\(e\[3\], e\[2\]\)/);
+  assert.match(tlBody, /\(time\.time\(\) - e\[2\]\) < _rebuild_floor\(e\[3\], e\[2\]\)/);
 });
 
 test("feed: every rendered column change posts a colflip breadcrumb with its cause", () => {
