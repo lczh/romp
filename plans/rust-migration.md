@@ -1,6 +1,35 @@
 # Moving romp's Python core to Rust: a one-month port behind a comparison harness, with a staged fallback
 
-**Status:** proposal, 2026-11-19, not approved to build. The repository owner will scope it later, when there is capacity for an effort of this size. Written against main at `bc551f41c`; line numbers there only date a finding, so locate code by the function or module named.
+**Status:** proposal, 2026-11-19. The one-month port was not approved; the staged path is under way since 2026-12-22 (next section). Written against main at `bc551f41c`; line numbers there only date a finding, so locate code by the function or module named.
+
+## Where it stands (2026-12-25)
+
+The month-long port was not started. The staged path at the end of this doc was, on 2026-12-22, one switchable piece at a time. `rust/SPIKE.md` has the measurements under the section named in the last column.
+
+| Piece | Python it stands for | State | Section |
+|---|---|---|---|
+| Lazy transcript records | the record lists of `event_model.py` | runs since 2026-12-22 (`record-store`) | M1 |
+| Session host | `session_host.py` after the CLI is up | runs since 2026-12-24 (`rust-host`) | H1 |
+| The feed's parts | the per-session derivation in `build_feed` | compared on the live kernel; can serve (`rust-shadow`) | M2.5, M2.6 |
+| Timeline lanes, chat rows, judge units | parts of `build_timeline`, `build_session`, `judge.py` | compared on the live kernel | M2.7 to M2.13 |
+| The parsed transcript | about 3,500 lines of `event_model.py` | compared on the live kernel (`rust-tree`) | M3.1 |
+| Mail service | `postal_service.py`, but for mail between hosts | written, off (`rust-mail`) | P1 |
+| Server, pusher, drivers, judges, jobs | most of `kernel.py`, `sdk_backend.py`, `judge.py`, `codex_backend.py` | not begun | |
+
+**What was learned.**
+
+- Speed did not come from Rust. The gains a person sees (a feed update 650 to 330 ms, the timeline 1,090 to 340 ms, no more pauses of half a second and longer while pages are made ready) came from Python doing less work twice. Behind a process boundary the exchange costs as much as the Python it replaces: a board of feed parts 42 ms against 39, an appended record 4.0 ms against 1.1 at worst.
+- Rust pays where a whole process becomes Rust: a session's host 1.4 MB against 25, a turn-end mail check 52 ms against 156, the list of agents 268 ms against 790.
+- Comparing finds faults in both. Each piece had an independent review after its own tests were clean, and each review found something. Several of the faults were in Python and were fixed there first.
+
+**The order from here, recommended and not yet decided by the owner.** Whole processes before more pieces inside the kernel:
+
+1. Turn on what is written, one word at a time, each after a clean day: the feed's parts, then mail (`clients`, `mcp`, `bus`).
+2. The judges. They can already run as a process of their own (`judges-process`, off by default), 22,000 lines with prompts as their output, so the two can be compared by hash without a model call. In that process they hold a second copy of the transcripts, which Rust would not.
+3. The read side as a server: the page's feed, timeline and chat sent from the Rust process itself, with the kernel giving it only what is live. That is what takes the exchange out of the path. It needs the parsed transcript (M3.1) served first.
+4. The drivers, the pusher and the jobs, last: the largest part, and the one where a fault costs a session's turn.
+
+The estimate below, a month with 10 to 15 lanes, is not confirmed by this: at most three lanes ran.
 
 ## The decision this doc asks for
 
