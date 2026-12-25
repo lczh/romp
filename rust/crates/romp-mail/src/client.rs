@@ -342,7 +342,7 @@ fn recalled(to: &str, removed: &[Value], kept: &[Value]) -> String {
         out.push(fill(texts::RECALL_KEPT, &[&text("to"), &text("id"), &why, if given(k, "carried").is_some() { texts::RECALL_READ } else { "" }]));
     }
     if !removed.is_empty() {
-        out.push(fill(texts::RECALLED, &[&removed.len().to_string(), to]));
+        out.push(fill(texts::RECALL_DONE, &[&removed.len().to_string(), to]));
     } else if kept.is_empty() {
         out.push(fill(texts::RECALL_NOTHING, &[to]));
     }

@@ -1,6 +1,7 @@
 //! What the bus is asked, one function to a path. A field may be of any type: where Python goes on with it so does this, and where it
 //! raises, the connection ends without an answer (Stop) at the same place in the work.
-use super::boxes::{Restored, Sending, is_dir, is_file, names};
+use super::boxes::{Restored, Sending, is_dir, is_file, mkdir, names};
+use super::hands::Hand;
 use super::wire::{Reply, Request};
 use super::{Bus, Peer, Stop, There, asks, say};
 use crate::halves::{carried, plain};
@@ -46,8 +47,8 @@ pub fn gone() -> Reply {
 }
 
 /// An answer with a session's mail, which was claimed for it if there is any.
-fn claimed(sid: &str, body: Value) -> Answer {
-    let claimed = (!body.list("messages").is_empty()).then(|| sid.into());
+fn claimed(hand: Hand<'static>, body: Value) -> Answer {
+    let claimed = (!body.list("messages").is_empty()).then_some(hand);
     Ok(Reply { claimed, ..Reply::new(200, body) })
 }
 
@@ -154,9 +155,8 @@ impl Bus {
             "/sent" | "/inbox" | "/drain" if !is_safe_id(&id) => no(400, texts::BAD_ID),
             "/sent" | "/quarantine" if self.far_work() == Some(true) => Ok(self.leave()),
             "/sent" => ok(object([("sent", Value::Array(self.receipts(&id)?))])),
-            "/inbox" => match self.read_box(&id, (!is_peek).then_some(there)) {
-                Ok(messages) if is_peek => ok(object([("messages", Value::Array(messages))])),
-                Ok(messages) => claimed(&id, object([("messages", Value::Array(messages))])),
+            "/inbox" => match if is_peek { self.unread(&id).map(|mail| (mail, Hand::empty(self, &id))) } else { self.claim_for(&id, there) } {
+                Ok((messages, hand)) => claimed(hand, object([("messages", Value::Array(messages))])),
                 Err(Stop::Unlisted(why)) => {
                     self.say_unlisted(&id, &why);
                     Ok(Reply::new(503, object([("error", string(&why)), ("unreadable", string(&why)), ("messages", Value::Array(Vec::new()))])))
@@ -166,7 +166,7 @@ impl Bus {
             "/drain" => {
                 let got = self.drain(&id, there)?;
                 let Value::Object(mut body) = object([("messages", Value::Array(got.messages)), ("paused", Value::Bool(got.paused))]) else { unreachable!() };
-                let Some(why) = got.unreadable else { return claimed(&id, Value::Object(body)) };
+                let Some(why) = got.unreadable else { return claimed(got.hand, Value::Object(body)) };
                 self.say_unlisted(&id, &why);
                 body.extend([("unreadable".into(), string(&why)), ("error".into(), string(&why))]);
                 Ok(Reply::new(503, Value::Object(body)))
@@ -532,12 +532,24 @@ impl Bus {
                     continue;
                 }
                 let Ok(mail) = Mail::read(&path) else { continue };
-                if string(mail.get("from-id").unwrap_or("")) != *from_id || fs::remove_file(&path).is_err() {
+                if string(mail.get("from-id").unwrap_or("")) != *from_id {
+                    continue;
+                }
+                let gone = self.mailroot().join(&sid).join("tmp").join(id.clone() + texts::RECALLED);
+                let taken = mkdir(gone.parent().unwrap_or(&new)).is_ok_and(|()| {
+                    // no reader claims meanwhile: macOS lets an unlink and a rename of one file both succeed, and then the recipient has
+                    // what its sender is told is gone
+                    let _held = self.lock();
+                    fs::rename(&path, &gone).is_ok()
+                });
+                if !taken {
                     continue;
                 }
                 let to = self.name_for(&sid, Some(&rows()?))?;
                 removed.push(object([("to", string(&to)), ("id", string(&id)), ("body", string(&Bus::gist(&mail.body, 120)))]));
-                self.row("recall", [("id", string(&id)), ("box", string("new"))]);
+                if self.row("recall", [("id", string(&id)), ("box", string("new"))]) {
+                    let _ = fs::remove_file(&gone); // stopped before this, the next start writes the row (sweep_unfinished_writes)
+                }
             }
             self.mark(&sid);
         }
@@ -585,7 +597,7 @@ impl Bus {
         }
         let (mut restored, mut missing, mut unknown) = (Vec::new(), Vec::new(), Vec::new());
         for mid in mids.iter().map(Look::str) {
-            match self.restore(&sid, &mid) {
+            match self.restore(None, &sid, &mid) {
                 Restored::Back => restored.push(mid),
                 Restored::Missing => missing.push(mid),
                 Restored::Unknown => {
@@ -595,7 +607,7 @@ impl Bus {
             }
         }
         if !restored.is_empty() {
-            self.doubt_forget(&sid, &restored);
+            self.doubt_forget(&self.lock(), &sid, &restored);
             say(&fill(texts::RESTORED_STRANDED, &[&sid, &restored.len().to_string(), &restored.join(", ")]));
             self.wake_later(&sid);
         }

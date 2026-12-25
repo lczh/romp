@@ -61,6 +61,7 @@ from datetime import datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import socketserver
 from pathlib import Path
+from threading import get_ident
 
 HOST = "127.0.0.1"
 PORT = int(os.environ.get("ROMP_POSTAL_PORT", "25302"))   # renumbered from 47100 alongside the kernel's port (the user 2026-07-24), same random draw. A bus that cannot bind degrades fleet messaging silently, rather than failing a URL someone is looking at, so a collision here is worth avoiding more, not less.
@@ -79,7 +80,8 @@ MAILROOT = STATE / "mail"
 MAILPENDING = STATE / "mail-pending"   # touch <sid> here IFF that session has unread mail in new/
 MAILHELD = STATE / "mail-held"         # <sid>: one message id per line, claimed into cur/ and not put back because cur/ could not be
 #                                        read (restore's UNKNOWN); the retry loop puts them back once cur/ reads (2026-09-14)
-MAILDOUBT = STATE / "mail-in-doubt"    # <sid>: one message id per line, claimed into cur/ by a push whose /deliver went out and got no
+MAILDOUBT = STATE / "mail-in-doubt"    # <sid>: one message id per line: mail being handed over right now (written down before it leaves
+#                                        new/, see IN HAND), and mail claimed into cur/ by a push whose /deliver went out and got no
 #                                        answer, so the kernel may have queued it; it stays claimed until the kernel answers (2026-11-01)
 WARNED = STATE / "warned-undelivered"  # marker per msg-id we've already warned a sender is STILL UNDELIVERED (one-time)
 LOG = STATE / "server.log"
@@ -548,10 +550,13 @@ def _mark_pending(sid):
             m.touch()
         else:
             m.unlink()                                 # FileNotFoundError lands in the except below like every other fault
+            if not _dir_empty(newd):                   # a send came in after the look above: the marker just removed was its own
+                m.touch()
     except Exception:
         pass
 
 _TL_FAULT = [False]      # transition-only logging for _tl_append (the _PRESENCE_SERVE_WARNED idiom)
+_TL_ONE = threading.Lock()    # one append at a time: on Linux a look at the end can find another row half written, and take it for a cut one
 
 def _tl_append(fname, obj):
     """Append one JSON line to a timeline log. Returns True iff the row LANDED (the OS accepted the
@@ -566,8 +571,12 @@ def _tl_append(fname, obj):
     whether it does."""
     try:
         TLDIR.mkdir(parents=True, exist_ok=True)
-        with open(TLDIR / fname, "a") as fh:
-            fh.write(json.dumps(obj) + "\n")
+        with _TL_ONE, open(TLDIR / fname, "ab+") as fh:
+            end = fh.seek(0, os.SEEK_END)
+            if end:
+                fh.seek(end - 1)
+            cut = end and fh.read(1) != b"\n"        # a full disk cut the last row short: on its line this one would be lost with it
+            fh.write((("\n" if cut else "") + json.dumps(obj) + "\n").encode())
         if _TL_FAULT[0]:
             _TL_FAULT[0] = False
             _log("timeline log %s writes again" % fname)
@@ -637,6 +646,16 @@ def _say_refused_once(site, what, exc):
 
 def _refusal_over(site):
     _REFUSAL_SAID.pop(site, None)
+
+_FAULT_SAID = {}         # where -> the fault said there last, until that place works again
+
+def _say_fault_once(where, text):
+    """One _log line per cause at a place that is passed every few seconds; None: it works, so the next fault is said again."""
+    if text is None:
+        _FAULT_SAID.pop(where, None)
+    elif _FAULT_SAID.get(where) != text:
+        _FAULT_SAID[where] = text
+        _log(text)
 
 _LINK_FALLBACK_SAID = [False]
 
@@ -896,12 +915,26 @@ def _mail_unreadable(f, sid, exc):
     except OSError:
         _say_unreadable_once(f, exc, "inbox %s" % sid)
         return
-    who = _name_for_id(sid) or sid[:8]
-    _refused_notice("mail for %s: %s could not be read (errno %s: %s); moved aside to %s; the sender's "
-                    "receipt reads refused" % (who, f.name, exc.errno, exc.strerror or exc, aside.name))
+    _MOVED_ASIDE.__dict__.setdefault("said", []).append(
+        (sid, "%s could not be read (errno %s: %s); moved aside to %s; the sender's receipt reads refused"
+         % (f.name, exc.errno, exc.strerror or exc, aside.name)))
     _tl_append("messages.jsonl", {"t": int(time.time()), "ev": "bounced", "id": f.name, "to_id": sid,
                                   "why": "%s (errno %s)" % (WHY_INBOX_UNREADABLE, exc.errno)})
     _mark_pending(sid)                               # new/ may be empty now → drop the marker
+    _tell_moved_aside()
+
+_MOVED_ASIDE = threading.local()    # .said: (sid, what happened) for this thread's notices of _mail_unreadable not posted yet
+
+def _tell_moved_aside():
+    """Post them, unless this thread holds _lock (a claim met the file): the name and the notice are two questions to the
+    kernel, which may take seconds over each, and every other claim would wait. The thread calls this again when it has let go."""
+    if _lock._is_owned():
+        return
+    for sid, what in _MOVED_ASIDE.__dict__.pop("said", ()):
+        try:
+            _refused_notice("mail for %s: %s" % (_name_for_id(sid) or sid[:8], what))
+        except Exception as e:                   # the caller may have mail in hand that it has not noted yet (_push)
+            _log("the notice for %s could not be posted: %s" % (sid, e))
 
 def _inbox_fault(err):
     """Whether a BusError is the bus's own 503 for an inbox that cannot be listed (the reason already in the bus's log, once
@@ -926,7 +959,25 @@ def _say_inbox_unreadable_once(sid, why):
 
 def read_box(sid, consume):
     """The unread mail of `sid`'s box, oldest first (consume: claimed into cur/). Raises InboxUnreadable when new/ exists
-    and cannot be listed; the callers answer the fault (never an empty inbox, which the client would read as no mail)."""
+    and cannot be listed; the callers answer the fault (never an empty inbox, which the client would read as no mail).
+    What it claims is in the calling thread's hands until that thread says _settle (IN HAND, at the doubt record)."""
+    if not consume:
+        return _read_box(sid, False, [])
+    listed = []
+    with _lock:
+        try:
+            out = _read_box(sid, True, listed)
+        except BaseException:
+            _settle(sid, listed, doubt=listed)       # some may be claimed: the next retry pass sees to them
+            raise
+        got = {m["id"] for m in out}
+        _settle(sid, [mid for mid in listed if mid not in got])   # recalled before the claim, or moved aside
+    _tell_moved_aside()
+    return out
+
+
+def _read_box(sid, consume, listed):
+    """read_box's walk. `listed` receives the ids written down before the first of them is claimed."""
     if not _safe_id(sid):            # reject traversal in the id from /inbox, /drain
         return []
     if _postal_off(sid):             # isolated: hold mail — don't deliver while the mailbox is off (it waits in new/)
@@ -943,6 +994,9 @@ def read_box(sid, consume):
     except OSError as e:
         raise InboxUnreadable("inbox of %s cannot be listed (%s: %s)" % (sid, type(e).__name__, str(e)[:120]))
     _INBOX_UNREADABLE_SAID.discard(sid)                   # listed: a later fault is a new spell
+    if consume and entries:
+        listed += [f.name for f in entries]
+        _take(sid, listed)
     for f in entries:
         if not f.is_file():
             continue
@@ -1025,17 +1079,18 @@ def restore(sid, mid):
         head = src.read_text(errors="replace").partition("\n\n")[0]
     except OSError:
         head = ""
-    try:
-        (MAILROOT / sid / "new").mkdir(parents=True, exist_ok=True)
-        src.rename(MAILROOT / sid / "new" / mid)
-    except FileNotFoundError:
-        return RESTORE_MISSING
-    except OSError as e:
-        _log("restore of %s for %s: the move back to new/ failed (%s); the claim stands for the next sweep" % (mid, sid, type(e).__name__))
-        return RESTORE_UNKNOWN
-    # The exec stamp said "the recipient read it"; it didn't. Retract it so the sender's receipt
-    # reads pending again (_sent_receipts drops an exec that a later unexec retracts).
-    _tl_append("messages.jsonl", {"t": int(time.time()), "ev": "unexec", "id": mid})
+    with _lock:                          # no reader takes it before the row: its own exec row would come first and read retracted
+        try:
+            (MAILROOT / sid / "new").mkdir(parents=True, exist_ok=True)
+            src.rename(MAILROOT / sid / "new" / mid)
+        except FileNotFoundError:
+            return RESTORE_MISSING
+        except OSError as e:
+            _log("restore of %s for %s: the move back to new/ failed (%s); the claim stands for the next sweep" % (mid, sid, type(e).__name__))
+            return RESTORE_UNKNOWN
+        # The exec stamp said "the recipient read it"; it didn't. Retract it so the sender's receipt
+        # reads pending again (_sent_receipts drops an exec that a later unexec retracts).
+        _tl_append("messages.jsonl", {"t": int(time.time()), "ev": "unexec", "id": mid})
     meta = {}
     for ln in head.splitlines():
         k, _, v = ln.partition(": "); meta[k.lower()] = v
@@ -1225,7 +1280,7 @@ def format_receipts(recs):
 
 HEARTBEATS = {}        # id -> (name, last_seen_epoch)   (remote presence)
 STREAKS = {}           # id -> (count, last_epoch)        (loop guard)
-_lock = threading.Lock()
+_lock = threading.RLock()   # reentrant: a claim holds it from the record to its last row (read_box), and the record's helpers lock too
 
 def _kernel_sessions(threads=False):
     """LIVE romp sessions (Claude Code and Codex) from the kernel's unified GET /sessions — the kernel owns
@@ -2005,6 +2060,8 @@ def _outbox_addressed(to, host, msg):
     return _addr_matches({"name": msg.get("to") or "",
                           "id": str(msg.get("toId") or "").rsplit(":", 1)[-1]}, bare)
 
+RECALLED = ".tmp-recalled"   # tmp/<mid> or outbox/<host>/<mid>.json with this after it: taken back by its sender, the row not written yet
+
 def _recall(from_id, to, mid, kept=None):
     """Unsend UNREAD mail: delete messages still sitting in a recipient's `new/`
     (queued or parked) that were sent BY from_id. With `to`, scope to that one
@@ -2090,12 +2147,16 @@ def _recall(from_id, to, mid, kept=None):
                 k, _, v = ln.partition(": "); meta[k.lower()] = v
             if meta.get("from-id", "") != from_id:    # only the sender can recall their own
                 continue
+            gone = MAILROOT / rid / "tmp" / (f.name + RECALLED)
             try:
-                f.unlink()
+                gone.parent.mkdir(exist_ok=True)
+                with _lock:                              # no reader claims meanwhile: macOS lets an unlink and a rename of one
+                    os.rename(f, gone)                   # file both succeed, and the recipient had what the sender was told was gone
             except Exception:
                 continue
             removed.append({"to": _name_for_id(rid, rows=_rows()), "id": f.name, "body": " ".join(body.split())[:120]})
-            _tl_append("messages.jsonl", {"t": int(time.time()), "ev": "recall", "id": f.name, "box": "new"})
+            if _tl_append("messages.jsonl", {"t": int(time.time()), "ev": "recall", "id": f.name, "box": "new"}):
+                gone.unlink(missing_ok=True)             # stopped before this, the next start writes the row (_sweep_unfinished_writes)
         _mark_pending(rid)         # recall may have emptied new/ -> reconcile the marker
     if peers_on() and OUTBOX.is_dir():
         # A recall that beats the truck wins: parked cross-host mail is still local, so the sender
@@ -2125,14 +2186,16 @@ def _recall(from_id, to, mid, kept=None):
                                          "why": (WHY_CARRIED if msg.get("carried") else WHY_IN_FLIGHT) % hostdir.name,
                                          "body": " ".join((msg.get("body") or "").split())[:120]})
                         continue                     # it stays; no row: nothing about it changed
+                    gone = f.with_name(f.name + RECALLED)
                     try:
-                        f.unlink()
+                        os.rename(f, gone)
                     except Exception:
                         continue
                 removed.append({"to": "%s:%s" % (hostdir.name, msg.get("to") or "?"), "id": f.stem,
                                 "body": " ".join((msg.get("body") or "").split())[:120]})
-                _tl_append("messages.jsonl", {"t": int(time.time()), "ev": "recall", "id": f.stem,
-                                              "box": "outbox", "host": hostdir.name})
+                if _tl_append("messages.jsonl", {"t": int(time.time()), "ev": "recall", "id": f.stem,
+                                                 "box": "outbox", "host": hostdir.name}):
+                    gone.unlink(missing_ok=True)         # as above
     return removed
 
 def _relay_marker_sent_row(from_id, marker):
@@ -2231,6 +2294,11 @@ def _drain(sid):
     # Loop guard: cap rapid auto-deliveries so two chatty agents can't volley
     # forever. Over the cap -> pause (don't consume); after a quiet window the
     # streak resets and delivery resumes.
+    res = _drain_locked(sid)
+    _tell_moved_aside()
+    return res
+
+def _drain_locked(sid):
     with _lock:
         try:
             peek = read_box(sid, consume=False)
@@ -2398,6 +2466,55 @@ def _sweep_orphans():
                 shutil.rmtree(box, ignore_errors=True)
         except Exception:
             pass
+    _sweep_gone_doubts(live, by_id)
+
+WHY_CUT_AND_GONE = "the session ended while the message was being handed over; it may not have been read"
+WHY_CUT_AND_AFAR = "handing it over to the session's host was cut short and nothing says that it arrived; it may not have been read"
+
+_DOUBT_GONE = {}   # sid -> since when (monotonic) no sweep has seen it in an answered listing
+
+def _sweep_gone_doubts(live, by_id):
+    """The orphan sweep's half for mail in doubt (IN HAND): the retry pass asks the kernel about a session it lists, and
+    nobody asks about one that is gone, or that runs on another host. Once no sweep has seen it for ORPHAN_GRACE, the sender
+    is told what is known, a bounced row says so, and the id leaves the record. (Not by the record's age: one that had stood
+    that long, for a session waiting at a question, was given up at the first listing that lacked the session.) The message
+    stays in cur/. Mail parked for a revival (X-Park) waits for it, as in new/."""
+    afar = _with_remote_presence(list(live))
+    sids = _doubt_sids()
+    for sid in [s for s in _DOUBT_GONE if s in by_id or s not in sids]:
+        del _DOUBT_GONE[sid]
+    for sid in sids:
+        if sid in by_id or time.monotonic() - _DOUBT_GONE.setdefault(sid, time.monotonic()) < ORPHAN_GRACE:
+            continue
+        to = _name_for_id(sid, rows=afar)
+        why = WHY_CUT_AND_AFAR if any(a["id"] == sid for a in afar) else WHY_CUT_AND_GONE
+        mids = _doubt_open(sid, take=True)
+        unsure = list(mids)
+        try:
+            for mid in mids:
+                state, m = _claimed_mail(sid, mid)
+                if state == "unreadable" or (m and m["park"]) or (m and not _tell_cut_and_gone(m, to, why, by_id)):
+                    continue
+                unsure.remove(mid)
+        finally:
+            _settle(sid, mids, doubt=unsure)
+
+def _tell_cut_and_gone(m, to, why, by_id):
+    """One message of _sweep_gone_doubts: the note to its live sender, then its rows. False: not recorded, the next sweep tries again."""
+    s = by_id.get(m["from_id"])
+    if s:
+        note = ("↩ MAY NOT HAVE ARRIVED — your message to '%s': %s. Resend or route elsewhere if it matters.\nOriginal: %s"
+                % (to, why, " ".join(m["body"].split())[:160]))
+        try:
+            deliver(s["id"], "Romp Postal Service", "", note)
+        except DeliveryNotRecorded as e:
+            _say_refused_once("orphan sweep", "the note for %s" % m["id"], e)
+            return False
+        threading.Thread(target=_push, args=(s["id"], s), daemon=True).start()
+        _refusal_over("orphan sweep")
+    # the claim's exec row said "read"; retracted as _bounce_oversize retracts it, so the receipt reads bounced
+    _tl_append("messages.jsonl", {"t": int(time.time()), "ev": "unexec", "id": m["id"]})
+    return _tl_append("messages.jsonl", {"t": int(time.time()), "ev": "bounced", "id": m["id"], "to": to, "why": why})
 
 
 def _warn_stuck_mail():
@@ -2646,8 +2763,18 @@ def _bounce_oversize(sid, m, reply_tool=False):
 # stays claimed in cur/, out of every reader of new/, and its id is recorded in mail-in-doubt/<sid> (on disk, so a bus restart
 # does not strand it) until the kernel answers a re-post of it: taken, it was delivered; any other answer is about this mail
 # (an earlier post still in flight answers busy), so it goes back in new/ for the drain under its own id.
+#
+# IN HAND (2026-12-25). The same record names every message from before it leaves new/ until it is handed over (the kernel took it,
+# or the last byte of /drain's or /inbox's answer is out) or is back in new/. A bus stopped in between, and every restart stops one,
+# used to leave the mail in cur/, where no start looks: nobody got it, and its sender read "pending" or "read". Now the next bus finds
+# it in the record and asks the kernel about it, which knows the ids it took. What this process itself is handing over is in
+# _IN_HAND as well, and nobody asks about that.
 _DOUBT_ASKING = set()   # sids a push is asking the kernel about right now: one asker per session
 _DOUBT_FAULT_SAID = set()   # sids whose unreadable record was said (cleared by its next clean read)
+_DOUBT_UNWRITTEN = [False]  # the record's write fault said once per spell: it is written for every delivery
+_IN_HAND = {}           # (sid, mid) -> the thread handing it over. A message put back and taken again is its last taker's to settle
+_DOUBT_REFUSED = {}     # sid -> since when (monotonic) the kernel has refused every ask about its mail with a status
+DOUBT_PATIENCE = 60     # seconds of that before all of it goes back in new/: a duplicate beats mail nobody receives
 
 
 def _doubt_read(sid):
@@ -2655,7 +2782,7 @@ def _doubt_read(sid):
     then records nothing new and asks about nothing, so it puts mail back as it did before the record existed, and the
     next pass reads the record again (said once per fault spell)."""
     try:
-        text = (MAILDOUBT / sid).read_text()
+        text = (MAILDOUBT / sid).read_text(errors="replace")   # a damaged line is no id and is passed over, not a fault
     except FileNotFoundError:
         _DOUBT_FAULT_SAID.discard(sid)
         return []
@@ -2665,6 +2792,9 @@ def _doubt_read(sid):
             _log("mail in doubt for %s: its record cannot be read (%s); asked about once it reads" % (sid, type(e).__name__))
         return None
     _DOUBT_FAULT_SAID.discard(sid)
+    bad = [m for m in text.split() if not _safe_id(m)]
+    _say_fault_once("doubt record " + sid, "mail in doubt for %s: %d entries of its record are no message ids and are passed over"
+                    % (sid, len(bad)) if bad else None)
     return list(dict.fromkeys(m for m in text.split() if _safe_id(m)))
 
 
@@ -2679,9 +2809,12 @@ def _doubt_write(sid, mids):
         tmp = MAILDOUBT / (".%s.tmp" % sid)          # a leading dot: never read as a session's record (_safe_id)
         tmp.write_text("".join(m + "\n" for m in mids))
         os.replace(tmp, p)
+        _DOUBT_UNWRITTEN[0] = False
         return True
     except OSError as e:
-        _log("mail in doubt for %s: its record could not be written (%s)" % (sid, type(e).__name__))
+        if not _DOUBT_UNWRITTEN[0]:
+            _DOUBT_UNWRITTEN[0] = True
+            _log("mail in doubt for %s: its record could not be written (%s)" % (sid, type(e).__name__))
         return False
 
 
@@ -2691,31 +2824,71 @@ def _doubt_add(sid, mids):
         return False
     with _lock:
         have = _doubt_read(sid)
-        return have is not None and _doubt_write(sid, list(dict.fromkeys(have + list(mids))))
+        return have is not None and (set(mids) <= set(have) or _doubt_write(sid, list(dict.fromkeys(have + list(mids)))))
 
 
 def _doubt_forget(sid, mids):
-    """Drop `mids` from the record: the kernel has answered for them, or they went back in new/."""
-    gone = set(mids)
+    """Drop `mids` from the record: the kernel has answered for them, or they went back in new/. One that a thread has in
+    hand was taken again since and stays: that thread settles it."""
     with _lock:
-        have = _doubt_read(sid)
+        gone = {m for m in mids if (sid, m) not in _IN_HAND}
+        have = _doubt_read(sid) if gone else None
         if have and gone & set(have):
             _doubt_write(sid, [m for m in have if m not in gone])
 
 
+def _take(sid, mids):
+    """`mids` are about to leave new/ in this thread's hands: written down first. A record that cannot be written stops no
+    mail, and a name that is no id (nothing here writes one) is claimed without it."""
+    mids = [m for m in mids if _safe_id(m)]
+    with _lock:
+        _IN_HAND.update(((sid, m), get_ident()) for m in mids)
+        _doubt_add(sid, mids)
+
+
+def _settle(sid, mids, doubt=()):
+    """This thread is done with `mids`: they leave its hands and the record, but for those in `doubt`, which stay in the
+    record for the next retry pass to ask about. One that another thread has taken since is not this thread's any more."""
+    with _lock:
+        mine = [m for m in mids if _IN_HAND.get((sid, m)) == get_ident()]
+        for m in mine:
+            del _IN_HAND[(sid, m)]
+        _doubt_forget(sid, [m for m in mine if m not in doubt])
+
+
+def _doubt_open(sid, take=False):
+    """The ids in doubt for `sid` that no thread of this bus has in hand; `take`: this thread has them now."""
+    with _lock:
+        mids = [m for m in _doubt_read(sid) or [] if (sid, m) not in _IN_HAND]
+        if take:
+            _IN_HAND.update(((sid, m), get_ident()) for m in mids)
+        return mids
+
+
 def _doubt_sids():
-    """The sessions with mail in doubt."""
+    """The sessions with mail in doubt that nobody has in hand."""
     try:
-        return [f.name for f in MAILDOUBT.iterdir() if f.is_file() and _safe_id(f.name)] if MAILDOUBT.is_dir() else []
+        sids = [f.name for f in MAILDOUBT.iterdir() if f.is_file() and _safe_id(f.name)] if MAILDOUBT.is_dir() else []
     except OSError:
         return []
+    open_ = []
+    for sid in sids:
+        try:
+            if _doubt_open(sid):
+                open_.append(sid)
+        except Exception as e:                       # one record's fault is not the others'
+            _say_fault_once("doubt " + sid, "mail in doubt for %s: its record cannot be used (%s: %s)" % (sid, type(e).__name__, e))
+    return open_
 
 
 def _claimed_mail(sid, mid):
-    """(state, entry) for a message claimed into cur/: 'present' with its entry, 'missing' (handed back or swept), or
-    'unreadable'."""
+    """(state, entry) for a message in doubt that this thread took (_doubt_open): 'present' with its entry, 'missing' (still
+    or again in new/, taken from there by another reader since, or swept), or 'unreadable'."""
     try:
-        text = (MAILROOT / sid / "cur" / mid).read_text(errors="replace")
+        with _lock:
+            if _IN_HAND.get((sid, mid)) != get_ident():
+                return "missing", None
+            text = (MAILROOT / sid / "cur" / mid).read_text(errors="replace")
     except FileNotFoundError:
         return "missing", None
     except OSError:
@@ -2747,38 +2920,53 @@ def _put_back(sid, msgs):
 
 def _ask_about_doubt(sid, reply_tool):
     """Re-post each message in doubt for `sid`, one per banner so each gets its own answer. Taken: delivered, it stays
-    claimed. No answer again, busy, or a kernel that cannot be reached: still in doubt (the first post's fate is still
-    unknown). Anything else (not injected, a refusal) is the kernel's answer about this mail: back in new/ for the drain.
+    claimed. No answer again, busy, a refusal with a status, or a kernel that cannot be reached: still in doubt (the first
+    post's fate is still unknown). Not injected is the kernel's answer about this mail, and mail too large to have been
+    posted needs none: back in new/ for the drain. So does all of it once the kernel has refused for DOUBT_PATIENCE, one
+    clock for the session: only an answer about the mail stops it, not a timeout between two refusals.
     Returns (landed, settled): how many the kernel took, and whether nothing is in doubt any more and nothing went back,
     the push's cue to go on to newer mail."""
     with _lock:
         if sid in _DOUBT_ASKING:
             return 0, False                          # another push is asking: it settles them
-        mids = _doubt_read(sid)
+        mids = _doubt_open(sid, take=True)
         if not mids:
+            _DOUBT_REFUSED.pop(sid, None)
             return 0, True                           # none, or a record that cannot be read (its mail waits until it reads)
         _DOUBT_ASKING.add(sid)
-    landed, done, back, settled = 0, [], [], True
+    landed, back, settled, spent = 0, [], True, False
     try:
         for mid in mids:
             state, m = _claimed_mail(sid, mid)
-            if state == "missing":                   # handed back by the kernel (restore_stranded) or swept: nothing to ask
-                done.append(mid)
+            if state == "missing":                   # handed back by the kernel (restore_stranded), or never claimed: nothing to ask
+                _settle(sid, [mid])
                 continue
             if state == "unreadable":
                 settled = False
                 break
+            if spent or _deliver_body_bytes(sid, [m], reply_tool) > _PUSH_MAX_BYTES:
+                settled = False                      # too large: no post ever carried it, a stop cut a drain, or its bounce, short
+                back.append(m)
+                continue
             resp = _kernel_post("/deliver", {"id": sid, "text": format_push([m], reply_tool)}, timeout=12)
             if resp and resp.get("injected"):
                 landed += 1
-                done.append(mid)
+                _DOUBT_REFUSED.pop(sid, None)
+                _settle(sid, [mid])
                 continue
             settled = False
-            if resp is None or resp.get("unanswered") or resp.get("busy"):
+            if resp is None or resp.get("unanswered"):
+                break
+            if resp.get("status"):                   # a refusal of this ask is no word about the first post, which it may have taken
+                if time.monotonic() - _DOUBT_REFUSED.setdefault(sid, time.monotonic()) < DOUBT_PATIENCE:
+                    break
+                spent = True                         # this one and all after it go back
+            _DOUBT_REFUSED.pop(sid, None)
+            if resp.get("busy"):
                 break
             back.append(m)
         unknown = _put_back(sid, back)               # first, then forget: a restart in between re-asks, never strands
-        _doubt_forget(sid, done + [m["id"] for m in back])
+        _settle(sid, [m["id"] for m in back])
         if landed or back:
             _log("push to %s: %d message(s) in doubt answered as taken%s" % (
                 sid, landed, ("; %d not taken, restored for the drain backstop%s" % (
@@ -2786,6 +2974,7 @@ def _ask_about_doubt(sid, reply_tool):
                     if back else ""))
     finally:
         with _lock:
+            _settle(sid, mids, doubt=mids)           # what is left of them stays in doubt
             _DOUBT_ASKING.discard(sid)
     return landed, settled
 
@@ -2822,6 +3011,7 @@ def _push(sid, agent):
     # tunnel, and the OWNING kernel decides whether the session takes the wake and tells us whether it did.
     if not agent.get("remote") and agent.get("state", "") not in ("waiting", "idle", "working"):
         return False                                          # a permission ask / unknown state → drain later
+    mids = unsure = []                                        # what this push claims, and what of it stays in the record at the end
     try:
         reply_tool = agent.get("backend") == "codex"      # a Codex recipient replies through its send_message tool
         landed, settled = _ask_about_doubt(sid, reply_tool)
@@ -2834,6 +3024,7 @@ def _push(sid, agent):
         msgs = res.get("messages", [])
         if not msgs:
             return bool(landed) and not res.get("paused")     # nothing, or loop-guard paused
+        mids = unsure = [m.get("id") for m in msgs]
         # A chunk that went back to new/ after its post did not land goes out again as itself, ahead of newer mail
         # (2026-10-27): a kernel that took it and answered late knows those ids and answers without delivering them
         # twice, which it cannot do for a banner that mixes them with mail it has never seen. Mail in doubt never
@@ -2844,11 +3035,12 @@ def _push(sid, agent):
         chunks, oversize = chunks + newer, oversize + newer_oversize
         for m in oversize:
             _bounce_oversize(sid, m, reply_tool)
-        held, cause, doubt = [], "", 0
+        held, cause, doubt = [], "", []
         for i, chunk in enumerate(chunks):
             resp = _kernel_post("/deliver", {"id": sid, "text": format_push(chunk, reply_tool)}, timeout=12)
             if resp and resp.get("injected"):
                 landed += len(chunk)
+                _settle(sid, [m.get("id") for m in chunk])
                 continue
             held = [m for c in chunks[i:] for m in c]
             if resp is None:
@@ -2858,7 +3050,7 @@ def _push(sid, agent):
                 # Only a session of this host's kernel: a remote one is not in the retry pass's listing, so nothing would
                 # ask about its mail again, and the forwarding branch of /deliver passes on neither busy nor a timeout.
                 if not agent.get("remote") and _doubt_add(sid, [m.get("id") for m in chunk]):
-                    doubt, held = len(chunk), held[len(chunk):]   # the kernel may have queued it: kept claimed, in doubt
+                    doubt, held = [m.get("id") for m in chunk], held[len(chunk):]   # the kernel may have queued it: kept claimed, in doubt
             elif resp.get("status"):
                 cause = "kernel answered HTTP %s" % resp["status"]   # the reason is in _kernel_post's line
             else:
@@ -2867,17 +3059,21 @@ def _push(sid, agent):
                 _PUSH_UNLANDED[sid] = {m.get("id") for m in chunk if m.get("id")}
             break
         if not held and not doubt:
+            unsure = []
             return bool(landed)
         # Not injected → UNCLAIM (_put_back), every message that is not in doubt.
         unknown = _put_back(sid, held)
+        unsure = doubt
         _log("push to %s deferred (%s); %d msg(s) restored for the drain backstop%s%s%s"
              % (sid, cause, len(held) - unknown, (" after %d landed" % landed) if landed else "",
-                ("; %d kept claimed until the kernel answers for them" % doubt) if doubt else "",
+                ("; %d kept claimed until the kernel answers for them" % len(doubt)) if doubt else "",
                 ("; %d could not be answered for (cur/ unreadable), held for the retry loop" % unknown) if unknown else ""))
         return False
     except Exception as e:
         _log("push error for %s: %s" % (sid, e))
         return False
+    finally:
+        _settle(sid, mids, doubt=unsure)                      # a fault above leaves in doubt whatever was not settled yet
 
 WAKE_TIMEOUT = int(os.environ.get("ROMP_POSTAL_WAKE_TIMEOUT", "45"))
 
@@ -3029,6 +3225,37 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
+    def _send_mail(self, sid, obj):
+        """Answer with mail this thread just claimed: settled once the answer is written out whole. A client that has gone by
+        now gets none, and its mail goes back in new/; one that goes during the answer leaves it in doubt, and the next retry
+        pass takes it to the session."""
+        mids = [m.get("id") for m in obj["messages"]]
+        unsure = mids
+        try:
+            if mids and self._client_left(sid):
+                _put_back(sid, obj["messages"])
+            else:
+                self._send(obj)
+            unsure = []
+        finally:
+            _settle(sid, mids, doubt=unsure)
+            _tell_moved_aside()
+
+    def _client_left(self, sid):
+        """Whether the client hung up without waiting for its answer (a turn-end hook past its time limit). Asked under _lock
+        right before a claim (the wait for it may outlast the client) and again before the answer is written: the socket
+        takes an answer nobody reads without a fault, so mail claimed for it would count as handed over."""
+        sock = getattr(self, "connection", None)     # none on a unit test's handler
+        try:
+            left = sock is not None and sock.recv(1, socket.MSG_PEEK | socket.MSG_DONTWAIT) == b""
+        except BlockingIOError:
+            left = False
+        except OSError:
+            left = True
+        if left:
+            _log("read for %s: its client hung up first; its mail stays unread" % sid)
+        return left
+
     def _body(self):
         """The request body as the JSON object every route expects, read only within bounds -- the
         kernel's _read_post_body, mirrored. Refused as _RefusedBody(status, error), each before or
@@ -3143,7 +3370,11 @@ class Handler(BaseHTTPRequestHandler):
             if not _safe_id(sid):
                 return self._send({"error": "missing or invalid id"}, 400)
             try:
-                return self._send({"messages": read_box(sid, consume=not peek)})
+                if peek:
+                    return self._send({"messages": read_box(sid, consume=False)})
+                with _lock:
+                    msgs = None if self._client_left(sid) else read_box(sid, consume=True)
+                return None if msgs is None else self._send_mail(sid, {"messages": msgs})
             except InboxUnreadable as e:
                 # a fault the client can show (the MCP tool and `romp mail inbox` surface the error text; the pages
                 # read `unreadable`), never an empty inbox where mail sits unread; the next poll retries. The BUS log
@@ -3154,11 +3385,14 @@ class Handler(BaseHTTPRequestHandler):
             sid = (q.get("id") or [""])[0]
             if not _safe_id(sid):
                 return self._send({"error": "missing or invalid id"}, 400)
-            res = _drain(sid)
+            with _lock:
+                res = None if self._client_left(sid) else _drain(sid)
+            if res is None:
+                return
             if res.get("unreadable"):
                 _say_inbox_unreadable_once(sid, res["unreadable"])   # the bus log carries the reason once per spell
                 return self._send(dict(res, error=res["unreadable"]), 503)
-            return self._send(res)
+            return self._send_mail(sid, res)
         if u.path == "/quarantine":                # held inbound mail from directed peers (kernel reads the
             return self._send({"held": quarantine_list()})   # dir directly for cards; this is for introspection/tests
         self._send({"error": "not found"}, 404)
@@ -3520,7 +3754,7 @@ def _hold_claim(sid, mid):
     try:
         MAILHELD.mkdir(parents=True, exist_ok=True)
         m = MAILHELD / sid
-        have = set(m.read_text().split()) if m.exists() else set()
+        have = set(m.read_text(errors="replace").split()) if m.exists() else set()
         if mid not in have:
             with open(m, "a") as f:
                 f.write(mid + "\n")
@@ -3541,7 +3775,7 @@ def _retry_held_claims():
     for m in markers:
         sid = m.name
         try:
-            mids = [x for x in m.read_text().split() if _safe_id(x)]
+            mids = [x for x in m.read_text(errors="replace").split() if _safe_id(x)]
         except OSError:
             continue
         keep = []
@@ -3583,9 +3817,16 @@ def _retry_pending():
     doubt = _doubt_sids()
     if doubt and _push_disabled():
         for sid in doubt:                      # no push will ask the kernel again: the drain takes them (a duplicate is the
-            got = [(mid,) + _claimed_mail(sid, mid) for mid in _doubt_read(sid) or []]   # lesser fault than mail nobody gets)
-            _put_back(sid, [m for _, st, m in got if st == "present"])
-            _doubt_forget(sid, [mid for mid, st, _ in got if st != "unreadable"])
+            mids = unsure = _doubt_open(sid, take=True)       # lesser fault than mail nobody gets)
+            try:
+                got = [(mid,) + _claimed_mail(sid, mid) for mid in mids]
+                _put_back(sid, [m for _, st, m in got if st == "present"])
+                unsure = [mid for mid, st, _ in got if st == "unreadable"]
+                _say_fault_once("retry " + sid, None)
+            except Exception as e:
+                _say_fault_once("retry " + sid, "mail in doubt for %s could not be put back: %s" % (sid, e))
+            finally:
+                _settle(sid, mids, doubt=unsure)
         doubt = []
     markers = [m.name for m in MAILPENDING.iterdir() if m.is_file()] if MAILPENDING.is_dir() else []
     if not markers and not doubt:
@@ -3606,16 +3847,18 @@ def _retry_pending():
         if sid in live:
             try:
                 _push(sid, live[sid])          # re-attempt; the kernel defers again if still unsafe
+                _say_fault_once("retry " + sid, None)
             except Exception as e:
-                _log("retry push to %s failed: %s" % (sid, e))
+                _say_fault_once("retry " + sid, "retry push to %s failed: %s" % (sid, e))
 
 def _retry_loop():
     while True:
         time.sleep(RETRY_INTERVAL)
         try:
             _retry_pending()
-        except Exception:
-            pass
+            _say_fault_once("retry pass", None)
+        except Exception as e:
+            _say_fault_once("retry pass", "the retry pass failed: %s: %s" % (type(e).__name__, e))
 
 def _reconcile_markers():
     """One-time sync of every pending-mail marker to the actual new/ boxes — so mail
@@ -3723,7 +3966,8 @@ def _sweep_unfinished_writes():
     temp is removed (never published: it may be half-written), its id's ledger is closed when a sent
     row stands with no terminal row yet, each is said on stderr, and one bell row reports the sweep.
     A readbox temp is removed and said; a receipt is not a message. The `.corrupt-*` sidecars are
-    evidence and are never touched."""
+    evidence and are never touched. A recall cut before its row left the message under a name ending in RECALLED: the row
+    is written now."""
     sent, ended = set(), set()
     try:
         for line in (TLDIR / "messages.jsonl").read_text(errors="replace").splitlines():
@@ -3748,6 +3992,11 @@ def _sweep_unfinished_writes():
                 return True
         return False
 
+    def _recalled(f, mid, **where):
+        if mid in ended or _tl_append("messages.jsonl", {"t": int(time.time()), "ev": "recall", "id": mid, **where}):
+            ended.add(mid)
+            f.unlink(missing_ok=True)
+
     removed, closed, standing, recovered, standing_records = 0, 0, 0, 0, 0
     try:
         boxes = [b for b in MAILROOT.iterdir() if b.is_dir()] if MAILROOT.is_dir() else []
@@ -3760,6 +4009,9 @@ def _sweep_unfinished_writes():
         except OSError:
             temps = []
         for f in temps:
+            if f.name.endswith(RECALLED):
+                _recalled(f, f.name[:-len(RECALLED)], box="new")
+                continue
             states = (_record_state(box / "new" / f.name), _record_state(box / "cur" / f.name))
             if "unreadable" in states and "present" not in states:
                 # new/ or cur/ cannot be searched: whether the message reached the inbox is UNKNOWN, so the temp and
@@ -3798,6 +4050,9 @@ def _sweep_unfinished_writes():
                 continue
             for f in temps:
                 mid = f.name.split(".json.tmp-", 1)[0]
+                if f.name.endswith(RECALLED):
+                    _recalled(f, mid, box="outbox", host=hostdir.name)
+                    continue
                 state = _record_state(hostdir / (mid + ".json"))
                 if state == "unreadable":
                     _log("unfinished %s record %s for %s left at start: the record cannot be read, so whether it stands is unknown"
@@ -3838,6 +4093,42 @@ def _sweep_unfinished_writes():
                      "after the publish); each has its row now" % recovered)
     if parts:
         _refused_notice("mail service start: %s (the log names each)" % "; ".join(parts))
+
+def _undo_cut_claims():
+    """Bus start, the port bound, so no other bus is at work on this state: the mail the last one had in hand (IN HAND). The
+    retry pass asks the kernel about it, but for what is settled already. A claim with no exec row was cut before anybody
+    was given the mail: back in new/, unread as its sender reads it. A message with a bounce row is over. An id that is not
+    in cur/ is nobody's to ask about: it is back in new/, or was never claimed, or is gone."""
+    left = {sid: _doubt_open(sid) for sid in _doubt_sids()}
+    if not left:
+        return
+    last = None                                      # id -> its last exec, unexec or bounced row; None: the ledger cannot be read
+    try:
+        lines = (TLDIR / "messages.jsonl").read_text(errors="replace").splitlines()
+        last = {}
+        for line in lines:
+            try:
+                o = json.loads(line)
+            except ValueError:
+                continue
+            if isinstance(o, dict) and o.get("ev") in ("exec", "unexec", "bounced"):
+                last[str(o.get("id"))] = o["ev"]
+    except OSError:
+        pass
+    for sid, mids in left.items():
+        over = []
+        for mid in mids:
+            cur, row = MAILROOT / sid / "cur" / mid, (last or {}).get(mid, "unexec")
+            if last is not None and row == "unexec" and _record_state(cur) == "present":
+                try:
+                    os.rename(cur, MAILROOT / sid / "new" / mid)
+                    _mark_pending(sid)
+                except OSError:
+                    pass                             # it stays claimed, and is asked about
+            if row == "bounced" or _record_state(cur) == "missing":
+                over.append(mid)
+        _doubt_forget(sid, over)
+
 
 TESTS_ROOT_MARK = "romp-tests-"   # the test runner's temporary roots (/tmp/romp-tests-*): a state root under one belongs to a test
 DEFAULT_PORT = 25302              # the machine's fixed bus port, the one every real client dials
@@ -3935,6 +4226,10 @@ def serve():
     except OSError as e:
         _log("bus already running on %d (%s)" % (PORT, e))
         return 0
+    try:
+        _undo_cut_claims()
+    except Exception as e:                 # no fault in what the last bus left keeps this one from serving
+        _log("the mail the last bus had in hand could not be sorted: %s: %s" % (type(e).__name__, e))
     try:
         PIDFILE.write_text(str(os.getpid()))
     except Exception:
@@ -6667,7 +6962,10 @@ def main(argv):
     if cmd == "drain":   return cli_drain(rest)
     if cmd == "wake":    return cli_wake(rest)        # SessionStart revive hook: force-deliver on resume
     if cmd == "sweep":   _sweep_orphans(); return 0      # bounce orphaned mail (also runs in the monitor)
-    if cmd == "retry":   _retry_pending(); return 0      # re-deliver deferred/stranded mail (also runs every RETRY_INTERVAL)
+    if cmd == "retry":                                   # re-deliver deferred/stranded mail (also runs every RETRY_INTERVAL)
+        if ping():                                       # that bus has mail in hand which only it knows of (_IN_HAND)
+            print("a bus is running on port %d and retries by itself every %d s: nothing done" % (PORT, RETRY_INTERVAL)); return 0
+        _retry_pending(); return 0
     if cmd in ("-h", "--help", "help"):
         print(USAGE); return 0
     if cmd == "send":              rc = cli_send(rest)

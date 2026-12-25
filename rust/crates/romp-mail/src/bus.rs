@@ -13,6 +13,7 @@
 //! wire     a request read and an answer written as Python's http.server does
 //! asks     what is asked of the kernel
 //! boxes    the mailboxes: every change to a file
+//! hands    who has a message in hand, and the record of it
 //! push     mail handed to a session
 //! routes   what the bus is asked
 //! watch    the half-minute pass
@@ -22,6 +23,7 @@ mod asks;
 mod boxes;
 mod clock;
 mod gate;
+mod hands;
 mod push;
 mod routes;
 mod start;
@@ -39,6 +41,7 @@ use crate::state::{self, Part, State};
 use crate::{Odd, sys, texts};
 use clock::{Clock, Loop};
 use gate::Gate;
+use hands::{Hand, Hands};
 use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;
 use std::fs;
@@ -75,6 +78,12 @@ impl Stop {
             Stop::Refused(s) | Stop::Unlisted(s) | Stop::Fault(s) => s,
             Stop::Gone => "the client has gone",
         }
+    }
+
+    /// `type(e).__name__`, for an error of the system's by the number its text begins with.
+    pub fn kind(&self) -> &'static str {
+        let number = self.text().strip_prefix("[Errno ").and_then(|t| t.split_once(']')).and_then(|(n, _)| n.parse().ok());
+        number.map_or("Exception", |n| boxes::kind(&std::io::Error::from_raw_os_error(n)))
     }
 }
 
@@ -114,10 +123,10 @@ pub struct Peer {
     is_origin_only: bool,
 }
 
-/// Held for the whole of a drain and for each change of a record of mail in doubt, as Python's one lock is, its calls to the kernel
-/// included. The other two locks there guard the cross-host half.
+/// Python's one lock (the other two there guard the cross-host half): held for the whole of a claim, from its record to its last row, for
+/// each change of a record, and for a recall's rename. Nobody asks the kernel anything under it.
 #[derive(Default)]
-struct Drains {
+pub struct Drains {
     /// A session's drains in a row, and when the last was.
     streaks: HashMap<String, (usize, f64)>,
     /// The sessions whose mail in doubt is being asked about.
@@ -134,12 +143,22 @@ struct Memory {
     had_sessions: Option<bool>,
     /// The ids of each session's last post that did not land.
     unlanded: HashMap<String, HashSet<String>>,
+    /// The mail this process is handing over.
+    hands: Hands,
+    /// The sessions about whose mail the kernel has refused every question with a status, and since when by the steady clock.
+    refusing: HashMap<String, f64>,
+    /// The sessions with mail in doubt that no answered listing has had, and since which sweep, by the same clock. A session that is only
+    /// missed for a moment keeps its mail, however old its record is.
+    missed: HashMap<String, f64>,
     push_off: Option<bool>,
     push_unread: bool,
     refused: HashSet<String>,
     unreadable: HashSet<(PathBuf, Option<i32>)>,
     unlisted: HashSet<String>,
     doubt_unread: HashSet<String>,
+    doubt_unwritten: bool,
+    /// What is wrong at a place that is passed every few seconds, as it was said there last.
+    faults: HashMap<String, String>,
     oversize_named: HashSet<String>,
     dashboard_missed: bool,
     no_links: bool,
@@ -248,6 +267,9 @@ fn start(args: &[OsString]) -> Result<i32, Odd> {
     bus.reconcile_markers();
     if let Err(e) = bus.sweep_unfinished_writes() {
         say(&format!("the sweep at start ended early: {}", e.text()));
+    }
+    if let Err(e) = bus.undo_cut_claims() {
+        say(&fill(texts::NOT_SORTED, &[e.kind(), e.text()]));
     }
     for (host, trust) in known {
         bus.know(&host, Peer { port: Value::Null, at: bus.clock.seconds(), token: String::new(), trust, is_origin_only: true });
@@ -360,8 +382,8 @@ impl Bus {
             Ok(data) => self.post_route(&request, data, &there),
         };
         match reply {
-            Ok(reply) => match &reply.claimed {
-                Some(sid) => self.hand_out(&mut wire, sid, &reply),
+            Ok(mut reply) => match reply.claimed.take() {
+                Some(hand) => self.hand_out(&mut wire, hand, &reply),
                 None => drop(wire.answer(&reply)), // nothing hangs on it
             },
             Err(Stop::Gone) => {
@@ -373,19 +395,21 @@ impl Bus {
                 err(&format!("{bar}\nException occurred during processing of request from ('127.0.0.1', {from})\n{}\n{bar}\n", stop.text()));
             }
         }
+        self.tell_aside();
     }
 
-    /// Answer with mail that is claimed. No client uses a part of an answer: what was not read to its end goes back unread, all of it.
-    fn hand_out(&self, wire: &mut wire::Wire, sid: &str, reply: &wire::Reply) {
+    /// Answer with mail that is claimed. No client uses a part of an answer: what was not read to its end goes back unread, all of it. Only
+    /// then, or when it was read, is it settled.
+    fn hand_out(&self, wire: &mut wire::Wire, hand: Hand, reply: &wire::Reply) {
         if wire.is_there() {
             if wire.answer(reply).is_ok() && wire.was_read() {
-                return;
+                return hand.settle_but(&[]);
             }
         } else {
             let _ = wire.answer(&routes::gone());
         }
-        let mail = reply.body.list("messages");
-        self.give_back(sid, mail);
+        let (sid, mail) = (hand.sid.clone(), reply.body.list("messages"));
+        hand.give_back(mail);
         say(&format!("the client of {sid} went before it had its mail: {} message(s) are unread again", mail.len()));
     }
 
@@ -393,7 +417,11 @@ impl Bus {
         loop {
             self.clock.nap(Loop::Retry, self.set.retry);
             let Some(_work) = self.gate.enter() else { continue };
-            let _ = catch_unwind(AssertUnwindSafe(|| self.retry_pending()));
+            let wrong = match catch_unwind(AssertUnwindSafe(|| self.retry_pending())) {
+                Ok(done) => done.err().map(|e| fill(texts::RETRY_FAILED, &[e.kind(), e.text()])),
+                Err(_) => Some(fill(texts::RETRY_FAILED, &["panic", "see above"])),
+            };
+            self.say_fault("retry pass", wrong);
         }
     }
 
@@ -549,7 +577,7 @@ mod tests {
         let got = b.drain("s1", &|| true).unwrap();
         assert_eq!((got.messages[0].text("body"), got.messages[0].text("id"), got.paused), ("hello", id.as_str(), false));
         assert!(!b.postal.join("mail-pending/s1").exists() && b.drain("s1", &|| true).unwrap().messages.is_empty());
-        assert!(b.restore("s1", &id) == Restored::Back && b.restore("s1", &id) == Restored::Missing && b.restore("s1", "../x") == Restored::Missing);
+        assert!(b.restore(None, "s1", &id) == Restored::Back && b.restore(None, "s1", &id) == Restored::Missing && b.restore(None, "s1", "../x") == Restored::Missing);
         assert_eq!(rows(&b), [format!("sent {id}"), format!("exec {id}"), format!("unexec {id}")]);
         fs::remove_dir_all(&b.st.root).unwrap();
     }
@@ -572,7 +600,7 @@ mod tests {
         fs::write(b.postal.join("readbox/box2/px-0.json.corrupt-1"), "{").unwrap();
         fs::write(b.postal.join("mail/s1/new/m1"), "From: far\nFrom-Id: x\nX-From-Host: box3\nX-Peer-Mid: px-1\nX-Peer-Via: box2\n\nhello\n").unwrap();
         assert_eq!(b.far_work(), Some(false));
-        assert_eq!(b.read_box("s1", Some(&|| true)).unwrap().len(), 1);
+        assert_eq!(b.claim_for("s1", &|| true).unwrap().0.len(), 1);
         let receipt = crate::json::read(&b.postal.join("readbox/box2/px-1.json")).unwrap();
         assert_eq!((receipt.text("mid"), receipt.text("dmid"), receipt.text("origin")), ("px-1", "m1", "box3"));
         assert_eq!(b.far_work(), Some(true));
@@ -586,13 +614,58 @@ mod tests {
         for stays in 0..3 {
             let asked = std::cell::Cell::new(0);
             let there = || asked.replace(asked.get() + 1) < stays;
-            assert_eq!(b.read_box("s1", Some(&there)), Err(Stop::Gone), "gone after {stays}");
+            assert!(b.claim_for("s1", &there).is_err_and(|e| e == Stop::Gone), "gone after {stays}");
+            assert!(b.memory().hands.count() == 0 && !b.doubt_file("s1").exists());
             assert_eq!((boxes::names(&b.postal.join("mail/s1/new")).unwrap().len(), boxes::names(&b.postal.join("mail/s1/cur")).unwrap().len()), (3, 0));
         }
         assert!(rows(&b).iter().filter(|r| r.starts_with("exec")).count() == 3 && b.postal.join("mail-pending/s1").exists());
         assert!(b.drain("s1", &|| false).is_err_and(|e| e == Stop::Gone) && b.lock().streaks.is_empty());
         let got = b.drain("s1", &|| true).unwrap().messages;
         assert_eq!(got.len(), ids.len());
+        fs::remove_dir_all(&b.st.root).unwrap();
+    }
+
+    #[test]
+    fn mail_is_on_record_until_the_one_who_has_it_in_hand_settles_it() {
+        let b = bus("hands");
+        let ids: Vec<String> = (0..3).map(|i| b.deliver(&Sending::new("s1", "web", "s2", &format!("{i}"))).unwrap()).collect();
+        let mut sorted = ids.clone();
+        sorted.sort();
+        let record = || fs::read_to_string(b.doubt_file("s1")).unwrap_or_default().lines().map(String::from).collect::<Vec<_>>();
+        let (mail, mut first) = b.claim_for("s1", &|| true).unwrap();
+        assert!(mail.len() == 3 && record() == sorted && b.doubt_sids().is_empty(), "named, and nobody's to ask about");
+        // one goes back and another reader takes it: the first is done with it, and drops only what is still his
+        assert!(b.restore(None, "s1", &ids[0]) == Restored::Back);
+        let (again, second) = b.claim_for("s1", &|| true).unwrap();
+        assert_eq!((again.len(), first.read(&ids[0]).0 == boxes::Place::Missing, second.read(&ids[0]).1.is_some()), (1, true, true));
+        first.settle(&ids[..2]);
+        assert!(record().contains(&ids[0]) && !record().contains(&ids[1]), "{:?}", record());
+        b.doubt_forget(&b.lock(), "s1", &ids);
+        assert_eq!(record().len(), 2, "what is in a hand is not forgotten by others");
+        // a hand that is let go without a word leaves what it had in doubt
+        drop(first);
+        assert_eq!((b.doubt_sids(), b.doubt_open(&b.lock(), "s1")), (vec!["s1".to_string()], vec![ids[2].clone()]));
+        second.settle_but(&[]);
+        let last = b.take_doubt(&b.lock(), "s1");
+        last.settle_but(&[]);
+        assert!(!b.doubt_file("s1").exists() && b.memory().hands.count() == 0);
+        fs::remove_dir_all(&b.st.root).unwrap();
+    }
+
+    #[test]
+    fn a_message_goes_back_and_gets_its_row_while_no_reader_can_claim() {
+        let b = bus("order");
+        let id = b.deliver(&Sending::new("s1", "web", "s2", "x")).unwrap();
+        b.claim_for("s1", &|| true).unwrap().1.settle_but(&[]);
+        std::thread::scope(|s| {
+            let reader = b.lock();
+            let back = s.spawn(|| b.restore(None, "s1", &id) == Restored::Back);
+            std::thread::sleep(Duration::from_millis(100));
+            assert!(b.postal.join("mail/s1/cur").join(&id).exists() && rows(&b).len() == 2, "it waits for one who claims");
+            drop(reader);
+            assert!(back.join().unwrap());
+        });
+        assert_eq!(rows(&b)[2], format!("unexec {id}"));
         fs::remove_dir_all(&b.st.root).unwrap();
     }
 
@@ -662,7 +735,7 @@ mod tests {
         let b = bus("plane");
         let text = "a \u{10FFFD}\u{10F800} b";
         b.deliver(&Sending::new("s1", "web", "s2", &carried(text))).unwrap();
-        let mail = b.read_box("s1", Some(&|| true)).unwrap();
+        let mail = b.claim_for("s1", &|| true).unwrap().0;
         assert_eq!(plain(mail[0].text("body")), Ok(text.into()));
         assert_eq!(dumps(&mail[0]).matches("\\udbff\\udffd\\udbfe\\udc00").count(), 1);
         assert!(matches!(b.deliver(&Sending::new("s1", "web", "s2", "half \u{10F83D}")), Err(Stop::Fault(why)) if why.contains("'\\ud83d'")));

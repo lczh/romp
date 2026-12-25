@@ -4378,7 +4378,7 @@ passed by. `scripts/mail_texts.py` writes it with the texts, which are copied an
 **Why to believe it.** Everything is compared with the Python program, as processes, on private ports and state:
 - commands: 2,760 random command lines and worlds, then a reviewer's own 7,400; output, exit code, requests and files;
 - the bus: a harness that plays the same random scenario to two buses and compares every answer, file, log row and call to the kernel after each step; Python against Python shows no
-  difference in eleven rounds of 330, 26 planted mistakes are each found, and the Rust bus shows none;
+  difference in eleven rounds of 330, 26 planted mistakes are each found (39 since mail in hand, below), and the Rust bus shows none;
 - each session's server: random conversations over pipes, 17 planted mistakes found.
 
 Independent reviews then found what those did not. Both programs killed at each of about 1,100 points between two effects, and either started over what was left: the same. 18 races
@@ -4393,9 +4393,27 @@ it goes back unread, since no caller uses a part. 1,758 readers that broke off: 
 **What it saves.** Measured on macOS, a busy machine: the Stop hook 156 to 52 ms, `romp mail peek` 147 to 44 ms, a session's server 100 to 16 ms to its first answer and 42 to under
 3 MB, the bus 46 to 4 MB, the listing of 40 sessions 790 to 268 ms.
 
-**Python's own faults, kept as they are in both** (each reproduced): a bus stopped between taking a message and handing it on loses it; on macOS a recall and a read of the same
-instant can both succeed; a doubtful delivery that is then refused is made twice; a pending marker removed while a send crosses it leaves that mail unnoticed; a log row cut by a full
-disk swallows the next. The first is next, in both programs: the record of mail in doubt written before the message is taken, not after.
+**Mail in hand (2026-12-25), in both programs.** A bus stopped between taking a message and handing it on lost it, and every restart stops one. Now `mail-in-doubt/<session>` names a message
+from before it leaves `new/` until it is handed over or back; the next start puts back what nobody was given and asks the kernel about the rest, and the kernel knows what it took. In Rust
+this is `bus/hands.rs`: a `Hand` holds the messages, only its holder settles them, and what is left in it when it is dropped, by an error or a panic, stays in doubt. With it came: a kernel
+that refuses the question is asked for a minute and then the mail is unread again, by one clock a session; the sender of mail in doubt hears of it once its session has been gone for a
+quarter of an hour; a recall takes the message aside by a rename, and a start finishes one that was cut; a row after one that a full disk cut begins its own line; a notice for the
+dashboard never waits for the kernel under the lock.
+
+Both killed before every write of 24 kinds of work (633 stops in Rust, 657 in Python), each program then started over what either left, beside a kernel that lives and one started anew:
+nothing lost, and nothing in `cur/` that no record names, but for a `/restore` cut short (3 stops), where by reading the kernel puts its banner back itself. The port as it was before
+lost 87 messages at 145 stops of seven of these. What a stop can cost is a second delivery: between an answer's last byte and the record's drop, or when the kernel is new too.
+A recall and a read of the same instant: 0 of 2,980 messages both withdrawn and read, 158 of 3,040 before. A drain takes 0.1 ms longer.
+
+**Where Rust still does more.** It settles an answer when its client has closed, or has been silent for a second, so a client that breaks off within that second loses nothing (Python: 20 of 637
+messages in a run with such clients, Rust 0 of 599). One that is silent for longer and then goes without having read loses its mail in both. The price: a bus killed while a slow client still reads delivers that mail again. For a client that reads at once that moment is under 0.2 ms.
+
+**Python's own faults, kept as they are in both** (each reproduced or read): good mail that cannot be read once, for the want of a descriptor say, is moved aside as corrupt; a clock set back an hour
+while the loop guard pauses keeps the pause until it has caught up; half an emoji in a body gets no answer; a second Python bus beside a live one can write a second `sent` row; a send that
+cannot be recorded and is taken back can still cross a reader on macOS; a damaged record loses the names on its damaged lines, whose mail stays in `cur/`.
+
+**Still lost, in both, found by the last review and next:** on a full disk a message can be neither put back nor noted in `mail-held`, and is then settled all the same (on APFS a rename needs room
+too); a claim that could not write its record and then fails part way leaves what it took; `mail-held` is rewritten in place without the lock. The server before this change loses the first and the last of these too.
 
 **When the Python commands and bus go.** The owner's to say; proposed: once the Rust ones have served this machine for four weeks without a lost, doubled or stuck message. Until then every change is made
 twice, which the fingerprint enforces.

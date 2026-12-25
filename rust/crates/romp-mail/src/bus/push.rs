@@ -2,6 +2,7 @@
 //! did not answer for, or cannot take at all.
 use super::boxes::{Place, Restored, Sending, names, place};
 use super::clock::Limit;
+use super::hands::Hand;
 use super::{Bus, Stop, There, say};
 use crate::json::{Look, Value, dumps, given, object, string};
 use crate::mbox::is_safe_id;
@@ -14,9 +15,12 @@ const MAX: usize = 6;
 const WINDOW: f64 = 30.0;
 /// What one /deliver may carry: under what the kernel reads of a body.
 const PUSH_MAX: usize = 900 * 1024;
+/// For how long the kernel may refuse to say what became of mail in doubt before it is unread again: a duplicate beats mail nobody gets.
+const PATIENCE: f64 = 60.0;
 
-pub struct Drained {
+pub struct Drained<'a> {
     pub messages: Vec<Value>,
+    pub hand: Hand<'a>,
     pub paused: bool,
     /// Why the inbox could not be listed.
     pub unreadable: Option<String>,
@@ -51,11 +55,12 @@ fn ids(mail: &[Value]) -> Vec<String> {
 
 impl Bus {
     /// Claim a session's mail, all of it or, past the loop guard, none, for one who is there to have it.
-    pub fn drain(&self, sid: &str, there: There) -> Result<Drained, Stop> {
+    pub fn drain(&self, sid: &str, there: There) -> Result<Drained<'_>, Stop> {
         let mut held = self.lock();
+        let none = |paused, unreadable| Drained { messages: Vec::new(), hand: Hand::empty(self, sid), paused, unreadable };
         let mut take = || {
-            if self.read_box(sid, None)?.is_empty() {
-                return Ok((Vec::new(), false));
+            if self.unread(sid)?.is_empty() {
+                return Ok(none(false, None));
             }
             if !there() {
                 return Err(Stop::Gone); // and it was no drain, for the guard
@@ -64,15 +69,15 @@ impl Bus {
             let (count, last) = held.streaks.get(sid).copied().unwrap_or((0, 0.0));
             let count = if now - last <= WINDOW { count + 1 } else { 1 };
             if count > MAX {
-                return Ok((Vec::new(), true));
+                return Ok(none(true, None));
             }
             held.streaks.insert(sid.into(), (count, now));
-            Ok((self.read_box(sid, Some(there))?, false))
+            let (messages, hand) = self.claim(&held, sid, there)?;
+            Ok(Drained { messages, hand, paused: false, unreadable: None })
         };
         match take() {
-            Ok((messages, paused)) => Ok(Drained { messages, paused, unreadable: None }),
-            Err(Stop::Unlisted(why)) => Ok(Drained { messages: Vec::new(), paused: false, unreadable: Some(why) }),
-            Err(e) => Err(e),
+            Err(Stop::Unlisted(why)) => Ok(none(false, Some(why))),
+            done => done,
         }
     }
 
@@ -140,7 +145,7 @@ impl Bus {
             let note = Sending { kind: "coordinate", ..Sending::new(from_id, texts::OVERSIZE_FROM, "", &fill(texts::OVERSIZE_NOTE, &[&to, &why])) };
             match self.deliver(&note) {
                 Err(Stop::Refused(refusal)) => {
-                    if self.restore(sid, id) == Restored::Unknown {
+                    if self.restore(None, sid, id) == Restored::Unknown {
                         self.hold_claim(sid, id);
                         say(&fill(texts::OVERSIZE_NOT_BACK, &[sid, id]));
                     }
@@ -155,7 +160,7 @@ impl Bus {
             say(&fill(texts::OVERSIZE_BOUNCED, &[sid, id, &size, &most, from_id]));
             return Ok(());
         }
-        match self.restore(sid, id) {
+        match self.restore(None, sid, id) {
             Restored::Back => {}
             Restored::Missing => drop(self.deliver(&Sending::again(sid, m))?),
             Restored::Unknown => {
@@ -170,54 +175,79 @@ impl Bus {
     }
 
     /// Post the mail in doubt again, one message at a time: the kernel knows what it took. How many it had, and whether nothing is in
-    /// doubt any more.
+    /// doubt any more and nothing went back.
     fn ask_about_doubt(&self, sid: &str, reply_tool: bool) -> Result<(usize, bool), Stop> {
-        let mids = {
+        let mut hand = {
             let mut held = self.lock();
             if held.asking.contains(sid) {
                 return Ok((0, false));
             }
-            match self.doubt_read(sid) {
-                Some(mids) if !mids.is_empty() => {
-                    held.asking.insert(sid.into());
-                    mids
-                }
-                _ => return Ok((0, true)),
+            let hand = self.take_doubt(&held, sid);
+            if hand.ids().is_empty() {
+                self.memory().refusing.remove(sid);
+                return Ok((0, true));
             }
+            held.asking.insert(sid.into());
+            hand
         };
-        let asked = self.ask_each(sid, &mids, reply_tool);
-        self.lock().asking.remove(sid);
+        let asked = self.ask_each(&mut hand, reply_tool);
+        let mut held = self.lock();
+        drop(hand); // what is left of it stays in doubt
+        held.asking.remove(sid);
         asked
     }
 
-    fn ask_each(&self, sid: &str, mids: &[String], reply_tool: bool) -> Result<(usize, bool), Stop> {
-        let (mut landed, mut done, mut back, mut settled) = (0, Vec::new(), Vec::new(), true);
-        for id in mids {
-            let (at, m) = self.claimed(sid, id);
-            let Some(m) = m else {
-                if at == Place::Missing {
-                    done.push(id.clone());
+    /// A message stays in doubt while the kernel does not answer, is busy, or refuses the question itself with a status, which is no word
+    /// about the first post. That it was not injected is one: it goes back. So does one too large to have been posted at all, which a stop
+    /// caught in a drain or before its bounce. And so does all of it once the kernel has refused for PATIENCE, by one clock for the
+    /// session, which only a word about its mail stops, not a silence between two refusals.
+    fn ask_each(&self, hand: &mut Hand, reply_tool: bool) -> Result<(usize, bool), Stop> {
+        let sid = &hand.sid.clone();
+        let (mut landed, mut back, mut settled, mut is_spent) = (0, Vec::new(), true, false);
+        for id in hand.ids().to_vec() {
+            let m = match hand.read(&id) {
+                (Place::Missing, _) => {
+                    hand.settle(&[id]);
                     continue;
                 }
-                settled = false;
-                break;
+                (_, Some(m)) => m,
+                _ => {
+                    settled = false;
+                    break;
+                }
             };
+            if is_spent || self.deliver_size(sid, std::slice::from_ref(&m), reply_tool) > PUSH_MAX {
+                settled = false;
+                back.push(m);
+                continue;
+            }
             let resp = self.post("/deliver", &self.deliver_body(sid, std::slice::from_ref(&m), reply_tool), Limit::Deliver);
             let is = |name| resp.as_ref().is_some_and(|r| given(r, name).is_some());
             if is("injected") {
                 landed += 1;
-                done.push(id.clone());
+                self.memory().refusing.remove(sid);
+                hand.settle(&[id]);
                 continue;
             }
             settled = false;
-            if resp.is_none() || is("unanswered") || is("busy") {
+            if resp.is_none() || is("unanswered") {
+                break;
+            }
+            if is("status") {
+                let now = self.clock.steady();
+                if now - *self.memory().refusing.entry(sid.into()).or_insert(now) < PATIENCE {
+                    break;
+                }
+                is_spent = true;
+            }
+            self.memory().refusing.remove(sid);
+            if is("busy") {
                 break;
             }
             back.push(m);
         }
-        let unknown = self.put_back(sid, &back)?;
-        done.extend(ids(&back));
-        self.doubt_forget(sid, &done);
+        let unknown = self.put_back(sid, &back)?; // first, then settled: a stop in between asks again, and strands nothing
+        hand.settle(&ids(&back));
         if landed > 0 || !back.is_empty() {
             let held = if unknown > 0 { fill(texts::DOUBT_HELD, &[&unknown.to_string()]) } else { String::new() };
             let back = if back.is_empty() { String::new() } else { fill(texts::DOUBT_NOT_TAKEN, &[&(back.len() - unknown).to_string(), &held]) };
@@ -247,7 +277,9 @@ impl Bus {
         if !settled {
             return Ok(false);
         }
-        let got = self.drain(sid, &|| true)?;
+        let got = self.drain(sid, &|| true);
+        self.tell_aside();
+        let mut got = got?;
         if let Some(why) = &got.unreadable {
             self.say_unlisted(sid, why);
             return Ok(false);
@@ -265,13 +297,14 @@ impl Bus {
         for m in &oversize {
             self.bounce_oversize(sid, m, reply_tool)?;
         }
-        let (mut held, mut cause, mut doubt) = (Vec::new(), String::new(), 0);
+        let (mut held, mut cause, mut doubt) = (Vec::new(), String::new(), Vec::new());
         let mut chunks = chunks.into_iter();
         while let Some(chunk) = chunks.next() {
             let resp = self.post("/deliver", &self.deliver_body(sid, &chunk, reply_tool), Limit::Deliver);
             let is = |name| resp.as_ref().and_then(|r| given(r, name));
             if is("injected").is_some() {
                 landed += chunk.len();
+                got.hand.settle(&ids(&chunk));
                 continue;
             }
             if resp.is_none() {
@@ -279,28 +312,30 @@ impl Bus {
             } else if is("unanswered").is_some() || is("busy").is_some() {
                 cause = if is("unanswered").is_some() { texts::NO_ANSWER } else { texts::EARLIER_POST }.into();
                 // it may have been taken: it stays claimed until the kernel says. Another machine's kernel is not asked
-                if given(agent, "remote").is_none() && self.doubt_add(sid, &ids(&chunk)) {
-                    doubt = chunk.len();
+                if given(agent, "remote").is_none() && self.doubt_add(&self.lock(), sid, &ids(&chunk)) {
+                    doubt = ids(&chunk);
                 }
             } else if let Some(status) = is("status") {
                 cause = fill(texts::ANSWERED_HTTP, &[&status.str()]);
             } else {
                 cause = texts::NOT_INJECTED.into();
             }
-            if doubt == 0 {
+            if doubt.is_empty() {
                 self.memory().unlanded.insert(sid.into(), ids(&chunk).into_iter().filter(|m| !m.is_empty()).collect());
                 held = chunk;
             }
             held.extend(chunks.by_ref().flatten());
             break;
         }
-        if held.is_empty() && doubt == 0 {
+        if held.is_empty() && doubt.is_empty() {
+            got.hand.settle_but(&[]);
             return Ok(landed > 0);
         }
         let unknown = self.put_back(sid, &held)?;
         let some = |text, n: usize| if n > 0 { fill(text, &[&n.to_string()]) } else { String::new() };
-        say(&fill(texts::DEFERRED, &[sid, &cause, &(held.len() - unknown).to_string(), &some(texts::AFTER_LANDED, landed), &some(texts::KEPT_CLAIMED, doubt),
+        say(&fill(texts::DEFERRED, &[sid, &cause, &(held.len() - unknown).to_string(), &some(texts::AFTER_LANDED, landed), &some(texts::KEPT_CLAIMED, doubt.len()),
                                      &some(texts::NOT_ANSWERED_FOR, unknown)]));
+        got.hand.settle_but(&doubt);
         Ok(false)
     }
 
@@ -346,12 +381,19 @@ impl Bus {
         let mut doubt = self.doubt_sids();
         if !doubt.is_empty() && self.is_push_off() {
             for sid in std::mem::take(&mut doubt) {
-                let mids = self.doubt_read(&sid).unwrap_or_default();
-                let got: Vec<_> = mids.into_iter().map(|id| (self.claimed(&sid, &id), id)).collect();
-                let back: Vec<Value> = got.iter().filter_map(|((_, m), _)| m.clone()).collect();
-                self.put_back(&sid, &back)?;
-                let settled: Vec<String> = got.into_iter().filter(|((at, _), _)| *at != Place::Unreadable).map(|(_, id)| id).collect();
-                self.doubt_forget(&sid, &settled);
+                let hand = self.take_doubt(&self.lock(), &sid);
+                let (mut back, mut unread) = (Vec::new(), Vec::new());
+                for id in hand.ids() {
+                    match hand.read(id) {
+                        (Place::Unreadable, _) => unread.push(id.clone()),
+                        (_, m) => back.extend(m),
+                    }
+                }
+                let done = self.put_back(&sid, &back);
+                self.say_fault(&format!("retry {sid}"), done.as_ref().err().map(|e| fill(texts::DOUBT_NOT_BACK, &[&sid, e.text()])));
+                if done.is_ok() {
+                    hand.settle_but(&unread);
+                }
             }
         }
         let dir = self.postal.join("mail-pending");
@@ -384,6 +426,7 @@ impl Bus {
             // of two rows with one id the last counts
             if let Some(agent) = live.iter().flatten().rev().find(|a| a.get("id") == Some(&string(sid))) {
                 self.push(sid, agent);
+                self.say_fault(&format!("retry {sid}"), None);
             }
         }
         Ok(())

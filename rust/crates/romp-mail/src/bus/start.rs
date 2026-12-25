@@ -5,7 +5,7 @@ use super::{Bus, Stop, say};
 use crate::json::{Look, Value, given, loads, string};
 use crate::py::{self, fill};
 use crate::texts;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::{BufRead, BufReader, ErrorKind, Write};
 use std::time::UNIX_EPOCH;
@@ -72,7 +72,8 @@ impl Bus {
     }
 
     /// The bus's one moment without a writer. A temporary file whose message was never published goes, and so does one whose message was,
-    /// which then stays as it is; a sent row with no message anywhere is closed; a message in new/ without a row gets one.
+    /// which then stays as it is; a sent row with no message anywhere is closed; a message in new/ without a row gets one; a recall that was
+    /// cut before its row, which left the message in tmp/ under a name of its own, gets that.
     pub fn sweep_unfinished_writes(&self) -> Result<(), Stop> {
         let mut known = Ledger::default();
         // a log that cannot be read knows none of them
@@ -91,6 +92,13 @@ impl Bus {
             let mb = self.mailroot().join(&sid);
             let tmp = mb.join("tmp");
             for id in names(&tmp).unwrap_or_default().into_iter().filter(|n| matches!(is_file(&tmp.join(n)), Ok(true))) {
+                if let Some(id) = id.strip_suffix(texts::RECALLED) {
+                    if known.ended.contains(id) || self.row("recall", [("id", string(id)), ("box", string("new"))]) {
+                        known.ended.insert(id.into());
+                        let _ = fs::remove_file(tmp.join(id.to_string() + texts::RECALLED));
+                    }
+                    continue;
+                }
                 let there = [place(&mb.join("new").join(&id)), place(&mb.join("cur").join(&id))];
                 let is_published = there.contains(&Place::Present);
                 if !is_published && there.contains(&Place::Unreadable) {
@@ -132,6 +140,42 @@ impl Bus {
         Ok(())
     }
 
+    /// What the last bus had in hand when it was stopped. The retry pass asks the kernel about it, but for what is settled: a claim with no
+    /// exec row was cut before anybody was given the mail, and is unread again; a message with a bounced row is over; and one that is not
+    /// in cur/ is back in new/, was never claimed, or is gone.
+    pub fn undo_cut_claims(&self) -> Result<(), Stop> {
+        let left: Vec<(String, Vec<String>)> = self.doubt_sids().into_iter().map(|sid| (sid.clone(), self.doubt_open(&self.lock(), &sid))).collect();
+        if left.is_empty() {
+            return Ok(());
+        }
+        let mut last: HashMap<String, &str> = HashMap::new(); // each message's last row of these three
+        let read = self.log_lines(|line| {
+            let Ok(row @ Value::Object(_)) = loads(line) else { return Ok(()) };
+            if let Some(ev) = ["exec", "unexec", "bounced"].into_iter().find(|ev| *ev == row.text("ev")) {
+                last.insert(row.get("id").map_or_else(|| "None".into(), Look::str), ev);
+            }
+            Ok(())
+        });
+        // without the log nobody knows, and all of it is asked about
+        let is_known = read.is_ok() && place(&self.st.root.join("timeline").join(LOG)) == Place::Present;
+        for (sid, ids) in left {
+            let mb = self.mailroot().join(&sid);
+            let mut over = Vec::new();
+            for id in ids {
+                let cur = mb.join("cur").join(&id);
+                let row = if is_known { last.get(&id).copied().unwrap_or("unexec") } else { "" };
+                if row == "unexec" && place(&cur) == Place::Present && fs::rename(&cur, mb.join("new").join(&id)).is_ok() {
+                    self.mark(&sid);
+                }
+                if row == "bounced" || place(&cur) == Place::Missing {
+                    over.push(id);
+                }
+            }
+            self.doubt_forget(&self.lock(), &sid, &over);
+        }
+        Ok(())
+    }
+
     /// The row of a message that was never published, whose names Python has in this order.
     fn close_row(&self, id: &str, sid: &str) -> bool {
         self.append([("to_id", string(sid)), ("why", string(texts::WHY_STOPPED_BEFORE_PUBLISH)), ("t", Value::Int(self.clock.seconds())), ("ev", string("bounced")),
@@ -147,7 +191,10 @@ impl Bus {
         let mut count = 0;
         for id in files.into_iter().filter(|id| !known.sent.contains(id) && !known.ended.contains(id)).collect::<Vec<_>>() {
             let path = new.join(&id);
-            let Some(mail) = self.open_mail(&path, sid)? else { continue };
+            let Some(mail) = self.open_mail(&path, sid)? else {
+                self.tell_aside();
+                continue;
+            };
             let written = || fs::metadata(&path).ok()?.modified().ok()?.duration_since(UNIX_EPOCH).ok().map(|d| d.as_secs() as i64);
             let t = seconds_of(mail.get("date").unwrap_or("")).or_else(written).unwrap_or_else(|| self.clock.seconds());
             let field = |name| mail.get(name).filter(|v| !v.is_empty());

@@ -9,7 +9,7 @@ use std::io::{self, BufRead, BufReader, Write};
 use std::net::{Ipv4Addr, TcpStream};
 use std::path::Path;
 use std::sync::{Condvar, Mutex, MutexGuard};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 #[derive(Clone, Copy, PartialEq)]
 pub enum Limit {
@@ -51,6 +51,7 @@ thread_local! {
 }
 
 pub struct Clock {
+    began: Instant,
     told: Option<Told>,
 }
 
@@ -62,6 +63,7 @@ struct Told {
 
 struct Script {
     now: f64,
+    steady: f64,
     limits: [f64; LIMITS.len()],
     loops: [Turn; LOOPS.len()],
 }
@@ -77,18 +79,23 @@ struct Turn {
 impl Clock {
     /// The system's clock, or a test's once it has said `go`.
     pub fn open(st: &State) -> io::Result<Clock> {
-        let Some(port) = test_var(&st.root, "ROMP_POSTAL_TEST_CONTROL") else { return Ok(Clock { told: None }) };
+        let Some(port) = test_var(&st.root, "ROMP_POSTAL_TEST_CONTROL") else { return Ok(Clock { began: Instant::now(), told: None }) };
         let port: u16 = port.parse().map_err(|_| io::ErrorKind::InvalidInput)?;
         let stream = TcpStream::connect((Ipv4Addr::LOCALHOST, port))?;
-        let script = Script { now: system(), limits: LIMITS.map(|l| l.2), loops: Default::default() };
+        let script = Script { now: system(), steady: system(), limits: LIMITS.map(|l| l.2), loops: Default::default() };
         let told = Told { script: Mutex::new(script), turned: Condvar::new(), lines: Mutex::new(BufReader::new(stream)) };
         told.say(&format!("hello {} rust", std::process::id()));
         while told.take(None) {}
-        Ok(Clock { told: Some(told) })
+        Ok(Clock { began: Instant::now(), told: Some(told) })
     }
 
     pub fn now(&self) -> f64 {
         self.told.as_ref().map_or_else(system, |t| t.script().now + AHEAD.get())
+    }
+
+    /// The seconds of a clock that nobody sets, for how long something has gone on.
+    pub fn steady(&self) -> f64 {
+        self.told.as_ref().map_or_else(|| self.began.elapsed().as_secs_f64(), |t| t.script().steady + AHEAD.get())
     }
 
     pub fn seconds(&self) -> i64 {
@@ -166,7 +173,10 @@ impl Told {
         let mut answer = String::from("ok");
         match words[..] {
             ["go", ..] => return false,
-            ["clock", ..] => self.script().now = number(1),
+            ["clock", ..] => {
+                let mut s = self.script();
+                (s.now, s.steady) = (number(1), number(if words.len() > 2 { 2 } else { 1 }));
+            }
             ["limit", name, ..] => {
                 if let Some(i) = LIMITS.iter().position(|l| l.1 == name) {
                     self.script().limits[i] = number(2);

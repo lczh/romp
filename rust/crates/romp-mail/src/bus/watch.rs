@@ -1,6 +1,6 @@
 //! Every half minute: mail nobody will read goes back to its sender, mail that waits too long is told of, a bus with nobody left ends, and
 //! one that is no longer the program to run hands over.
-use super::boxes::{Sending, is_dir, is_file, is_there, names, replace};
+use super::boxes::{Place, Sending, is_dir, is_file, is_there, names, replace};
 use super::clock::Limit;
 use super::{Bus, Stop, asks, say};
 use crate::handoff::{Next, Programs};
@@ -191,7 +191,10 @@ impl Bus {
                 if !is_file(&path)? {
                     continue;
                 }
-                let Some(mail) = self.open_mail(&path, &sid)? else { continue };
+                let Some(mail) = self.open_mail(&path, &sid)? else {
+                    self.tell_aside();
+                    continue;
+                };
                 if mail.get("x-park").is_some_and(|v| !v.is_empty()) || written(&path).is_none_or(|at| now - at < self.set.orphan_grace as f64) {
                     continue;
                 }
@@ -212,7 +215,62 @@ impl Bus {
                 let _ = fs::remove_dir_all(&mb);
             }
         }
+        self.sweep_gone_doubts(&live, &rows)
+    }
+
+    /// The same for mail in doubt: the retry pass asks the kernel about a session it lists, and nobody asks about one that is gone, or that
+    /// runs on another machine. Once no sweep has seen it for a quarter of an hour the sender is told what is known, and the message, which
+    /// stays in cur/, is off the record. One that was parked for a session's return waits for it, as in new/.
+    fn sweep_gone_doubts(&'static self, live: &Live, rows: &[Value]) -> Result<(), Stop> {
+        let far = self.with_far(rows.to_vec());
+        let sids = self.doubt_sids();
+        let is_live = |sid: &String| live.by_id.contains_key(sid.as_str());
+        self.memory().missed.retain(|sid, _| !is_live(sid) && sids.contains(sid));
+        for sid in sids.iter().filter(|sid| !is_live(sid)) {
+            let now = self.clock.steady();
+            if now - *self.memory().missed.entry(sid.clone()).or_insert(now) < self.set.orphan_grace as f64 {
+                continue;
+            }
+            let to = self.name_for(sid, Some(&far))?;
+            let why = if far.iter().any(|a| asks::is(a, "id", sid)) { texts::WHY_CUT_AND_AFAR } else { texts::WHY_CUT_AND_GONE };
+            let mut hand = self.take_doubt(&self.lock(), sid);
+            let mut over = Vec::new();
+            let mut told = Ok(true);
+            for id in hand.ids() {
+                told = match hand.read(id) {
+                    (_, Some(m)) if m.get("park") == Some(&Value::Bool(true)) => Ok(false),
+                    (_, Some(m)) => self.tell_cut(&m, &to, why, live),
+                    (at, None) => Ok(at == Place::Missing),
+                };
+                match told {
+                    Ok(is_over) => over.extend(is_over.then(|| id.clone())),
+                    Err(_) => break,
+                }
+            }
+            hand.settle(&over);
+            told?;
+        }
         Ok(())
+    }
+
+    /// One message of these: the note to its sender, if that one lives, then its rows. False when that is not on record, and is to be tried
+    /// again. The claim's own row said that it was read, and is taken back.
+    fn tell_cut(&'static self, m: &Value, to: &str, why: &str, live: &Live) -> Result<bool, Stop> {
+        let id = m.text("id");
+        if let Some(s) = live.by_id.get(m.text("from_id")) {
+            let note = fill(texts::MAY_NOT_HAVE_ARRIVED, &[to, why, &Bus::gist(m.text("body"), 160)]);
+            match self.deliver(&Sending::new(s.text("id"), texts::BUS_NAME, "", &note)) {
+                Err(Stop::Refused(why)) => {
+                    self.say_refused(texts::ORPHAN_SITE, &fill(texts::CUT_NOTE, &[id]), &why);
+                    return Ok(false);
+                }
+                done => drop(done?),
+            }
+            self.push_later(s.text("id"), s);
+            self.is_over(texts::ORPHAN_SITE);
+        }
+        self.row("unexec", [("id", string(id))]);
+        Ok(self.row("bounced", [("id", string(id)), ("to", string(to)), ("why", string(why))]))
     }
 
     /// A note from the bus to a live session, and a wake with it: false when it was refused and is to be tried again.

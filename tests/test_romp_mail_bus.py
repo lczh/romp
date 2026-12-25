@@ -26,12 +26,16 @@ SECOND = h.second_command()
 SHORT = [h.FAMILIES.index(f) for f in dict.fromkeys(h.FAMILIES)]
 # planted mistake -> a scenario that is known to meet it, tried first
 MET_BY = {
-    "ambiguous-name-guessed": 95, "claim-lost-at-start": 9, "doubled-after-late-answer": 3, "header-dropped": 4, "id-repeated": 0,
-    "loop-guard-off-by-one": 20, "lost-unexec-row": 0, "marker-not-cleared": 0, "newlines-kept": 0, "orphan-grace-inclusive": 34,
-    "oversize-note-missing": 45, "park-flag-lost": 20, "receipt-missing": 12, "refusal-text": 40, "refused-banner-not-first": 55, "retry-never-ends":
-    3, "row-before-publish": 5, "row-keys-reordered": 0, "shorter-deliver-limit": 1, "temp-left-behind": 0, "token-not-checked": 4, "torn-flags-open":
-    37, "unwritten-row-accepted": 2, "warned-twice": 3, "wrong-box": 3, "wrong-status": 92}
-QUICK = ["doubled-after-late-answer", "claim-lost-at-start", "row-before-publish", "retry-never-ends", "wrong-box", "id-repeated"]
+    "ambiguous-name-guessed": 95, "bounced-mail-asked-about": 5, "claim-lost-at-start": 9, "claim-not-recorded": 0, "cut-claims-left": 5,
+    "cut-row-swallows-the-next": 45, "damage-unsaid": 59, "doubled-after-late-answer": 3, "doubt-given-up-by-the-records-age": 37,
+    "doubt-of-the-gone-kept": 37, "a-session-once-missed-is-gone": 37, "header-dropped": 4,
+    "id-repeated": 0, "loop-guard-off-by-one": 28, "lost-unexec-row": 0, "mail-in-hand-asked-about": 72, "marker-not-cleared": 0, "newlines-kept": 0,
+    "orphan-grace-inclusive": 34, "oversize-note-missing": 63, "park-flag-lost": 9, "patience-a-second-short": 20, "patience-by-the-time-of-day": 20,
+    "recall-left-open": 107, "receipt-missing": 12, "refusal-text": 31, "refusals-never-over": 20, "refused-banner-not-first": 75,
+    "retry-never-ends": 3, "row-before-publish": 10, "row-keys-reordered": 0, "shorter-deliver-limit": 1, "temp-left-behind": 0,
+    "token-not-checked": 4, "torn-flags-open": 50, "unwritten-row-accepted": 2, "warned-twice": 3, "wrong-box": 3, "wrong-status": 92}
+QUICK = ["doubled-after-late-answer", "claim-lost-at-start", "row-before-publish", "retry-never-ends", "wrong-box", "id-repeated", "mail-in-hand-asked-about",
+         "patience-by-the-time-of-day", "cut-row-swallows-the-next"]
 
 
 def tearDownModule():

@@ -1,6 +1,7 @@
 //! The bus's side of a connection, one request and one answer, as Python's http.server and the email parser it reads heads with take and
 //! give them: HTTP/1.0, its own pages for what is no request, a head read to its end before anything is judged.
 use super::clock::{Clock, Limit};
+use super::hands::Hand;
 use crate::halves::carried;
 use crate::json::{Value, clip, dumps, loads_bytes, object, string};
 use crate::py::{fill, is_space, repr};
@@ -30,8 +31,8 @@ pub struct Reply {
     pub body: Value,
     /// Say that the connection ends, as after a body that was not read.
     pub closes: bool,
-    /// The session whose mail was claimed for this answer: the list `messages` of the body.
-    pub claimed: Option<String>,
+    /// The mail claimed for this answer: the list `messages` of the body.
+    pub claimed: Option<Hand<'static>>,
 }
 
 impl Reply {

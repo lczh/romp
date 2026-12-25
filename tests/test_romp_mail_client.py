@@ -156,6 +156,34 @@ class Bus(pm.Handler):
         return data
 
 
+class BusServer(pm._LoopbackServer):
+    """One request after the other, each to its end. The bus answers first, then settles what it handed out and tells the kernel what it has
+    to tell; and what a client asks next would cross that in an order nobody can compare."""
+    def __init__(self, *a):
+        super().__init__(*a)
+        self.open, self.turned = 0, threading.Condition()
+
+    def count(self, n):
+        with self.turned:
+            self.open += n
+            self.turned.notify_all()
+
+    def process_request(self, request, address):
+        self.rest()
+        self.count(1)
+        super().process_request(request, address)
+
+    def process_request_thread(self, request, address):
+        try:
+            super().process_request_thread(request, address)
+        finally:
+            self.count(-1)
+
+    def rest(self):
+        with self.turned:
+            assert self.turned.wait_for(lambda: not self.open, 60), "the bus does not come to rest"
+
+
 Ran = collections.namedtuple("Ran", "code out err asked files fell")
 
 
@@ -237,10 +265,11 @@ class TwoPrograms(unittest.TestCase):
         cls.forks = subprocess.Popen([sys.executable, "-S", "-W", "ignore", "-c", FORKS, str(REPO / "postal/postal_service.py"), str(TOP / "out"), str(TOP / "err")], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                      text=True, cwd=TOP)
         cls.kernel = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Recorder)
-        cls.bus = pm._LoopbackServer(("127.0.0.1", 0), Bus)
+        cls.bus = BusServer(("127.0.0.1", 0), Bus)
         cls.bus.handle_error = lambda *a: None                   # the bus trips over some of these worlds itself; its client hears that
-        cls.held, cls.proxies = dict(vars(pm)), os.environ.get("no_proxy")
+        cls.held, cls.around = dict(vars(pm)), {k: os.environ.get(k) for k in ("no_proxy", "ROMP_SESSIONS_FILE")}
         os.environ["no_proxy"] = "*"                             # as for the commands (run_one): the bus asks the kernel from in here
+        os.environ.pop("ROMP_SESSIONS_FILE", None)               # other test files leave theirs, and the bus would list those sessions
         pm.time = SimpleNamespace(time=lambda: NOW, gmtime=lambda: time.gmtime(NOW), strftime=time.strftime, sleep=time.sleep, time_ns=time.time_ns)
         pm._iso_now = lambda: "2026-09-21T10:13:20-0400"
         pm._push = pm._wake_when_ready = lambda *a: None
@@ -259,7 +288,8 @@ class TwoPrograms(unittest.TestCase):
             s.shutdown()
             s.server_close()
         vars(pm).update(cls.held)
-        restore_env("no_proxy", cls.proxies)
+        for k, v in cls.around.items():
+            restore_env(k, v)
         clean(TOP / "state")
 
     def run_one(self, w, program, args, **files):
@@ -276,9 +306,11 @@ class TwoPrograms(unittest.TestCase):
             self.forks.stdin.write(json.dumps([list(args), env]) + "\n")
             self.forks.stdin.flush()
             code = int(self.forks.stdout.readline())
+            self.bus.rest()
             return Ran(code, (TOP / "out").read_bytes(), (TOP / "err").read_bytes(), list(w.asked), left(ROOT), True)
         p = subprocess.run([str(self.co / "bin" / program), *args], env=env, stdin=subprocess.DEVNULL, timeout=60, cwd=TOP,
                            **{"stdout": subprocess.PIPE, "stderr": subprocess.PIPE, **files})
+        self.bus.rest()
         return Ran(p.returncode, p.stdout, p.stderr, list(w.asked), left(ROOT), self.fell.exists())
 
     def both(self, w, *args, falls=False, launched=True):

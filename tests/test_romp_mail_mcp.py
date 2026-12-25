@@ -187,6 +187,7 @@ class TwoServers(unittest.TestCase):
         out, came = t.until(answer(END, {}) if end else None)
         self.assertEqual(came, end, "the server lives" if end else "the server ends")
         writer.join(20)
+        self.bus.rest()
         return out
 
     # ---- random sessions
@@ -320,6 +321,8 @@ class TwoServers(unittest.TestCase):
         for what, x, y in zip(("written", "stderr", "asked", "left"), py, rs):
             if what == "written":                                # Python 3.14's words for one of its errors
                 x = x.replace(b"is not a container or iterable", b"is not iterable")
+            if what == "asked":                                  # the bus posts its notices after its answer, while the server asks the kernel on
+                x, y = (sorted(asked, key=lambda q: "/postal-notice" in q) for asked in (x, y))
             self.same(what, x, y, "\nenv %r\nkernel %r fault %r working %r\nsaid %.2000r" % (w.env, w.kernel, w.fault, w.working, said))
 
     def same(self, what, x, y, told):

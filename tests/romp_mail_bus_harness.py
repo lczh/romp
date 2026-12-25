@@ -29,9 +29,12 @@ harness and takes its time from there. These are the names whoever writes anothe
   ROMP_POSTAL_TEST_PROGRAM   the program to exec where the bus hands itself back to postal_service.py, in place of the
                              checkout's own, under the same three conditions. It is the driven Python bus below.
 
-  clock <seconds>            -> ok        the time of day, a decimal number, until the next such line. All of the bus's own
+  clock <seconds> [<steady>] -> ok        the time of day, a decimal number, until the next such line. All of the bus's own
                                           times come from it: ids, rows, Date headers in mail and in HTTP, ages, the loop
-                                          guard, heartbeats. File times stay the system's; the harness sets them.
+                                          guard, heartbeats. File times stay the system's; the harness sets them. The second
+                                          number is the clock nobody sets (time.monotonic), the same as the first where it is
+                                          left out: for how long the kernel has refused to answer for mail in doubt, and for
+                                          how long nobody has seen its session.
   limit <name> <seconds>     -> ok        how long to wait for `deliver`, `listing`, `healthz`, `tunnels`, `post` (any other
                                           POST to the kernel) or `body` (a request's body), in place of the bus's own limit.
   go                         -> up        go on with the start. `up` is written once the port listens.
@@ -46,8 +49,7 @@ harness and takes its time from there. These are the names whoever writes anothe
 
 WHAT IT CANNOT SEE. The order of two writes inside one step, unless a fault or a kill falls between them. What fsync
 leaves after a power cut. Real durations: a limit is reported by the bus and replaced, not measured, so a bus that reports
-12 s and waits 20 is not caught. Races, beyond the few pairs played here: a missing lock can pass; a recall that crosses a
-reader is only held to losing nothing, and a mail-pending marker written by two threads at once is not compared. A disk that
+12 s and waits 20 is not caught. Races, beyond the few pairs played here: a missing lock can pass; and a mail-pending marker written by two threads at once is not compared. A disk that
 is full (a file size limit stands in for it, and the bus's log is not compared under it). A /deliver answer that is JSON but
 no object. How a machine finds its own name (ROMP_POSTAL_HOST is always set). An order that hangs on Python's hash seed,
 which two buses forked from one process share. Anything between machines, the restart when the program's own file changes,
@@ -92,6 +94,7 @@ class _Driven:
 
     def __init__(self, port):
         self.clock, self.limits, self.asked = time.time(), {}, {}
+        self.steady = self.clock
         self.busy, self.cond = 0, threading.Condition()
         self.loops = {}                         # "retry" / "monitor" -> the state of that loop's sleep
         self.local = threading.local()
@@ -112,7 +115,7 @@ class _Driven:
             os._exit(3)
         word, *rest = line.split()
         if word == "clock":
-            self.clock = float(rest[0])
+            self.clock, self.steady = float(rest[0]), float(rest[-1])
         elif word == "limit":
             self.limits[rest[0]] = float(rest[1])
             if rest[0] == "body" and self.pm:
@@ -137,6 +140,9 @@ class _Driven:
 
     def now(self):
         return self.clock + getattr(self.local, "ahead", 0.0)
+
+    def uptime(self):
+        return self.steady + getattr(self.local, "ahead", 0.0)
 
     def count(self, n):
         with self.cond:
@@ -248,7 +254,7 @@ def python_bus(argv):
             and env.get("ROMP_POSTAL_PORT") != str(REAL_PORTS[0]):
         control = _Driven(int(env["ROMP_POSTAL_TEST_CONTROL"]))
         real_gmtime = time.gmtime
-        time.time = control.now
+        time.time, time.monotonic = control.now, control.uptime        # the library's own waits took theirs at import
         time.gmtime = lambda s=None: real_gmtime(control.now() if s is None else s)
     loader = SourceFileLoader("romp_postal_service_driven", SERVICE)
     pm = module_from_spec(spec_from_loader(loader.name, loader))
@@ -561,6 +567,107 @@ def _m_flags(pm):
     pm._session_flags_read = read
 
 
+@mutant("claim-not-recorded")
+def _m_unrecorded(pm):
+    pm._doubt_add = lambda sid, mids: False
+
+
+@mutant("mail-in-hand-asked-about")
+def _m_in_hand(pm):
+    def open_(sid, take=False):
+        mids = pm._doubt_read(sid) or []
+        if take:
+            pm._IN_HAND.update(((sid, m), threading.get_ident()) for m in mids)
+        return mids
+    pm._doubt_open = open_
+
+
+@mutant("cut-claims-left")
+def _m_cut_claims(pm):
+    pm._undo_cut_claims = lambda: None
+
+
+@mutant("bounced-mail-asked-about")
+def _m_over(pm):
+    real = pm._undo_cut_claims
+
+    def undo():
+        before = {sid: pm._doubt_read(sid) for sid in pm._doubt_sids()}
+        real()
+        for sid, mids in before.items():
+            pm._doubt_add(sid, [m for m in mids if (pm.MAILROOT / sid / "cur" / m).exists()])
+    pm._undo_cut_claims = undo
+
+
+@mutant("patience-by-the-time-of-day")
+def _m_wall(pm):
+    time.monotonic = time.time
+
+
+@mutant("patience-a-second-short")
+def _m_patience(pm):
+    pm.DOUBT_PATIENCE -= 1
+
+
+@mutant("refusals-never-over")
+def _m_refusals(pm):
+    class Keeps(dict):
+        def pop(self, k, d=None):
+            return self.get(k, d)
+    pm._DOUBT_REFUSED = Keeps()
+
+
+@mutant("doubt-of-the-gone-kept")
+def _m_gone(pm):
+    pm._sweep_gone_doubts = lambda live, by_id: None
+
+
+@mutant("doubt-given-up-by-the-records-age")
+def _m_gone_age(pm):
+    real = pm._sweep_gone_doubts
+
+    def sweep(live, by_id):
+        for sid in pm._doubt_sids():
+            if time.time() - (pm.MAILDOUBT / sid).stat().st_mtime >= pm.ORPHAN_GRACE:
+                pm._DOUBT_GONE[sid] = time.monotonic() - pm.ORPHAN_GRACE
+        real(live, by_id)
+    pm._sweep_gone_doubts = sweep
+
+
+@mutant("a-session-once-missed-is-gone")
+def _m_missed(pm):
+    class Keeps(dict):
+        def __delitem__(self, k):
+            pass
+    pm._DOUBT_GONE = Keeps()
+
+
+@mutant("damage-unsaid")
+def _m_damage(pm):
+    pm._say_fault_once = lambda where, text: None
+
+
+@mutant("recall-left-open")
+def _m_recalled(pm):
+    real = pm._tl_append
+    pm._tl_append = lambda f, o: real(f, o) and o.get("ev") != "recall"
+
+
+@mutant("cut-row-swallows-the-next")
+def _m_cut_row(pm):
+    real = pm._tl_append
+
+    def append(f, o):
+        path = pm.TLDIR / f
+        cut = path.exists() and not path.read_bytes().endswith(b"\n")
+        if not cut:
+            return real(f, o)
+        with open(path, "a") as out:
+            out.write(json.dumps(o) + "\n")
+        return True
+    pm._tl_append = append
+
+
 # ---------------------------------------------------------------------------------------------------------------------
 # The stand-in kernel.
 # ---------------------------------------------------------------------------------------------------------------------
@@ -788,7 +895,7 @@ class World:
         self.log_path, self.log_at, self.log_cut = os.path.join(self.root, "bus.log"), 0, False
         self.names, self.raws, self.pids, self.rands, self.facts = {}, {}, {}, set(), []
         self.rows_seen, self.stamped = b"", set()
-        self.env, self.clock, self.limits = {}, 0.0, {}
+        self.env, self.clock, self.steady, self.limits = {}, 0.0, None, {}      # steady None: as the clock
         self.bus_ids, self.starts, self.programs, self.token = {}, 0, [], TOKEN
 
     def path(self, *parts):
@@ -853,7 +960,7 @@ class World:
         """The set-up lines and `go`, again for a program that hands itself over to another before it listens."""
         while self._accept(proc):
             try:
-                for line in ["clock %r" % self.clock] + ["limit %s %g" % kv for kv in self.limits.items()]:
+                for line in [self._clock_line()] + ["limit %s %g" % kv for kv in self.limits.items()]:
                     self._say(line)
                 if self._say("go") == "up":
                     return True
@@ -890,9 +997,12 @@ class World:
                 return "gone"
         return "gone"
 
-    def set_clock(self, t):
-        self.clock = t
-        self.cmd("clock %r" % t)
+    def set_clock(self, t, steady=None):
+        self.clock, self.steady = t, steady
+        self.cmd(self._clock_line())
+
+    def _clock_line(self):
+        return "clock %r" % self.clock + ("" if self.steady is None else " %r" % self.steady)
 
     def set_limits(self, **limits):
         for k, v in limits.items():
@@ -1353,7 +1463,7 @@ class Scenario:
             self.write("rust-mail", "bus\n")
         if mutant_:
             self.b.env["ROMP_BUS_MUTANT"] = mutant_
-        self.serial, self.now, self.last = 0, 0.0, {}
+        self.serial, self.now, self.set_back, self.last = 0, 0.0, 0.0, {}     # set_back: by how much the time of day was
         self.seam, self.spells = False, True
 
     # -- the machinery -----------------------------------------------------------------------------------------------------
@@ -1371,7 +1481,7 @@ class Scenario:
         for w in self.worlds:
             w.kernel.policy["sessions"] = json.loads(json.dumps(self.sessions))
             if listening:
-                w.set_clock(self.now)
+                w.set_clock(self.now, self.now + self.set_back)
         for w in self.worlds:
             got = fn(w)
             got = got if isinstance(got, list) else [got]
@@ -1481,7 +1591,8 @@ class Scenario:
 
     def boot(self, file_limit=0, label="start"):
         for w in self.worlds:
-            w.clock, w.limits = self.now, dict({k: PATIENCE for k in ("deliver", "listing", "healthz", "tunnels", "post", "body")}, **w.limits)
+            w.clock, w.steady = self.now, self.now + self.set_back
+            w.limits = dict({k: PATIENCE for k in ("deliver", "listing", "healthz", "tunnels", "post", "body")}, **w.limits)
         for w in self.worlds:
             w.start(file_limit)
         ups = self.both(lambda w: w.finish_start())
@@ -1957,27 +2068,50 @@ class Scenario:
         """What a stop in the middle of a write leaves, then a start over it."""
         r = self.rng
         self.end("kill")
-        for i in range(r.randint(1, 3)):
+        doubt = {}
+        for i in range(r.randint(1, 4)):
             x, frm = self.one(0.2), self.one()
-            mid, body = self.foreign_id(i), self.text()
-            mail = "From: %s\nFrom-Id: %s\nDate: 2026-03-01T10:%02d:00+0530\n%s\n%s\n" % (frm["name"], frm["id"], i, r.choice(["", "X-Kind: question\n", "X-Relayed: romp\nX-Relay-Marker: m:9\n", "X-Park: 1\n"]), body)
-            row = json.dumps({"t": int(self.now) - 40, "ev": "sent", "id": mid, "from": frm["name"], "from_id": frm["id"], "to_id": x["id"], "body": body, "from_host": ""}) + "\n"
-            places = r.choice([("tmp",), ("tmp", "new"), ("new",), ("cur",), ("tmp", "cur"), ("tmp", "row"), ("tmp", "new", "row"), ("cur", "row"), ("cur", "row", "doubt"), ("cur", "row", "held"), ("doubt",), ("held",)])
-            for p in places:
-                if p in ("tmp", "new", "cur"):
-                    self.write("postal/mail/%s/%s/%s" % (x["id"], p, mid), mail, mtime=self.now - 5)
-            if "row" in places:
-                self.add_rows(row + r.choice(["", "", "not json\n", '{"t": 1, "ev": "exec", "id": "%s"}\n' % mid]))
-            if "doubt" in places:
-                self.write("postal/mail-in-doubt/" + x["id"], mid + "\n" + r.choice(["", "../x\n", "gone-1\n"]))
-            if "held" in places:
-                self.write("postal/mail-held/" + x["id"], mid + "\n")
+            left = r.choice(["tmp", "tmp new", "new", "cur", "tmp cur", "tmp row", "tmp new row", "cur row", "cur row doubt", "cur row held", "doubt", "held", *self.CUTS])
+            mid = self.plant(x, frm, left, i, r.choice(["", "X-Kind: question\n", "X-Relayed: romp\nX-Relay-Marker: m:9\n", "X-Park: 1\n"]))
+            if "row" in left:
+                self.add_rows(r.choice(["", "", "not json\n", '{"t": 1, "ev": "exec", "id": "%s"}\n' % mid]))
+            if "doubt" in left:
+                doubt.setdefault(x["id"], []).append(mid + "\n" + r.choice(["", "", "", "../x\n", "gone-1\n", "\xff\x00\n", mid[:20] + "\n", "\x1c%s\r\n" % mid]))
+        for sid, text in doubt.items():
+            self.write("postal/mail-in-doubt/" + sid, "".join(text).encode("latin-1"), mtime=self.now - r.choice([5, 1000]))
         if r.random() < 0.3:
             self.add_rows('{"t": 5, "ev": "se')     # the last line cut
         if r.random() < 0.3:
             self.write("postal/mail-pending/" + self.one()["id"], "")
         self.boot(label="start over what a stop left")
         self.op_retry()
+        if doubt and r.random() < 0.5:
+            self.op_monitor()
+            self.later(self.orphan)
+
+    # What a stop leaves of a message between two of the bus's writes: where its file is ("recalled": in tmp/, under its recall's
+    # name), the rows it has, and whether the record names it.
+    CUTS = ("new row doubt", "cur row doubt", "cur row exec doubt", "new row exec doubt", "new row exec unexec doubt", "cur row exec unexec doubt",
+            "cur row exec unexec bounced doubt", "row bounced doubt", "recalled row", "recalled row recall", "cur row exec held doubt", "new doubt", "cur doubt")
+
+    def plant(self, x, frm, left, i=0, head="X-Kind: question\n", text=None):
+        """A message with what `left` says there is of it, but for the record, which may name several. Its id."""
+        mid, body = self.foreign_id(i), text or self.text()
+        for part in left.split():
+            if part in ("tmp", "new", "cur", "recalled"):
+                box, name = ("tmp", mid + ".tmp-recalled") if part == "recalled" else (part, mid)
+                self.write("postal/mail/%s/%s/%s" % (x["id"], box, name), "From: %s\nFrom-Id: %s\nDate: 2026-03-01T10:%02d:00+0530\n%s\n%s\n"
+                           % (frm["name"], frm["id"], i, head, body), mtime=self.now - 5)
+            elif part == "held":
+                self.write("postal/mail-held/" + x["id"], mid + "\n" + self.rng.choice(["", "", "\xff\n"]))
+            elif part != "doubt":
+                row = {"t": int(self.now) - 40, "ev": "sent" if part == "row" else part, "id": mid}
+                row.update({"from": frm["name"], "from_id": frm["id"], "to_id": x["id"], "body": body, "from_host": ""} if part == "row" else {"why": "x"} if part == "bounced" else {})
+                self.add_rows(json.dumps(row) + "\n")
+        return mid
+
+    def doubt(self, x, mids, more=b"", age=5):
+        self.write("postal/mail-in-doubt/" + x["id"], "".join(m + "\n" for m in mids).encode() + more, mtime=self.now - age)
 
     def add_rows(self, text):
         for w in self.worlds:
@@ -2119,7 +2253,7 @@ class Scenario:
                     x.ask("GET", r_path[i % len(r_path)] + to)
         r_path = ["/drain?id=", "/inbox?id=", "/sent?id="]
         threads = [threading.Thread(target=traffic, args=(bodies[i::2],)) for i in range(2)]
-        x.set_clock(self.now + 1)
+        x.set_clock(self.now + 1, self.now + 1 + self.set_back)
         for t in threads:
             t.start()
         time.sleep(random.Random(os.urandom(4)).uniform(0.002, 0.08))
@@ -2195,9 +2329,8 @@ class Scenario:
         return not any(os.path.exists(os.path.join(self.a.home, ".claude", n)) for n in ("romp-postal-off", "romp-postal-nopush"))
 
     def op_contest(self):
-        """A recall against a reader: either may win, and no message may be lost between them. That both win is let pass: on
-        macOS's file system an unlink and a rename of one name can both report success, and the Python bus takes no lock for
-        the two, so a message can be handed out and called withdrawn. Ends the scenario, for the worlds may now differ."""
+        """A recall against a reader: either may win, and each message is one's or the other's or still there, never both's.
+        Ends the scenario, for the worlds may now differ."""
         frm, x, *_ = [s for s in self.sessions if not s.get("thread")]
         self.flags = {}
         self.write("session-flags.json", "{}")
@@ -2207,12 +2340,12 @@ class Scenario:
         for _ in range(4):
             self.op_send_plain(x, frm)
         for w in self.worlds:
-            before = {m for b, m in self.mail(x["id"])}
+            before = [m for b, m in self.mail(x["id"])]
             got = at_once([lambda: w.ask("POST", "/recall", {"from_id": frm["id"]}), lambda: w.ask("GET", "/inbox?id=" + x["id"])])
             w.cmd("settle")
             taken = [w.map(i) for t in got for i in _ID_IN_JSON.findall(t)]
             left = [w.map(n) for n in os.listdir(w.path("postal", "mail", x["id"], "new"))]
-            if set(taken + left) & before != before or len(set(left)) + len(taken) > 2 * len(before) or set(taken) & set(left):
+            if sorted(taken + left) != sorted(before):
                 raise Difference("scenario %d (%s): a recall against a reader on the %s bus: %s waited, %s were handed out, %s were left"
                                  % (self.index, self.family, "first" if w is self.a else "second", sorted(before), sorted(taken), sorted(left)))
         self.trail.append("%d. a recall against a reader" % self.steps)
@@ -2294,7 +2427,7 @@ class Scenario:
                     raise Difference("scenario %d: a start with a linked token: %s %s" % (self.index, codes, logs))
                 return False
             for w in self.worlds:
-                w.clock = self.now
+                w.clock, w.steady = self.now, None
                 w.limits = {k: PATIENCE for k in ("deliver", "listing", "healthz", "tunnels", "post", "body")}
                 w.start()
             for w in self.worlds:
@@ -2827,8 +2960,185 @@ class Scenario:
             self.write("postal/mail-pending/" + y["id"], "")
             self.pass_()
 
-    SCRIPTS = ("log_closed inbox_closed mail_unreadable claims_closed lost_while_asked doubt_record recall_by same_marker flags_unknown held too_large orphans "
-               "stuck not_listed switch_closed receipts listing_file wake no_record wire").split()
+    def s_cut_claims(self):
+        """A start over every state a stop between two writes can leave, for a session that takes its mail, one that does not, and one
+        that is gone; then the same start again with the message log gone or closed."""
+        x, y, z = self.people("idle", "asking", "asking")
+        for log in ("there", self.rng.choice(["gone", "closed"])):
+            self.end("kill")
+            for who in (x, z, self.gone[1]):
+                mids = [(self.plant(who, y, left, i), left) for i, left in enumerate(self.CUTS)]
+                self.doubt(who, [m for m, left in mids if "doubt" in left] + ["1700000000.1_" + "0" * 32 + ".testhost"])
+            if log == "gone":
+                self.remove("timeline/messages.jsonl")
+                for w in self.worlds:
+                    w.rows_seen = b""
+            self.deliver_as(x, *self.rng.choice([("take",), ("no",), ("busy", "take"), ("take", "drop-taken", "take"), ("take", "no", "take")]))
+            with self.closed("timeline/messages.jsonl", 0) if log == "closed" else contextlib.nullcontext():
+                self.boot(label="start over cut claims, the message log " + log)
+                self.pass_()
+            self.pass_()
+            self.ask_all("GET /inbox?id=" + x["id"], "GET /drain?id=" + z["id"], "GET /sent?id=" + y["id"])
+            z["state"] = "idle"
+            self.policy(deliver={})
+            self.pass_()
+            self.later(5)
+            self.later(self.orphan)
+            self.ask_all("GET /inbox?id=" + y["id"], "GET /sent?id=" + y["id"])
+
+    def s_damaged_record(self):
+        x, y = self.people("asking", "asking")
+        shapes = [b"\xff\xfe\xfa\n", b"\x00" * 40, b"../x\n\n  \n", b"\xe2\x82\n1772963960.77_00", b"a" * 300 + b"\n", b"\x1c.hidden\x85\xc2\x85\xc2\xa0x/y\r", b""]
+        self.rng.shuffle(shapes)
+        for shape in shapes[:4]:
+            mids = [self.plant(x, y, "cur row exec doubt", i) for i in range(2)]
+            self.doubt(x, mids, shape)
+            self.pass_()                            # a session that takes nothing now: said, and it stays
+            self.op_send_plain(x, y)
+            self.ask_all("GET /inbox?id=" + x["id"])
+            if self.rng.random() < 0.5:
+                self.op_restart()
+            x["state"] = "idle"
+            self.deliver_as(x, *self.rng.choice([("take",), ("no",), ("take", "no")]))
+            self.pass_()
+            self.pass_()
+            x["state"] = "asking"
+            self.policy()
+        self.write("postal/mail-in-doubt/" + x["id"], b"\xff\n")     # nothing else on it: it stays, and is said once
+        self.write("postal/mail-held/" + x["id"], b"\xff\n" + self.foreign_id(1).encode() + b"\n")
+        self.pass_()
+        self.pass_()
+        self.op_restart()
+
+    def s_refused_long(self):
+        """The kernel refuses the question about mail in doubt, for longer than the bus has patience."""
+        x, y = self.people("asking", "asking")
+        turn = lambda after, *modes: (self.deliver_as(x, *modes), self.play("retry pass", lambda w: w.cmd("retry"), "grouped", after=after))     # noqa: E731
+        for between in self.rng.sample(["nothing", "drop", "busy", "take", "the clock set back", "the clock set back"], 3):
+            x["state"] = "asking"
+            self.policy()
+            for _ in range(3):
+                self.op_send_plain(x, y)
+            x["state"] = "idle"
+            turn(31, self.rng.choice(["drop", "drop-taken"]))
+            no = (self.rng.choice([500, 403, 400]), "{}")
+            turn(5, no)
+            self.op_send_plain(x, y)                # newer mail waits behind it
+            if between == "the clock set back":
+                self.now -= 3600
+                self.set_back += 3600
+            elif between != "nothing":
+                turn(9, between, no)
+            turn(29, no)
+            turn(60 - 29 - (9 if between in ("drop", "busy", "take") else 0) - self.rng.choice([3, 4]), no)
+            turn(1, no)
+            turn(1, no)
+            turn(1, no)
+            turn(1, no)
+            self.ask_all("GET /sent?id=" + y["id"])
+            turn(70, no)
+            turn(1, "take")
+            turn(31, "take")
+            self.ask_all("GET /inbox?id=" + x["id"])
+
+    def s_gone_in_doubt(self):
+        """Mail in doubt of sessions nobody lists any more, for good or for a moment, or that run elsewhere."""
+        x, y, z = self.people("idle", "asking", "asking")
+        pass_ = lambda after: self.monitor("monitor pass %g s later" % after, after)        # noqa: E731
+        self.deliver_as(x, "drop-taken")
+        self.op_send_plain(x, y)
+        self.op_send_plain(x, z)
+        x["state"] = "asking"                       # so nobody asks about its mail, and its record grows old
+        self.policy()
+        far, left = {"id": "far-1", "name": "laptop"}, self.gone[1]
+        self.http("heartbeat", "POST", "/heartbeat", far)
+        self.doubt(far, [self.plant(far, y, "cur row exec doubt", 1)], age=5000)
+        mids = [self.plant(left, frm, "%s row exec doubt" % where, i, *more) for i, (frm, where, *more) in enumerate([
+            (y, "cur"), (z, "cur", "", "two\n\nparts " * 40), (y, "cur", "X-Park: 1\n"), (self.gone[0], "cur"), (y, ""), ({"id": "", "name": y["name"]}, "cur")])]
+        self.doubt(left, mids, age=5000)
+        for listed, after in ((True, 5), (False, 30), (True, self.orphan), (False, 30), (False, self.orphan - 100)):       # missed for a moment, and once more
+            if listed != (x in self.sessions):
+                self.sessions.append(x) if listed else self.sessions.remove(x)
+                self.policy()
+            pass_(after)
+        if self.rng.random() < 0.5:
+            self.now -= 3600
+            self.set_back += 3600
+        shut = self.rng.choice(["postal/mail/%s/new" % z["id"], "timeline/messages.jsonl", "postal/mail/%s/cur" % x["id"]])
+        with self.closed(shut, 0 if shut.endswith("cur") else 0o444 if shut.endswith("jsonl") else 0o555):
+            pass_(99)
+            self.http("heartbeat", "POST", "/heartbeat", far, after=0)
+            pass_(1)
+            pass_(5)
+        pass_(5)
+        pass_(self.orphan)
+        self.ask_all("GET /inbox?id=" + y["id"], "GET /sent?id=" + y["id"], "GET /sent?id=" + z["id"])
+        self.sessions.append(dict(x, state="idle"))     # and both are back, one with its parked mail
+        self.sessions.append(dict(left, state="idle"))
+        self.policy(deliver={})
+        self.pass_()
+
+    def s_in_hand(self):
+        """The bus is asked for more while the kernel has mail of the same session."""
+        x, y = self.people("idle", "asking")
+        for how in self.rng.sample(["take", "no", "busy", "drop-taken"], 3):
+            self.deliver_as(x, how, "take")
+            texts = [self.text(), self.text()]
+            send = lambda w, i: w.ask("POST", "/send", {"to": x["id"], "from": y["name"], "from_id": y["id"], "body": texts[i], "kind": "question"})        # noqa: E731,B023
+            asks = self.rng.sample(["/drain?id=", "/inbox?id=", "/sent?id="], 2)
+
+            def go(w):
+                has, may = threading.Event(), threading.Event()
+
+                def on_ask(method, target):
+                    if target == "/deliver":
+                        w.kernel.on_ask = None
+                        has.set()
+                        may.wait(PATIENCE)
+                w.kernel.on_ask = on_ask
+                got = [send(w, 0)]                  # noqa: B023
+                if not has.wait(PATIENCE):
+                    raise BusTrouble("the kernel was not asked")
+                try:
+                    got += [w.cmd("retry")] + [w.ask("GET", q + (y if "sent" in q else x)["id"]) for q in asks]     # noqa: B023
+                    got += [send(w, 1), w.ask("POST", "/restore", {"id": x["id"], "mids": ["nobody"]}), w.cmd("retry")]     # noqa: B023
+                finally:
+                    may.set()
+                return got
+            self.play("a retry pass, readers and a second send while the kernel has the first (%s)" % how, go, "crowd")
+            self.quiet()
+            self.pass_()
+            self.pass_()
+
+    def s_cut_row(self):
+        """A row that a full disk cut short stands at the end of the log."""
+        x, y = self.people("asking", "idle")
+        cut = '{"t": 5, "ev": "sent", "id": "px-9", "from_id": "%s", "bo' % y["id"]
+        for do in self.rng.sample([lambda: self.op_send_plain(x, y), lambda: self.ask_all("GET /inbox?id=" + x["id"]), lambda: self.ask_all(("/recall", {"from_id": y["id"]})),
+                                   lambda: (self.end("kill"), self.boot(label="start over a cut row"))], 4):
+            self.op_send_plain(x, y)
+            self.add_rows(self.rng.choice([cut, cut, "x", cut + '\n{"t"']))
+            do()
+            self.ask_all("GET /sent?id=" + y["id"])
+
+    def s_recall_cut(self):
+        """A recall whose row cannot be written, or that finds no place to put the message."""
+        x, y = self.people("asking", "asking")
+        self.op_send_plain(x, y)
+        with self.closed("postal/mail/%s/tmp" % x["id"], 0o555):
+            self.ask_all(("/recall", {"from_id": y["id"]}))
+        self.op_send_plain(x, y)
+        with self.closed("timeline/messages.jsonl", 0o444):
+            self.ask_all(("/recall", {"from_id": y["id"], "id": self.newest()}))
+            if self.rng.random() < 0.5:
+                self.end("term")
+                self.boot(label="start with the message log still closed")
+        self.ask_all("GET /sent?id=" + y["id"], "GET /inbox?id=" + x["id"])
+        self.op_restart()
+        self.ask_all("GET /sent?id=" + y["id"])
+
+    SCRIPTS = ("log_closed cut_claims inbox_closed mail_unreadable refused_long claims_closed lost_while_asked doubt_record gone_in_doubt recall_by same_marker flags_unknown "
+               "held damaged_record too_large orphans in_hand stuck not_listed switch_closed cut_row receipts listing_file wake recall_cut no_record wire").split()
 
     # -- the whole ------------------------------------------------------------------------------------------------------------
     MIX = {

@@ -1,17 +1,28 @@
-//! The mailboxes: a message put in, read, claimed, given back, held or in doubt. Every change is one rename or one link, and the row that
-//! records it follows in the order postal_service.py has, so that a stop between any two of them leaves what a start mends.
-use super::{Bus, Stop, There, say};
+//! The mailboxes: a message put in, read, claimed, given back or held. Every change is one rename or one link, and the row that records it
+//! follows in the order postal_service.py has, so that a stop between any two of them leaves what a start mends.
+use super::hands::Hand;
+use super::{Bus, Drains, Stop, There, say};
 use crate::halves::{of_path, plain};
 use crate::ident::is_missing;
 use crate::json::{Look, Value, dumps, object, string};
 use crate::mbox::{Letter, Mail, header_value, is_empty, is_safe_id, mailbox, mark_pending, marker_value};
 use crate::py::{self, fill, first, repr};
 use crate::{sys, texts};
+use std::cell::RefCell;
+use std::collections::HashSet;
 use std::fs;
-use std::io::{self, ErrorKind, Seek, SeekFrom, Write};
+use std::io::{self, ErrorKind, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, PoisonError};
 
 pub const LOG: &str = "messages.jsonl";
+/// One append at a time: on Linux a look at the end can find another row half written, and take it for a cut one.
+static ONE_ROW: Mutex<()> = Mutex::new(());
+
+thread_local! {
+    /// What this thread moved aside and has not told of yet: the session, and what became of its message.
+    static ASIDE: RefCell<Vec<(String, String)>> = const { RefCell::new(Vec::new()) };
+}
 
 /// `str(e)` of an OSError about a file.
 pub fn why(e: &io::Error, path: &Path) -> String {
@@ -161,15 +172,27 @@ impl Bus {
         odd.map_or(Ok(out), Err)
     }
 
-    /// Append a row to the message log: whether it landed, a fault said once until one does again. Told where the end is, the system also
-    /// keeps a write that is not the file's first to the limit a file may grow to.
+    /// Append a row to the message log: whether it landed, a fault said once until one does again. After a row that a full disk cut short it
+    /// begins a line of its own, or it would be lost with that one. Told where the end is, the system also keeps a write that is not the
+    /// file's first to the limit a file may grow to.
     pub fn append<'a>(&self, members: impl IntoIterator<Item = (&'a str, Value)>) -> bool {
         let row = object(members);
         let path = self.st.root.join("timeline").join(LOG);
+        let one = ONE_ROW.lock().unwrap_or_else(PoisonError::into_inner);
         let landed = path.parent().map_or(Ok(()), mkdir).map_err(|e| e.text().to_string()).and_then(|()| {
-            let mut f = fs::OpenOptions::new().append(true).create(true).open(&path).map_err(|e| why(&e, &path))?;
-            f.seek(SeekFrom::End(0)).and_then(|_| f.write_all((dumps(&row) + "\n").as_bytes())).map_err(|e| py::errno(&e))
+            let mut f = fs::OpenOptions::new().read(true).append(true).create(true).open(&path).map_err(|e| why(&e, &path))?;
+            let mut write = || {
+                let mut last = [b'\n'];
+                if f.seek(SeekFrom::End(0))? > 0 {
+                    f.seek(SeekFrom::End(-1))?;
+                    f.read_exact(&mut last)?;
+                }
+                let start = if last == [b'\n'] { "" } else { "\n" };
+                f.write_all(format!("{start}{}\n", dumps(&row)).as_bytes())
+            };
+            write().map_err(|e| py::errno(&e))
         });
+        drop(one);
         let was_failing = std::mem::replace(&mut self.memory().log_fails, landed.is_err());
         match &landed {
             Ok(()) if was_failing => say(&fill(texts::LOG_BACK, &[LOG])),
@@ -197,6 +220,19 @@ impl Bus {
 
     pub fn is_over(&self, site: &str) {
         self.memory().refused.remove(site);
+    }
+
+    /// Say what is wrong at a place that is passed every few seconds: once, until it is something else there, or nothing.
+    pub fn say_fault(&self, place: &str, wrong: Option<String>) {
+        let mut mem = self.memory();
+        match wrong {
+            None => drop(mem.faults.remove(place)),
+            Some(text) if mem.faults.get(place) == Some(&text) => {}
+            Some(text) => {
+                say(&text);
+                mem.faults.insert(place.into(), text);
+            }
+        }
     }
 
     fn new_id(&self) -> Result<String, Stop> {
@@ -306,7 +342,7 @@ impl Bus {
         }
     }
 
-    /// Move a message nobody can read out of the inbox, into the box beside it, and tell its sender.
+    /// Move a message nobody can read out of the inbox, into the box beside it, and tell its sender. The dashboard is told by `tell_aside`.
     fn set_aside(&self, path: &Path, sid: &str, e: &io::Error) -> Result<(), Stop> {
         let name = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
         let mb = mailbox(&self.postal, sid);
@@ -328,12 +364,22 @@ impl Bus {
             }
             Ok(()) => {}
         }
-        let who = self.name_for(sid, None)?;
-        self.notice(&fill(texts::MAIL_ASIDE, &[&who, &name, &errno(e), &said(e), &aside]));
+        ASIDE.with_borrow_mut(|told| told.push((sid.into(), fill(texts::MAIL_ASIDE, &[&name, &errno(e), &said(e), &aside]))));
         let why = fill(texts::WITH_ERRNO, &[texts::WHY_INBOX_UNREADABLE, &errno(e)]);
         self.row("bounced", [("id", string(&name)), ("to_id", string(sid)), ("why", string(&why))]);
         self.mark(sid);
         Ok(())
+    }
+
+    /// Tell the dashboard what this thread has moved aside. The name and the notice are two questions to the kernel, which may take seconds
+    /// over each: so not while it holds the lock, for which every other claim would wait.
+    pub fn tell_aside(&self) {
+        for (sid, what) in ASIDE.take() {
+            match self.name_for(&sid, None) {
+                Ok(name) => self.notice(&fill(texts::MAIL_FOR, &[if name.is_empty() { first(&sid, 8) } else { &name }, &what])),
+                Err(e) => say(&fill(texts::NOTICE_FAILED, &[&sid, e.text()])),
+            }
+        }
     }
 
     /// A message of new/ read: None when it is gone, or was unreadable and is set aside.
@@ -355,61 +401,101 @@ impl Bus {
         }
     }
 
-    /// The unread mail of a session, oldest first. `claim`: each message is claimed as it is read, while whoever asked is there to have it;
-    /// once he is not, what was claimed for him goes back.
-    pub fn read_box(&self, sid: &str, claim: Option<There>) -> Result<Vec<Value>, Stop> {
-        let mb = mailbox(&self.postal, sid);
-        let new = mb.join("new");
-        if !is_safe_id(sid) || !self.why_off(sid).is_empty() || !is_dir(&new)? {
-            return Ok(Vec::new());
-        }
-        if claim.is_some() {
-            mkdir(&mb.join("cur"))?;
-        }
-        let mut waiting = names(&new).map_err(|e| Stop::Unlisted(Bus::unlisted(sid, &e, &new)))?;
-        waiting.sort();
+    /// Whether a session has an inbox and its mail is on: mail that is off waits in new/.
+    fn is_open(&self, sid: &str) -> Result<bool, Stop> {
+        Ok(is_safe_id(sid) && self.why_off(sid).is_empty() && is_dir(&mailbox(&self.postal, sid).join("new"))?)
+    }
+
+    /// What is in new/, oldest first.
+    fn entries(&self, sid: &str) -> Result<Vec<String>, Stop> {
+        let new = mailbox(&self.postal, sid).join("new");
+        let mut ids = names(&new).map_err(|e| Stop::Unlisted(Bus::unlisted(sid, &e, &new)))?;
+        ids.sort();
         self.memory().unlisted.remove(sid);
+        Ok(ids)
+    }
+
+    fn open_entry(&self, sid: &str, id: &str) -> Result<Option<Mail>, Stop> {
+        let path = mailbox(&self.postal, sid).join("new").join(id);
+        if is_file(&path)? { self.open_mail(&path, sid) } else { Ok(None) }
+    }
+
+    /// The unread mail of a session, oldest first, which stays unread.
+    pub fn unread(&self, sid: &str) -> Result<Vec<Value>, Stop> {
         let mut out = Vec::new();
-        for id in waiting {
-            let path = new.join(&id);
-            if !is_file(&path)? {
-                continue;
+        if self.is_open(sid)? {
+            for id in self.entries(sid)? {
+                out.extend(self.open_entry(sid, &id)?.map(|mail| mail.entry(&id)));
             }
-            let Some(mail) = self.open_mail(&path, sid)? else { continue };
-            if let Some(there) = claim {
-                if !there() {
-                    self.give_back(sid, &out);
-                    return Err(Stop::Gone);
-                }
-                let to = mb.join("cur").join(&id);
-                match fs::rename(&path, &to) {
-                    Ok(()) => {}
-                    // recalled, or claimed by another reader: not this one's to hand over
-                    Err(e) if e.kind() == ErrorKind::NotFound => continue,
-                    Err(e) => return Err(Stop::Fault(why_two(&e, &path, &to))),
-                }
-                self.row("exec", [("id", string(&id))]);
-                self.queue_receipt(&mail, false, &id);
-            }
-            out.push(mail.entry(&id));
-        }
-        if claim.is_some() {
-            self.mark(sid);
         }
         Ok(out)
     }
 
+    /// The same mail claimed, for one who was there a moment ago: on record first, then each message as it is read, while he still is.
+    /// Once he is not, what was claimed for him goes back. All of it under one hold of the lock, to the last row.
+    pub fn claim(&self, held: &Drains, sid: &str, there: There) -> Result<(Vec<Value>, Hand<'_>), Stop> {
+        let mut out = Vec::new();
+        if !self.is_open(sid)? {
+            return Ok((out, Hand::empty(self, sid)));
+        }
+        mkdir(&mailbox(&self.postal, sid).join("cur"))?;
+        let waiting = self.entries(sid)?;
+        let mut hand = self.take(held, sid, &waiting);
+        match self.claim_each(sid, &waiting, there, &mut out) {
+            Ok(()) => {
+                let got: HashSet<&str> = out.iter().map(|m| m.text("id")).collect();
+                let rest: Vec<String> = waiting.iter().filter(|id| !got.contains(id.as_str())).cloned().collect();
+                hand.settle_under(held, &rest); // recalled before its claim, or moved aside
+                Ok((out, hand))
+            }
+            Err(Stop::Gone) => {
+                self.give_back(held, sid, &out);
+                hand.settle_under(held, &waiting);
+                Err(Stop::Gone)
+            }
+            Err(e) => Err(e), // some may be claimed: with the hand gone they are in doubt
+        }
+    }
+
+    fn claim_each(&self, sid: &str, waiting: &[String], there: There, out: &mut Vec<Value>) -> Result<(), Stop> {
+        let mb = mailbox(&self.postal, sid);
+        for id in waiting {
+            let Some(mail) = self.open_entry(sid, id)? else { continue };
+            if !out.is_empty() && !there() {
+                return Err(Stop::Gone);
+            }
+            let (from, to) = (mb.join("new").join(id), mb.join("cur").join(id));
+            match fs::rename(&from, &to) {
+                Ok(()) => {}
+                Err(e) if e.kind() == ErrorKind::NotFound => continue, // gone since it was read: not this one's to hand over
+                Err(e) => return Err(Stop::Fault(why_two(&e, &from, &to))),
+            }
+            self.row("exec", [("id", string(id))]);
+            self.queue_receipt(&mail, false, id);
+            out.push(mail.entry(id));
+        }
+        self.mark(sid);
+        Ok(())
+    }
+
+    /// A session's mail for one who asks for it himself (`/inbox`), if he is still there once it is his turn.
+    pub fn claim_for(&self, sid: &str, there: There) -> Result<(Vec<Value>, Hand<'_>), Stop> {
+        let held = self.lock();
+        if there() { self.claim(&held, sid, there) } else { Err(Stop::Gone) }
+    }
+
     /// Claimed mail that nobody was shown: unread again. What is no longer in cur/ is somebody else's by now.
-    pub fn give_back(&self, sid: &str, mail: &[Value]) {
+    pub fn give_back(&self, held: &Drains, sid: &str, mail: &[Value]) {
         for id in mail.iter().map(|m| m.text("id")) {
-            if self.restore(sid, id) == Restored::Unknown {
+            if self.restore(Some(held), sid, id) == Restored::Unknown {
                 self.hold_claim(sid, id);
             }
         }
     }
 
-    /// Put a claimed message back in new/ under its own id.
-    pub fn restore(&self, sid: &str, id: &str) -> Restored {
+    /// Put a claimed message back in new/ under its own id: the file and its row under one hold of the lock, the caller's if he has it. A
+    /// reader in between would write its exec row first, and the mail it has read would be pending for good.
+    pub fn restore(&self, held: Option<&Drains>, sid: &str, id: &str) -> Restored {
         if !is_safe_id(sid) || !is_safe_id(id) {
             return Restored::Missing;
         }
@@ -424,6 +510,7 @@ impl Bus {
             }
         }
         let mail = Mail::read(&from).unwrap_or_else(|_| Mail::parse(""));
+        let own = held.is_none().then(|| self.lock());
         match fs::create_dir_all(mb.join("new")).and_then(|()| fs::rename(&from, &to)) {
             Err(e) if e.kind() == ErrorKind::NotFound => return Restored::Missing,
             Err(e) => {
@@ -433,6 +520,7 @@ impl Bus {
             Ok(()) => {}
         }
         self.row("unexec", [("id", string(id))]);
+        drop(own);
         self.queue_receipt(&mail, true, "");
         self.mark(sid);
         Restored::Back
@@ -483,7 +571,7 @@ impl Bus {
         written
     }
 
-    // ---- claims nobody can answer for yet: held, and in doubt
+    // ---- claims that cannot be put back yet
 
     /// Note that a claimed message is to go back to new/ once cur/ can be read.
     pub fn hold_claim(&self, sid: &str, id: &str) {
@@ -516,7 +604,7 @@ impl Bus {
             let mut keep = String::new();
             let mut kept = 0;
             for id in &ids {
-                match self.restore(&sid, id) {
+                match self.restore(None, &sid, id) {
                     Restored::Unknown => {
                         keep += &format!("{id}\n");
                         kept += 1;
@@ -534,85 +622,11 @@ impl Bus {
         }
     }
 
-    /// The claimed messages of `sid` whose /deliver got no answer. None when their record cannot be read.
-    pub fn doubt_read(&self, sid: &str) -> Option<Vec<String>> {
-        let text = match py::read_text_anyhow(&self.postal.join("mail-in-doubt").join(sid)) {
-            Ok(text) => text,
-            Err(e) if e.kind() == ErrorKind::NotFound => String::new(),
-            Err(e) => {
-                if self.memory().doubt_unread.insert(sid.into()) {
-                    say(&fill(texts::DOUBT_UNREAD, &[sid, kind(&e)]));
-                }
-                return None;
-            }
-        };
-        self.memory().doubt_unread.remove(sid);
-        let mut out: Vec<String> = Vec::new();
-        for id in text.split_whitespace().filter(|m| is_safe_id(m)) {
-            if !out.iter().any(|o| o == id) {
-                out.push(id.into());
-            }
-        }
-        Some(out)
-    }
-
-    fn doubt_write(&self, sid: &str, ids: &[String]) -> bool {
-        let dir = self.postal.join("mail-in-doubt");
-        let done = if ids.is_empty() {
-            fs::remove_file(dir.join(sid)).or_else(|e| if e.kind() == ErrorKind::NotFound { Ok(()) } else { Err(e) })
-        } else {
-            let text: String = ids.iter().map(|m| format!("{m}\n")).collect();
-            fs::create_dir_all(&dir).and_then(|()| replace(&dir.join(format!(".{sid}.tmp")), &dir.join(sid), &text))
-        };
-        if let Err(e) = &done {
-            say(&fill(texts::DOUBT_UNWRITTEN, &[sid, kind(e)]));
-        }
-        done.is_ok()
-    }
-
-    /// Whether the record now names them all.
-    pub fn doubt_add(&self, sid: &str, ids: &[String]) -> bool {
-        if ids.is_empty() || !ids.iter().all(|m| is_safe_id(m)) {
-            return false;
-        }
-        let _lock = self.lock();
-        let Some(mut have) = self.doubt_read(sid) else { return false };
-        for id in ids {
-            if !have.contains(id) {
-                have.push(id.clone());
-            }
-        }
-        self.doubt_write(sid, &have)
-    }
-
-    pub fn doubt_forget(&self, sid: &str, ids: &[String]) {
-        let _lock = self.lock();
-        let Some(have) = self.doubt_read(sid) else { return };
-        let left: Vec<String> = have.iter().filter(|m| !ids.contains(m)).cloned().collect();
-        if left.len() < have.len() {
-            self.doubt_write(sid, &left);
-        }
-    }
-
-    pub fn doubt_sids(&self) -> Vec<String> {
-        let dir = self.postal.join("mail-in-doubt");
-        names(&dir).unwrap_or_default().into_iter().filter(|n| is_safe_id(n) && dir.join(n).is_file()).collect()
-    }
-
-    /// One claimed message as a reader gets it.
-    pub fn claimed(&self, sid: &str, id: &str) -> (Place, Option<Value>) {
-        match Mail::read(&mailbox(&self.postal, sid).join("cur").join(id)) {
-            Ok(mail) => (Place::Present, Some(mail.entry(id))),
-            Err(e) if e.kind() == ErrorKind::NotFound => (Place::Missing, None),
-            Err(_) => (Place::Unreadable, None),
-        }
-    }
-
     /// Claimed mail that did not land goes back to new/: how many could not be answered for and are held.
     pub fn put_back(&self, sid: &str, mail: &[Value]) -> Result<usize, Stop> {
         let mut unknown = 0;
         for m in mail {
-            match self.restore(sid, m.text("id")) {
+            match self.restore(None, sid, m.text("id")) {
                 Restored::Back => {}
                 Restored::Missing => drop(self.deliver(&Sending::again(sid, m))?),
                 Restored::Unknown => {
