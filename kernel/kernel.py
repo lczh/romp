@@ -12044,6 +12044,26 @@ def _rebuild_dist():
         return False, str(e)
 
 
+RUST_BUILD_S = 600
+
+
+def _rebuild_rust():
+    """Build the Rust programs again (rust/target/ext) where this machine has built them before: an update moves the checkout, and
+    they would stay those of the commit before it, beside a kernel of the new one. With nothing changed cargo is done in a second.
+    A failure is said and holds nothing up: the build leaves the programs it could not replace as they were. True unless it failed."""
+    if not any((ROOT / "rust" / "target" / "ext").glob("*romp*")):
+        return True
+    try:
+        r = subprocess.run(["bash", str(ROOT / "scripts" / "build-rust-ext.sh")], cwd=str(ROOT), stdin=subprocess.DEVNULL,
+                           capture_output=True, text=True, timeout=RUST_BUILD_S)
+        err = "" if r.returncode == 0 else (r.stderr or r.stdout or "").strip()[-200:] or "exit %d" % r.returncode
+    except Exception as e:
+        err = str(e)
+    if err:
+        _sync_notice("the Rust programs could not be rebuilt and stay those of the build before (scripts/build-rust-ext.sh: %s)" % err, ok=False)
+    return not err
+
+
 def _bus_converge():
     """Bounce the postal bus onto the new checkout — its OWN process, so a kernel restart would
     converge the wrong thing (T216). The bus's restart verb is client-only-safe and pending mail
@@ -12669,6 +12689,7 @@ def _run_main_update(kind, immediate=True, manager_port=_PORT_FROM_ENV, target="
         except Exception as e:
             refuse("the pull step failed: %s" % e)
             return False
+    _rebuild_rust()                # before either end: a change in Rust alone converges in place
     if kind == "pull":
         pulled = _checkout_sha()   # ONE read: verdict input and converge target must be the same
         #                            sha — two reads raced a moving checkout and latched a target

@@ -338,9 +338,10 @@ class PreDeathRebuild(unittest.TestCase):
 
     def setUp(self):
         self._saved = {n: getattr(km, n) for n in
-                       ("_rebuild_dist", "_sync_notice", "_audit_restart_request",
+                       ("_rebuild_dist", "_rebuild_rust", "_sync_notice", "_audit_restart_request",
                         "_kernel_code_changed", "_checkout_sha")}
         km._checkout_sha = lambda: "other-sha"
+        km._rebuild_rust = lambda: True         # this checkout may have the programs (tests/test_update_rust.py has its own)
         self.order, self.notices = [], []
         km._sync_notice = lambda msg, ok=True: self.notices.append((msg, ok))
         km._audit_restart_request = lambda action, **kw: None
