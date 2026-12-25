@@ -86,13 +86,16 @@ pub struct Stats {
     pub atoms_made: u64,
 }
 
-/// Note on an atom the mail its message carries, before the words it is in are let go.
+/// Note on an atom the mail its message carries and what its tools were called on, before the words these are in are let go.
 fn mark(a: &mut Value) {
     if let Value::Object(o) = a
         && let Some((_, Value::Object(m))) = o.iter().find(|(k, _)| k == "message")
         && let Some((_, c)) = m.iter().find(|(k, _)| k == "content")
     {
-        let ids = crate::text::mids(c);
+        let (ids, tools) = (crate::text::mids(c), crate::text::tool_labels(c));
+        if !tools.is_empty() {
+            o.push(("_tools".into(), Value::Array(tools.into_iter().map(|t| t.map_or(Value::Null, Value::Str)).collect())));
+        }
         if !ids.is_empty() {
             o.push(("_mids".into(), Value::Array(ids.into_iter().map(Value::Str).collect())));
         }
@@ -329,7 +332,7 @@ impl Live {
     /// These atoms of the last tree as Python has them, nothing let go: each is made again from its record. The caller gives the same
     /// `store`, `p` and `postal` as for that tree.
     pub fn whole(&self, store: &Store, p: &Parse, postal: &Postal, atoms: &[&Atom]) -> Result<Vec<Value>, Refused> {
-        let asis = |a: &Atom| Value::Object(a.rec.iter().filter(|(k, _)| k != "_mids").cloned().collect());
+        let asis = |a: &Atom| Value::Object(a.rec.iter().filter(|(k, _)| !matches!(k.as_str(), "_mids" | "_tools" | "_live")).cloned().collect());
         if !self.lean || atoms.iter().all(|a| a.from.is_none()) {
             return Ok(atoms.iter().map(|a| asis(a)).collect());
         }

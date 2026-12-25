@@ -25,6 +25,7 @@ mod helpers;
 mod inputs;
 mod lane;
 mod typed;
+mod units;
 mod waits;
 
 use awaiting::Launches;
@@ -590,6 +591,29 @@ fn answer(msg: &Value, sessions: &mut HashMap<String, Session>, mail: &mut Mail,
         }
     }
     let t1 = Instant::now();
+    if *get(msg, "units") != Value::Null {
+        let made = own.typed.follow(&tree).map_err(String::from).and_then(|typed| {
+            let ask = get(msg, "units");
+            let store = get(ask, "store");
+            let seams = obj(vec![("nodes", obj(vec![])), ("seams", get(store, "seams").clone())]);
+            let seams: romp_views::snapshot::Store = serde_json::from_slice(dumps(&seams).as_bytes()).map_err(|e| format!("seams: {e}"))?;
+            units::units(&units::Ask {
+                turns: typed.turns.as_deref().unwrap_or_default(),
+                store: (*store != Value::Null).then_some((store, &seams)),
+                floor: units::floor(get(ask, "floor")),
+                epoch: units::floor(get(ask, "epoch")),
+                lazy: *get(ask, "lazy") == Value::Bool(true),
+            })
+        });
+        a.ms[1] = t1.elapsed().as_secs_f64() * 1e3;
+        return match made {
+            Ok(v) => {
+                (a.part, a.entry) = (Some(dumps(&v)), "given");
+                a
+            }
+            Err(e) => refuse(a, e),
+        };
+    }
     if *get(msg, "rows") != Value::Null {
         let whole = |atoms: &[&romp_events::tree::Atom]| own.live.whole(&own.store, &ask, &mail.index, atoms).map_err(|e| e.0.to_string());
         let made = chat_rows(get(msg, "rows"), seen, &whole);
@@ -701,7 +725,8 @@ fn answer(msg: &Value, sessions: &mut HashMap<String, Session>, mail: &mut Mail,
         put(f, "recorded", answers);
     }
     let typed = if over.is_some() { own.typed.bring(seen) } else { own.typed.now() };
-    match typed.and_then(|t| derive(msg, &mut snap, &readings, &sid, t, shared)) {
+    let on_disk = over.is_some().then(|| typed::last_turn(&tree)).transpose();
+    match typed.and_then(|t| derive(msg, &mut snap, &readings, &sid, t, on_disk?.as_ref(), shared)) {
         Err(e) => {
             a.entry = "refused";
             a.why = format!("{}{}{e}", a.why, if a.why.is_empty() { "" } else { "; " });
@@ -827,7 +852,7 @@ fn keep_looked(part: &mut Value, leaf: &Path, looked: &Value) {
 
 /// The session's part of the feed over this side's tree and the inputs sent.
 /// With it, the places its cards now jump to that are new to the kernel's memory of them (kernel._node_anchor_last, `mem.anchors`).
-fn derive(msg: &Value, facts: &mut Value, readings: &Readings, sid: &str, typed: &romp_views::tree::Tree, shared: &mut Shared) -> Result<(Value, Value), String> {
+fn derive(msg: &Value, facts: &mut Value, readings: &Readings, sid: &str, typed: &romp_views::tree::Tree, on_disk: Option<&romp_views::tree::Tree>, shared: &mut Shared) -> Result<(Value, Value), String> {
     let apart = *get(facts, "board") == Value::Null;
     if apart {
         if shared.typed.is_none() {
@@ -841,14 +866,14 @@ fn derive(msg: &Value, facts: &mut Value, readings: &Readings, sid: &str, typed:
     if apart {
         (snap.board, snap.live_map) = shared.typed.take().unzip();
     }
-    let got = over(msg, &mut snap, readings, sid, typed);
+    let got = over(msg, &mut snap, readings, sid, typed, on_disk);
     if apart {
         shared.typed = snap.board.take().zip(snap.live_map.take());
     }
     got
 }
 
-fn over(msg: &Value, snap: &mut Snapshot, readings: &Readings, sid: &str, typed: &romp_views::tree::Tree) -> Result<(Value, Value), String> {
+fn over(msg: &Value, snap: &mut Snapshot, readings: &Readings, sid: &str, typed: &romp_views::tree::Tree, on_disk: Option<&romp_views::tree::Tree>) -> Result<(Value, Value), String> {
     for (id, s) in snap.sessions.iter_mut().flat_map(|m| m.0.iter_mut()) {
         s.store = Some(readings.stores.get(id).map(|b| b.typed.clone()));
         s.captions = Some(readings.captions.as_ref().map(|b| b.typed.clone()));
@@ -858,7 +883,8 @@ fn over(msg: &Value, snap: &mut Snapshot, readings: &Readings, sid: &str, typed:
     }
     layer6::validate_but_stores(snap)?; // those were looked at when they were read (inputs::fit)
     let none = *get(get(msg, "case"), "parsed") == Value::Bool(false); // Python had no parse to read
-    let build = layer6::Build::from_parts(snap, (!none).then_some((sid, typed)), None);
+    let mut build = layer6::Build::from_parts(snap, (!none).then_some((sid, typed)), None);
+    build.on_disk = on_disk;
     let mut table = AnchorTable::default();
     if let Value::Object(kept) = get(get(msg, "mem"), "anchors") {
         for (id, pair) in kept {

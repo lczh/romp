@@ -80,6 +80,10 @@ record! {
         romp_auto: serde_json::Value = "rompAuto",
         /// The mail its message carries (em.atom_mids), noted by a reader that keeps no tool's words (romp-events' live tree).
         mids: Vec<String> = "_mids",
+        /// Its tool calls as the judges name them, from their inputs (romp-events' text::tool_labels); null for one not ported.
+        tool_labels: Vec<Option<String>> = "_tools",
+        /// Set on a message the kernel shows ahead of the transcript.
+        live: serde_json::Value = "_live",
     }
     required: [kind, t]
 }

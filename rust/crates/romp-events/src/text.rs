@@ -90,6 +90,57 @@ pub fn mids(content: &Value) -> Vec<String> {
     out
 }
 
+/// The tool calls of a message's content as jd._unit_text names them, `Edit(src/main.rs)`: the name and jd._tool_arg's one argument.
+/// None for an argument whose str() is not ported.
+pub fn tool_labels(content: &Value) -> Vec<Option<String>> {
+    let Value::Array(blocks) = content else { return Vec::new() };
+    let mut out = Vec::new();
+    for b in blocks {
+        let Value::Object(b) = b else { continue };
+        let part = |k: &str| b.iter().find(|(n, _)| n == k).map(|(_, v)| v);
+        if !matches!(part("type"), Some(Value::Str(t)) if t == "tool_use") {
+            continue;
+        }
+        let name = match part("name") {
+            Some(Value::Str(n)) if !n.is_empty() => n,
+            None | Some(Value::Null | Value::Bool(false) | Value::Int(0) | Value::Str(_)) => continue,
+            Some(_) => {
+                out.push(None);
+                continue;
+            }
+        };
+        let input: &[(String, Value)] = if let Some(Value::Object(i)) = part("input") { i } else { &[] };
+        // `str(inp.get(a) or inp.get(b) or "")`
+        let first = |keys: &[&str]| -> Option<String> {
+            for k in keys {
+                match input.iter().find(|(n, _)| n == k).map(|(_, v)| v) {
+                    Some(Value::Str(t)) if !t.is_empty() => return Some(t.clone()),
+                    Some(Value::Int(n)) if *n != 0 => return Some(n.to_string()),
+                    Some(Value::Bool(true)) => return Some("True".into()),
+                    None | Some(Value::Null | Value::Bool(false) | Value::Int(0) | Value::Str(_)) => {}
+                    Some(Value::Array(a)) if a.is_empty() => {}
+                    Some(Value::Object(o)) if o.is_empty() => {}
+                    Some(Value::Float(f)) if *f == 0.0 => {}
+                    Some(_) => return None,
+                }
+            }
+            Some(String::new())
+        };
+        let cut = |t: String, n: usize| t.char_indices().nth(n).map_or(t.clone(), |(i, _)| t[..i].to_string());
+        let arg = match name.as_str() {
+            "Edit" | "Write" | "Read" | "NotebookEdit" => first(&["file_path", "notebook_path"]).map(|p| {
+                let parts: Vec<&str> = p.split('/').filter(|x| !x.is_empty()).collect();
+                parts[parts.len().saturating_sub(2)..].join("/")
+            }),
+            "Bash" => first(&["description", "command"]).map(|t| cut(t, 60)),
+            "Grep" | "Glob" => first(&["pattern"]).map(|t| cut(t, 40)),
+            _ => Some(String::new()),
+        };
+        out.push(arg.map(|a| if a.is_empty() { name.clone() } else { format!("{name}({a})") }));
+    }
+    out
+}
+
 /// em._encoded_mids: over the strings as JSON writes them.
 fn encoded(v: &Value, out: &mut Vec<String>) {
     let mut one = |t: &str| {

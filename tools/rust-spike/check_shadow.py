@@ -80,7 +80,7 @@ def real(state, claude):
         settle(sh, n0 + sh.n["derived"] - sh.n["skipped"] - sh.n["unsent"] - d0)
     print("%d sessions alive, modes %s" % (len(alive), {k: v for k, v in km.em.assembly_stats().items() if v and ":" not in k} if hasattr(km.em, "assembly_stats") else ""))
     print(json.dumps(sh.report(), indent=1))
-    good = lanes(km, sh, now, live) & chats(km, sh, now, live, alive) and (HANDED or served(km, sh, state, now, live))
+    good = lanes(km, sh, now, live) & chats(km, sh, now, live, alive) & units(km, sh, now, alive) and (HANDED or served(km, sh, state, now, live))
     Path(state, "rust-shadow").unlink()
     return good and not (sh.n["entry diff"] or sh.n["entry refused"] or sh.n["tree refused"] or sh.n["tree diff"] or sh.n["lost"])
 
@@ -103,6 +103,24 @@ def chats(km, sh, now, live, alive):
     got = {k: v for k, v in sh.n.items() if k.startswith("rows")}
     print("chats: %s, %d rows; %.1f ms over there, Python's whole builds with the comparing %.1f ms" % (got, rows, sh.made_ms["rows"], took * 1e3))
     return bool(got) and set(got) <= {"rows same", "rows raced"}
+
+
+def units(km, sh, now, alive):
+    """Every living session cut into the judges' units, with its store and without, texts written and left: by both."""
+    jd, was = km.jd, km.rsh.UNITS_S
+    km.rsh.UNITS_S = -1.0
+    took = n = 0
+    for s in alive:
+        tree = jd.parsed_session(s["sid"], [s["path"]], now)
+        for store, lazy in ((jd.load_goals(s["sid"]), True), (jd.load_goals(s["sid"]), False), (None, False)):
+            t = time.perf_counter(); n += len(jd.plan_units(tree, store, lazy_text=lazy)); took += time.perf_counter() - t
+            end = time.monotonic() + 30
+            while time.monotonic() < end and (sh.busy or not sh.q.empty()):
+                time.sleep(0.01)
+    km.rsh.UNITS_S = was
+    got = {k: v for k, v in sh.n.items() if k.startswith("units")}
+    print("judges' units: %s, %d units; %.1f ms over there, Python's with the comparing %.1f ms" % (got, n, sh.made_ms["units"], took * 1e3))
+    return bool(got) and set(got) <= {"units same", "units raced"}
 
 
 def lanes(km, sh, now, live):
@@ -143,6 +161,8 @@ def served(km, sh, state, now, live):
         kept.setdefault(who, {k: v[1] for k, v in km._feed_memo.items()})
     n, same = sh.n["served"] - n0, kept["served"] == kept["python"]
     print("served %d of %d parts, the same: %s; a whole board in ms: %s" % (n, 5 * len(kept["python"]), same, {k: round(sorted(v)[2] * 1e3, 1) for k, v in took.items()}))
+    if n != 5 * len(kept["python"]):
+        print("not served: %s, %s" % ({k: v for k, v in sh.n.items() if k.startswith("serve ")}, dict(sh.reasons)))
     return same and n == 5 * len(kept["python"])
 
 

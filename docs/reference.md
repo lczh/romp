@@ -3686,8 +3686,9 @@ The snapshot's fields, all plain numbers (`ms` is milliseconds of wall time):
   `rows` counts the same for the chat: the rows a tab's build makes from the
   transcript, before what comes from the disk or a backend is added to them
   (`rowsMs`; `rows long` are the builds of more than 400 rows or 2 MB, not
-  compared). While parts are served, lanes and rows are compared ten times
-  less often. A session whose tree differs from the kernel's (`tree diff`,
+  compared). `units` counts the same for the judges: the pieces a session is
+  cut into for them, with the text a model reads of each (`unitsMs`). While
+  parts are served, these three are compared ten times less often. A session whose tree differs from the kernel's (`tree diff`,
   `lane tree apart`, `rows tree apart`) is made by the kernel until the two
   agree; the others go on being served.
   `reasons` counts the causes, and each difference is a row in

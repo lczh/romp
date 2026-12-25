@@ -4296,6 +4296,26 @@ faults around it, nearly all in how the kernel hands a question over; `tests/tes
 **Before lanes or rows can be served:** the chat's fold needs what its loop knew at each turn's start, not only at the end; the timeline's wire cache knows an unchanged bar by its being the
 same object; and the segment maps still walk the tree in Python first, so little would be saved yet.
 
+## M2.10: the judges' units (2026-12-24)
+
+**The question.** The judges are the fourth reader of the parsed transcript. They read it mostly through `jd.plan_units`: a session cut into units (a prompt, a
+finished stretch of work, a delegation, a nudge), each with the text a model reads of it, less those already placed on a card.
+
+**How.** `rust/crates/romp-read/src/units.rs`, over the tree and the segments the feed and the timeline use. A judge changes its store as its pass goes, so what
+is read of it (placements, seams, which cards are off the board) comes with the question. A tool call is named by one argument of its input, which the
+reader otherwise lets go: the name is made as the record is read, as the ids of the mail are.
+
+**What stays in Python.** What the units are for: the prompts, the model calls and the filing of what comes back.
+
+## M2.11: a difference on the live kernel (2026-12-24)
+
+At 22:47 the running kernel logged a feed part with two cards where Rust made three. A prompt had just been sent and was not in the transcript yet. Three cards (the one for a prompt
+not yet filed, the blocked and the awaiting placeholder) parse the file for themselves in Python and read its last turn, and the look for a dictated prompt goes over the parse of the file;
+Rust read all four off the turns with the live messages in them. No random test had met it: a goal at work keeps those cards away, and every random session had one. With finished
+goals and none, permission prompts and work in the background among them, 168 of 360 parts differed; none does since.
+
+That is what the comparing on the live kernel is for, and why a day of it comes before serving.
+
 ## H1: the session host in Rust (2026-12-24)
 
 **What it is.** The first part of romp that Rust runs whole. Each session has a host process that holds its Claude Code CLI while

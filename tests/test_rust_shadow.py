@@ -705,7 +705,7 @@ class MessagesNotYetOnDisk(_Shadowed):
     def rounds(self, seed, n, word="on", each=None):
         r, tails, be = random.Random(seed), {}, km._UNOWNED
         for p in (mock.patch.object(be, "live_atoms", lambda sid: tails.get(sid, []), create=True), mock.patch.object(be, "prune_live", lambda *a, **k: None, create=True),
-                  mock.patch.dict(os.environ, {"ROMP_READ_BIN": str(REAL)})):
+                  mock.patch.object(km, "_live_map", lambda: self.live), mock.patch.dict(os.environ, {"ROMP_READ_BIN": str(REAL)})):
             p.start(); self.addCleanup(p.stop)
         bodies = {sid: self.tpath[sid].read_text() for sid in fm.SIDS}
         self.word(word)
@@ -714,14 +714,21 @@ class MessagesNotYetOnDisk(_Shadowed):
                 self.tpath[sid].write_text(bodies[sid])
                 t, disk = self.grow(r, sid)
                 tails[sid] = self.tail(r, sid, t, disk) if r.random() < .9 else []
-                self.live[sid] = dict(self._row(), state=r.choice(("idle", "working")), since=t - 5)
+                self.live[sid] = dict(self._row(), state=r.choice(("idle", "idle", "working", "picker", "permission")), since=t - 5,
+                                      **({"bgTasks": [{"toolUseId": "k1", "taskId": "b1", "desc": "build it", "type": "shell", "since": t - 9}]} if r.random() < .3 else {}))
                 km._interrupt_clicked.pop(sid, None)
                 if r.random() < .3:
                     km._interrupt_clicked[sid] = r.choice((t + 1.0, NOW - 60.0))
                 self.addCleanup(km._interrupt_clicked.pop, sid, None)
                 shown = km._merge_live_atoms(km._parse(str(self.tpath[sid]), sid, NOW), sid)["turns"]      # a card whose trail runs through them
                 ids = [g["id"] for x in shown for g in km._segs_seam(x, {})]
-                self._publish_raw(sid, "wire it", trail=r.sample(ids, min(len(ids), r.randrange(1, 4))), blocked=r.random() < .3)
+                state = r.choice(("working", "done", "none"))     # with no card at work, a prompt not yet filed has a card of its own
+                self._publish_raw(sid, "wire it", trail=r.sample(ids, min(len(ids), r.randrange(1, 4))), blocked=state == "working" and r.random() < .3, nodeComplete=state == "done",
+                                  promptUuid=r.choice((None, "u1", "l0", "l1", *disk)), **({"handoff": {"peer": fm.API, "msgId": "m1", "quiet": r.random() < .5}} if r.random() < .4 else {}))
+                if state != "working":
+                    f = jd.GOALDIR / (sid + ".json"); st = json.loads(f.read_text())
+                    st.update({"status": {k: "completed" for k in st["status"]}} if state == "done" else {"nodes": {}, "status": {}, "lastNode": None})
+                    f.with_suffix(".tmp").write_text(json.dumps(st)); os.replace(f.with_suffix(".tmp"), f)
             (each or self.feed)()
             self.assertTrue(until(lambda: self.sh.n["answered"] == self.sh.n["derived"] - self.sh.n["skipped"] - self.sh.n["unsent"]
                                   and not self.sh.busy), self.sh.report())
