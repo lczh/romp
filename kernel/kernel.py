@@ -72377,7 +72377,7 @@ def _resolve_path_token_once(tok, sid, memo):
         d = os.path.dirname(ap)
         dirs.append((d, _path_dir_ident(d, memo)))
         if dirs[0][1] is not None and os.path.isfile(ap):
-            return tok                                    # tier 1 — exact, exactly today's click
+            return tok                                        # tier 1 — exact, exactly today's click
     if not cwd:
         return None                                       # nowhere to resolve a repo-relative fix
     idx, gen = _path_listing(cwd, memo)
