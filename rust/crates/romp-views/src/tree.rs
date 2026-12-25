@@ -76,6 +76,10 @@ record! {
         session_id: Option<String> = "session_id",
         fsid: Option<String> = "fsid",
         prompt_source: Option<String> = "promptSource",
+        subtype: Option<String> = "subtype",
+        romp_auto: serde_json::Value = "rompAuto",
+        /// The mail its message carries (em.atom_mids), noted by a reader that keeps no tool's words (romp-events' live tree).
+        mids: Vec<String> = "_mids",
     }
     required: [kind, t]
 }
@@ -153,6 +157,14 @@ impl Atom {
     /// `atom.get("type")`.
     pub fn kind(&self) -> &str {
         self.kind.as_deref().expect("type is required at load")
+    }
+
+    pub fn subtype(&self) -> Option<&str> {
+        self.subtype.as_ref().and_then(|u| u.as_deref())
+    }
+
+    pub fn mids(&self) -> &[String] {
+        self.mids.as_deref().unwrap_or_default()
     }
 
     /// `atom.get("uuid")`, absent and null both None.

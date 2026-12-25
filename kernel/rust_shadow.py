@@ -28,6 +28,7 @@ ANSWER_S = 60.0
 SINCE_S = 5.0
 SERVE_S = 0.25
 CHECK = 16
+LANE_S = 1.0
 UNSETTLED = ("unsettled",)          # in a key, for a file read before its identity was taken: it matches nothing, so the next build derives again
 # the kernel's helpers whose answers the port reads from the snapshot: name -> (its key there, where its session id stands:
 # an argument's index, "path" for a transcript path, "row" for a session row). tools/rust-spike/dump_world.py has the same table.
@@ -52,6 +53,13 @@ class _Wait:
         self.done, self.answer = threading.Event(), None
 
 
+class _Lane:
+    """A timeline lane's part as Python derived it."""
+
+    def __init__(self, want):
+        self.want = want
+
+
 class Shadow:
     def __init__(self, km):
         self.km, self.jd, self.em = km, km.jd, km.em
@@ -64,6 +72,7 @@ class Shadow:
         self.n = collections.Counter()
         self.reasons = collections.Counter()
         self.ms = [0.0, 0.0]
+        self.lane_ms = 0.0
         self.held = 0
         self.seq = 0
         self.mode = ""                                      # the setting's word while it holds
@@ -72,6 +81,7 @@ class Shadow:
         self.distrust = False                               # a difference was found: no more is served
         self.given = set()                                  # the sessions whose kept part may be a served one
         self.busy = False
+        self.laned = -9.0                                   # when a timeline lane was last asked about
         self.turn = 0
         self.waited = [0, 0.0, 0.0]                         # the parts served, the time waited for them, the longest
         self.ask = True                                     # hand over only what this process's memory has, and compare the part that
@@ -306,19 +316,10 @@ class Shadow:
             return line                                     # not read back: two threads may build at once
         return self.shared[1]
 
-    def message(self, rec, s, ctx, entry):
-        """The line for romp-read, or a word for why this derivation is not one it can be asked."""
+    def tree(self, sid, path, ps, ent):
+        """What says which tree `ps` is: the files its parse `ent` (jd.parse_entry_for_leaf) was read from, and the live messages over it.
+        Or a word for why it cannot be asked about."""
         km, jd = self.km, self.jd
-        if rec.bad:
-            return rec.bad
-        if entry is None:
-            return "hidden"
-        if (entry or {}).get("faults"):
-            return "a faulted derivation"
-        sid, ps, path = rec.sid, ctx["ps"], str(s.get("path") or "")
-        ent = jd.parse_entry_for_leaf(path) if path else None
-        if self.ask and not ctx["store_as_filed"]:
-            return "a store shown otherwise than its file has it"
         if ps is None or ent is None or len(ent) < 5 or not isinstance(ent[0], (tuple, list)):
             return "no parse"
         merged = ps is not ent[1]                           # live messages merged ahead of the disk: this side has no such tree
@@ -339,9 +340,56 @@ class Shadow:
         turns = [[t["id"], t["t"], t["end"], t["ended"], len(t["atoms"])] for t in ps["turns"]]
         # the clock the tree was parsed at: it shows only as the end of an idle span still open then, and that end is the latest of all
         now = max((t.get("end") or 0 for t in ent[1].get("turns") or ()), default=0) or None
-        msg = {"sid": sid, "leaf": path, "files": files, "sdk": bool(sdk), "cut": cut or None, "now": now, "states": states,
+        return {"sid": sid, "leaf": path, "files": files, "sdk": bool(sdk), "cut": cut or None, "now": now, "states": states,
                "postal": str(jd.MESSAGES), "seen": rows, "turns": turns, "shown": shown, "case": None, "want": None}
+
+    def lane(self, sid, path, ps, value, prompts, live, branch, since):
+        """A timeline lane's segment part (_lane_segments) as Python derived it, for the other side to make too: compared, never served.
+        One a second at most: a long lane is long to write down."""
+        if not self.enabled() or time.monotonic() - self.laned < LANE_S:
+            return
+        self.laned = time.monotonic()
+        try:
+            km, jd = self.km, self.jd
+            msg = self.tree(sid, str(path or ""), ps, jd.parse_entry_for_leaf(str(path)) if path else None)
+            if isinstance(msg, str):
+                self.n["lane skipped"] += 1
+                self.reasons["lane skipped: " + msg] += 1
+                return
+            bars, ends, last_t, compactions, cap_marks, other = value[:6]
+            want = json.dumps([bars, [[k, v] for k, v in ends.items()], last_t, compactions, list(cap_marks), [list(m) for m in other], prompts], default=str)
+            self.seq += 1
+            msg.update(id=self.seq, want=None, ask=True, own=self.files(since),
+                       lane={"live": bool(live), "branch": branch, "naps": [list(x) for x in km._downtime], "state": str(jd.STATE)})
+            self.q.put_nowait((self.seq, sid, None, json.dumps(msg, default=_plain), _Lane(want)))
+        except queue.Full:
+            self.n["lane dropped"] += 1
+        except Exception as e:                              # noqa: BLE001 - counted, never the timeline's problem
+            self.reasons["lane unsent: %s" % type(e).__name__] += 1
+
+    def files(self, since):
+        """Where the files behind the stores, captions, names and flags are, and since when a change to one means another version."""
+        km, jd = self.km, self.jd
+        return {"goals": str(jd.GOALDIR), "overrides": str(jd._overrides_dir()), "captions": str(jd.CAPDIR), "names": str(km.NAMES),
+                "flags": str(jd.STATE / "session-flags.json"), "since": since}
+
+    def message(self, rec, s, ctx, entry):
+        """The line for romp-read, or a word for why this derivation is not one it can be asked."""
+        km, jd = self.km, self.jd
+        if rec.bad:
+            return rec.bad
+        if entry is None:
+            return "hidden"
+        if (entry or {}).get("faults"):
+            return "a faulted derivation"
+        sid, ps, path = rec.sid, ctx["ps"], str(s.get("path") or "")
+        ent = jd.parse_entry_for_leaf(path) if path else None
+        if self.ask and not ctx["store_as_filed"]:
+            return "a store shown otherwise than its file has it"
         peers = {}
+        msg = self.tree(sid, path, ps, ent)
+        if isinstance(msg, str):
+            return msg
         for p, st in rec.peers.items():
             if p != sid and not self.ask:
                 peers[p] = {"names": km._names_parts(p), "flags": km._session_flags().get(p), "store": strip(st)}
@@ -358,9 +406,8 @@ class Shadow:
                 "peers": peers, "frameKeys": [], "frame": {}}
         # the files behind the stores, captions, names and flags above, for that side to read too. One changed after this session's
         # derivation began (or in the seconds before, the names being the cycle's own snapshot) may be another version than Python's
-        msg["own"] = {"goals": str(jd.GOALDIR), "overrides": str(jd._overrides_dir()), "captions": str(jd.CAPDIR), "names": str(km.NAMES),
-                      "flags": str(jd.STATE / "session-flags.json"), "since": rec.since - (0 if self.ask else SINCE_S),
-                      "sinceNames": rec.since - (0 if getattr(km._live_scope, "names", None) is None else SINCE_S)}
+        msg["own"] = dict(self.files(rec.since - (0 if self.ask else SINCE_S)),
+                          sinceNames=rec.since - (0 if getattr(km._live_scope, "names", None) is None else SINCE_S))
         # what the helpers know that no file says (helpers.rs)
         msg["mem"] = {"clicked": rec.clicked, "interrupting": bool(ctx["interrupting"]), "ask": json.loads(ctx["ask"]) if ctx["ask"] else None, "boot": km._STARTED, "closerOn": bool(jd.CLOSER_ON), "keyPresent": bool(km._auth_key_present()),
                       "usage": str(jd.STATE / "usage.json"), "state": str(jd.STATE),
@@ -399,7 +446,7 @@ class Shadow:
                     watch = threading.Timer(ANSWER_S, proc.kill)       # an answer that never comes ends the process, not this thread
                     watch.start()
                     try:
-                        if shared is not told and shared != told:
+                        if shared is not None and shared is not told and shared != told:
                             proc.stdin.write(shared.encode() + b"\n"); told = shared
                         proc.stdin.write(line.encode() + b"\n"); proc.stdin.flush()
                         back = proc.stdout.readline()
@@ -416,6 +463,8 @@ class Shadow:
                         break                               # the setting changed meanwhile: nobody asks any more
                     if isinstance(want, _Wait):
                         want.answer = a
+                    elif isinstance(want, _Lane):
+                        self.take_lane(sid, a, want.want)
                     else:
                         self.take(sid, a, want)
                     fails = 0
@@ -436,6 +485,19 @@ class Shadow:
         finally:
             if proc is not None:
                 proc.kill(); proc.wait()
+
+    def take_lane(self, sid, a, want):
+        verdict, why = a.get("entry"), str(a.get("why") or "")
+        if a.get("tree") == "diff":
+            verdict = "diff"
+        elif verdict == "given":
+            verdict = "same" if a["part"] == want else "diff"
+            if verdict == "diff":
+                why = differ(json.loads(want), json.loads(a["part"]), "lane") or "lane: the text alone"
+        self.n["lane %s" % verdict] += 1
+        self.lane_ms += (a.get("ms") or [0, 0])[1]
+        if verdict in ("diff", "refused"):
+            self.log(sid, {"lane": verdict}, why)
 
     def take(self, sid, a, want=None):
         self.n["answered"] += 1
@@ -476,7 +538,7 @@ class Shadow:
     def report(self):
         n, all_s, worst = self.waited
         return {"on": self.on, "mode": self.mode, "serveMs": [round(all_s / n * 1e3, 1), round(worst * 1e3, 1)] if n else None, "why": self.why, "queued": self.q.qsize(), "parseMs": round(self.ms[0], 1), "deriveMs": round(self.ms[1], 1),
-                "heldBytes": self.held, "counts": dict(self.n), "reasons": dict(self.reasons.most_common(12))}
+                "laneMs": round(self.lane_ms, 1), "heldBytes": self.held, "counts": dict(self.n), "reasons": dict(self.reasons.most_common(12))}
 
 
 def differ(a, b, at):

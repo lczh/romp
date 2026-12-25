@@ -63202,7 +63202,7 @@ def _lane_segments(sid, session, goals, caps, live, bft, full_prompts=None, head
     return bars, seg_ends, last_t, compactions, cap_marks, other_marks, nsegs, complained
 
 
-def _lane_memo(sid, parsed, session, goals, caps, cap_key, live, bft, parse_ok=True, full_prompts=None, head=None):
+def _lane_memo(sid, parsed, session, goals, caps, cap_key, live, bft, parse_ok=True, full_prompts=None, head=None, seen=None):
     """_lane_segments through the per-lane memo (the comment above _lanes_memo names every input): the six
     pieces build_timeline reads, bars, seg_ends, last_t, compactions, cap_marks and other_marks, served from the
     lane's entry when its inputs are the previous build's and derived otherwise. LIVE lanes only: build_timeline
@@ -63261,6 +63261,8 @@ def _lane_memo(sid, parsed, session, goals, caps, cap_key, live, bft, parse_ok=T
     if full_prompts is not None:
         full_prompts.update(lane_prompts)
     outcome = skip or ("complain_skip" if value[7] else "miss")
+    if seen is not None and outcome in ("miss", "live_tail") and not value[7]:
+        _rust_shadow().lane(sid, seen[0], session, value, lane_prompts, live, bft, seen[1])   # the Rust side makes it too, where it is on
     with _LANES_LOCK:
         _lanes_stats[outcome] += 1
         _lanes_stats["segs_miss"] += value[6]
@@ -64124,7 +64126,7 @@ def build_timeline(now, live_map=None, with_bars=True, live_only=False):
             full_prompts.update(cached.get("prompts") or {})   # the memoized lane's full prompts, for the binder (T278b)
         elif with_bars:
             # the lane prefix's leaf (_lane_segments): its path and inode, stat'd BEFORE the parse reads it (_msg_scan_head)
-            lane_head = _msg_scan_head(s["path"]) if live else None
+            lane_head, lane_t0 = _msg_scan_head(s["path"]) if live else None, time.time()
             try:
                 session = _parse(s["path"], sid, now)
             except Exception as e:
@@ -64222,7 +64224,7 @@ def build_timeline(now, live_map=None, with_bars=True, live_only=False):
             # per build.
             if live:
                 bars, seg_ends, last_t, compactions, cap_marks, other_marks = _lane_memo(
-                    sid, parsed, session, goals, caps, cap_key, live, _bft, parse_ok, full_prompts, head=lane_head)
+                    sid, parsed, session, goals, caps, cap_key, live, _bft, parse_ok, full_prompts, head=lane_head, seen=(s["path"], lane_t0))
             else:
                 value = _lane_segments(sid, session, goals, caps, live, _bft, full_prompts)
                 bars, seg_ends, last_t, compactions, cap_marks, other_marks = value[:6]

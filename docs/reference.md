@@ -3680,6 +3680,9 @@ The snapshot's fields, all plain numbers (`ms` is milliseconds of wall time):
   transcript), `looked` (whether both read the same agent files), `skipped`
   (nothing to compare, by reason), `dropped` (its queue
   of 32 was full) and `lost` (the process failed; five in a row stop it).
+  `lane` counts the same for the timeline: the bars, compactions and judges'
+  marks of a living session's lane, compared when the kernel derives them, one
+  a second at most, and never served (`laneMs` is the time spent on them).
   `reasons` counts the causes, and each difference is a row in
   `rust-shadow.jsonl`, named by its place in the part and never by its text.
 - `jobs.gate`: the event-driven jobs pass, stage one, which observes and
