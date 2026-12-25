@@ -54,6 +54,11 @@ impl Held {
 }
 
 impl Typed {
+    /// The tree as last brought.
+    pub fn now(&self) -> Result<&t::Tree, String> {
+        self.tree.turns.is_some().then_some(&self.tree).ok_or_else(|| "no tree".into())
+    }
+
     /// The tree as it is now.
     pub fn bring(&mut self, now: &Tree) -> Result<&t::Tree, String> {
         let out = self.update(now);

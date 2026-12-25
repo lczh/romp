@@ -29,6 +29,8 @@ pub struct World<'a> {
     pub mem: &'a Value,
     pub now: f64,
     pub tree: &'a Tree,
+    /// The same with the live messages the kernel shows ahead of the transcript: what the session's own state is read from.
+    pub shown: &'a Tree,
     pub store: Option<&'a Both<Store>>,
     pub states: &'a [Value],
     pub files: &'a Transcripts,
@@ -267,7 +269,7 @@ impl World<'_> {
     }
 
     fn users(&self) -> impl Iterator<Item = &Atom> {
-        self.tree.turns.iter().flat_map(|t| &t.atoms).map(|a| &**a).filter(|a| a.is_user())
+        self.shown.turns.iter().flat_map(|t| &t.atoms).map(|a| &**a).filter(|a| a.is_user())
     }
 
     /// kernel._session_retrying

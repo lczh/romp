@@ -653,6 +653,92 @@ class BackgroundWorkAsRustReadsIt(_Shadowed):
         self.assertGreater(seen[1], 60, seen); self.assertGreater(seen[2], 10, seen)
 
 
+@unittest.skipUnless(REAL.exists(), "scripts/build-rust-ext.sh was not run")
+class MessagesNotYetOnDisk(_Shadowed):
+    """A session in the middle of a reply: what the kernel shows ahead of the transcript is sent as an overlay (rust_shadow.overlay),
+    and the part made over it is Python's."""
+
+    def grow(self, r, sid):
+        """Some turns more on disk, the last often still open. No two lines alike: a file whose old end is found where it was has
+        grown, to either side's reader, and these are written anew."""
+        recs, prev, t = [], "a1", T0 + 60
+        for i in range(r.randrange(5)):
+            recs.append(fm.uline(t, r.choice(("fix the parser", "and the docs", "[Request interrupted by user]")), "d%du" % i, prev)); t += r.randrange(1, 300)
+            if r.random() < .8:
+                recs.append(fm.aline(t, "Working on it.", "d%da" % i, "d%du" % i, r.choice(("end_turn", "end_turn", "tool_use")))); t += r.randrange(1, 300)
+            prev = recs[-1]["uuid"]
+        with open(self.tpath[sid], "a") as f:
+            f.write("".join(json.dumps(dict(x, n=r.random())) + "\n" for x in recs))
+        return t, [x["uuid"] for x in recs]
+
+    def tail(self, r, sid, t, disk):
+        """What a backend holds: the stream's messages (some landed since), sends not yet taken, a command's feedback."""
+        out = []
+        for i in range(r.randrange(1, 6)):
+            t += r.choice((0, 1, 2.5, 40)); u = "l%d" % i
+            a = {"uuid": u, "session_id": sid, "t": t, "fsid": sid, "parentUuid": None}
+            say = lambda role, *c, **k: dict(a, type=role, message=dict({"role": role, "content": list(c)}, **k))      # noqa: E731
+            text = {"type": "text", "text": r.choice(("Reading the code.", "Done: the endpoint lists notes.", "Which one do you want?"))}
+            echo = lambda **k: dict(say("user", {"type": "text", "text": "one more %d" % i}), uuid="echo:%d" % i, author="human", _echo_text="one more %d" % i, **k)   # noqa: E731
+            out.append(r.choice((
+                lambda: say("assistant", text, model="m", stop_reason=r.choice((None, "end_turn", "tool_use"))),
+                lambda: say("assistant", {"type": "tool_use", "id": "k%d" % i, "name": r.choice(("Bash", "Agent", "AskUserQuestion")), "input": {"command": "ls"}}, model="m", stop_reason=None),
+                lambda: say("user", {"type": "tool_result", "tool_use_id": "k%d" % max(0, i - 1), "content": "ok"}),
+                lambda: dict(say("user", {"type": "text", "text": "[Request interrupted by user]"})),
+                lambda: dict(say("assistant", text, model="m", stop_reason=None), isApiError=True),
+                lambda: dict(say("assistant", text, stop_reason="end_turn"), command=True),
+                lambda: dict(say("user", text), author="human", command="/model"),
+                echo, echo, lambda: echo(dropped=True),
+                lambda: dict(echo(dropped=True), t=t - 2000),                                     # an old loss: placed among the turns
+                lambda: dict(say("assistant", text, model="m", stop_reason=None), uuid=r.choice(disk or [u]))))())
+        return out
+
+    def rounds(self, seed, n):
+        r, tails, be = random.Random(seed), {}, km._UNOWNED
+        for p in (mock.patch.object(be, "live_atoms", lambda sid: tails.get(sid, []), create=True), mock.patch.object(be, "prune_live", lambda *a, **k: None, create=True),
+                  mock.patch.dict(os.environ, {"ROMP_READ_BIN": str(REAL)})):
+            p.start(); self.addCleanup(p.stop)
+        bodies = {sid: self.tpath[sid].read_text() for sid in fm.SIDS}
+        self.word("on")
+        for _ in range(n):
+            for sid in fm.SIDS:
+                self.tpath[sid].write_text(bodies[sid])
+                t, disk = self.grow(r, sid)
+                tails[sid] = self.tail(r, sid, t, disk) if r.random() < .9 else []
+                self.live[sid] = dict(self._row(), state=r.choice(("idle", "working")), since=t - 5)
+                km._interrupt_clicked.pop(sid, None)
+                if r.random() < .3:
+                    km._interrupt_clicked[sid] = r.choice((t + 1.0, NOW - 60.0))
+                self.addCleanup(km._interrupt_clicked.pop, sid, None)
+            self.feed()
+            self.assertTrue(until(lambda: self.sh.n["answered"] == self.sh.n["derived"] - self.sh.n["skipped"] - self.sh.n["unsent"]), self.sh.report())
+
+    def test_the_part_over_them_is_pythons(self):
+        self.rounds(3, 120)
+        n, why = self.sh.n, self.sh.report()
+        self.assertEqual({k: v for k, v in n.items() if k.endswith(("diff", "refused", "raced")) or k in ("lost", "unsent", "dropped")}, {}, why)
+        self.assertGreater(n["live"], 200, why)
+        self.assertEqual({k for k in self.sh.reasons}, {"skipped: a turn with an echo placed in it"}, why)
+        self.assertLess(n["skipped"], n["live"] / 3, why)
+
+    def test_one_left_out_or_altered_is_caught(self):
+        real, over = self.sh.message, collections.Counter()
+
+        def lie(*a):
+            m = real(*a)
+            for t in (m["shown"] or ()) if isinstance(m, dict) else ():
+                mine = [i for i, x in enumerate(t["atoms"]) if isinstance(x, dict)] if isinstance(t, dict) else ()
+                if mine:
+                    over["left out"] += 1
+                    del t["atoms"][mine[-1]]
+                    break
+            return m
+        with mock.patch.object(self.sh, "message", side_effect=lie):
+            self.rounds(4, 10)
+        self.assertGreater(over["left out"], 10)
+        self.assertEqual(self.sh.n["tree diff"], over["left out"], self.sh.report())
+
+
 class Reasons(unittest.TestCase):
     def test_a_difference_is_named_by_its_place(self):
         a = {"x": [1, {"y": "secret"}], "z": 1}

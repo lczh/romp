@@ -88,6 +88,7 @@ pub struct Atom {
 }
 
 /// A turn, its atoms shared with whoever made them.
+#[derive(Clone)]
 pub struct Turn {
     pub id: String,
     /// The trigger's uuid, for a turn an opener started.
@@ -99,6 +100,7 @@ pub struct Turn {
 }
 
 /// `parse_session`'s answer.
+#[derive(Clone)]
 pub struct Tree {
     pub rompuuid: String,
     pub name: String,
@@ -216,6 +218,14 @@ impl Atom {
             let _ = self.hash.set(sha1::hex(text(&self.rec)?.as_bytes())[..8].to_string());
         }
         Ok(self.hash.get().expect("just set"))
+    }
+
+    /// From a dict of the kernel's own, a live message it shows ahead of the transcript: its place is where it is put.
+    pub fn live(v: &Value) -> Result<Atom, Refused> {
+        let Value::Object(o) = v else { return Err(Refused("an atom is not an object")) };
+        let mut o: Rec = o.iter().filter(|(k, _)| k != "_seq").cloned().collect();
+        o.push(("_seq".into(), Value::Int(0)));
+        Atom::new(Value::Object(o))
     }
 
     pub fn t(&self) -> Num {

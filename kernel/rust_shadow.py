@@ -216,14 +216,16 @@ class Shadow:
         rows = [[p, m, n] for p, (m, n) in zip(sorted([*files, states] if here else files), fileset)]
         if not here:
             rows.append([states, None, None])               # and it must still be absent over there
-        turns = None if merged else [[t["id"], t["t"], t["end"], t["ended"], len(t["atoms"])] for t in ps["turns"]]
+        shown = overlay(ent[1]["turns"], ps["turns"]) if merged else None
+        if isinstance(shown, str):
+            return shown
+        if merged:
+            self.n["live"] += 1
+        turns = [[t["id"], t["t"], t["end"], t["ended"], len(t["atoms"])] for t in ps["turns"]]
         # the clock the tree was parsed at: it shows only as the end of an idle span still open then, and that end is the latest of all
         now = max((t.get("end") or 0 for t in ent[1].get("turns") or ()), default=0) or None
         msg = {"sid": sid, "leaf": path, "files": files, "sdk": bool(sdk), "cut": cut or None, "now": now, "states": states,
-               "postal": str(jd.MESSAGES), "seen": rows, "turns": turns, "case": None, "want": None}
-        if merged:
-            self.n["live"] += 1
-            return "live messages ahead of the disk"
+               "postal": str(jd.MESSAGES), "seen": rows, "turns": turns, "shown": shown, "case": None, "want": None}
         peers = {}
         for p, st in rec.peers.items():
             if p != sid and not self.ask:
@@ -360,6 +362,42 @@ def generic(why):
     while "##" in s:
         s = s.replace("##", "#")
     return s[:160]
+
+
+_TURN = {"id", "trigger", "t", "end", "ended", "atoms"}
+
+
+def overlay(disk, shown):
+    """The turns the kernel shows, over the ones on disk, when live messages stand ahead of the transcript (kernel._merge_live_atoms):
+    a run of turns that are the disk's own is [first, past the last]; any other turn is its fields, with its atoms as runs of the disk
+    turn's (named by "of") and, where a live one stands, the atom itself. A word instead, for a shape this does not say."""
+    at, out = {id(t["atoms"]): i for i, t in enumerate(disk)}, []
+    for t in shown:
+        i = at.get(id(t["atoms"]))
+        if i is not None and all(t.get(k) == disk[i].get(k) for k in _TURN - {"atoms"}):
+            if out and isinstance(out[-1], list) and out[-1][1] == i:
+                out[-1][1] = i + 1
+            else:
+                out.append([i, i + 1])
+            continue
+        if set(t) - _TURN and any(t.get(k) for k in set(t) - _TURN):
+            return "a turn with an echo placed in it"
+        of = next((j for j, d in enumerate(disk) if d["id"] == t["id"]), None)
+        place = {id(a): j for j, a in enumerate(disk[of]["atoms"])} if of is not None else {}
+        atoms = []
+        for a in t["atoms"]:
+            j = place.get(id(a))
+            if j is None:
+                if a.get("lazy") is not None:
+                    return "a live turn over a message read from a checkpoint"
+                atoms.append(a)
+            elif atoms and isinstance(atoms[-1], list) and atoms[-1][1] == j:
+                atoms[-1][1] = j + 1
+            else:
+                atoms.append([j, j + 1])
+        out.append({"id": t["id"], "t": t["t"], "end": t["end"], "ended": t["ended"], "of": of, "atoms": atoms,
+                    "trigger": {"uuid": (t["trigger"] or {}).get("uuid")} if t.get("trigger") is not None else None})
+    return out
 
 
 def strip(st):

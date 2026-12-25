@@ -372,6 +372,50 @@ fn read_all(msg: &Value, snap: &mut Value, sid: &str, files: &mut Files) -> Resu
     Ok((out, if raced { "raced" } else { "same" }, String::new()))
 }
 
+/// The turns the kernel shows: the disk's, with the live messages it has ahead of them (rust_shadow.overlay).
+fn shown(tree: &Tree, over: &Value) -> Result<Tree, String> {
+    let run = |v: &Value, most: usize| match v {
+        Value::Array(r) => match r.as_slice() {
+            [Value::Int(a), Value::Int(b)] if 0 <= *a && a <= b && *b as usize <= most => Ok(*a as usize..*b as usize),
+            _ => Err("a run past what this side parsed".to_string()),
+        },
+        _ => Err("neither a run nor an object".into()),
+    };
+    let mut turns = Vec::new();
+    for t in list(over) {
+        if matches!(t, Value::Array(_)) {
+            turns.extend_from_slice(&tree.turns[run(t, tree.turns.len())?]);
+            continue;
+        }
+        let of = match get(t, "of") {
+            Value::Int(i) => tree.turns.get(*i as usize).ok_or("a turn past what this side parsed")?.atoms.as_slice(),
+            _ => &[],
+        };
+        let mut atoms = Vec::new();
+        for a in list(get(t, "atoms")) {
+            if matches!(a, Value::Array(_)) {
+                atoms.extend_from_slice(&of[run(a, of.len())?]);
+            } else {
+                atoms.push(Rc::new(romp_events::tree::Atom::live(a).map_err(|e| e.0.to_string())?));
+            }
+        }
+        let at = |k: &str| num(get(t, k)).ok_or("a turn without its times");
+        turns.push(romp_events::tree::Turn {
+            id: text(get(t, "id")).ok_or("a turn without its id")?.to_string(),
+            trigger: match get(t, "trigger") {
+                Value::Null => None,
+                v => Some(get(v, "uuid").clone()),
+            },
+            atoms,
+            t: at("t")?,
+            end: at("end")?,
+            ended: *get(t, "ended") == Value::Bool(true),
+        });
+    }
+    Ok(Tree { turns, rompuuid: tree.rompuuid.clone(), name: tree.name.clone(), dir: tree.dir.clone(), color: tree.color.clone(),
+              leaf_fsid: tree.leaf_fsid.clone(), landed: tree.landed.clone(), skill_loads: tree.skill_loads.clone() })
+}
+
 struct Answer {
     part: Option<String>,
     tree: &'static str,
@@ -438,10 +482,18 @@ fn answer(msg: &Value, sessions: &mut HashMap<String, Session>, mail: &mut Mail,
     if !unmoved(get(msg, "seen")) {
         return raced(a);
     }
+    let over = match get(msg, "shown") {
+        Value::Null => None,
+        v => match shown(&tree, v) {
+            Ok(t) => Some(t),
+            Err(e) => return refuse(a, format!("the live messages: {e}")),
+        },
+    };
+    let seen = over.as_ref().unwrap_or(&tree);
     a.tree = "none";
     if *get(msg, "turns") != Value::Null {
         a.tree = "same";
-        if let Some(why) = turns_differ(get(msg, "turns"), &tree) {
+        if let Some(why) = turns_differ(get(msg, "turns"), seen) {
             (a.tree, a.why) = ("diff", why);
         }
     }
@@ -479,6 +531,7 @@ fn answer(msg: &Value, sessions: &mut HashMap<String, Session>, mail: &mut Mail,
         mem: get(msg, "mem"),
         now: num(get(snapped("world"), "now")).map_or(0.0, |n| n.as_f64()),
         tree: &tree,
+        shown: seen,
         store: readings.stores.get(&sid),
         states: &states,
         files: transcripts,
@@ -511,9 +564,11 @@ fn answer(msg: &Value, sessions: &mut HashMap<String, Session>, mail: &mut Mail,
         Ok(v) => v,
         Err(e) => return refuse(a, e),
     };
+    drop(world);
     if let Some(f) = member(&mut snap, "sessions").and_then(|x| member(x, &sid)) {
         put(f, "recorded", answers);
     }
+    let typed = if over.is_some() { own.typed.bring(seen) } else { own.typed.now() };
     match typed.and_then(|t| derive(msg, &snap, &readings, &sid, t)) {
         Err(e) => {
             a.entry = "refused";
