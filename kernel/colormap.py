@@ -57,11 +57,20 @@ def ramp(v, stops=STOPS):
     return tuple(round(a[j] + (b[j] - a[j]) * fr) for j in range(3))
 
 
+_LOG_LO, _LOG_SPAN = math.log(FADE_LO), math.log(FADE_HI) - math.log(FADE_LO)
+
+
 def age_rgb(age, name=DEFAULT):
-    """AGE in seconds -> RGB on colormap `name`. Recent -> bright (v=1), old -> dark (v=0), log scale."""
-    a = max(FADE_LO, min(FADE_HI, float(age)))
-    f = (math.log(a) - math.log(FADE_LO)) / (math.log(FADE_HI) - math.log(FADE_LO))
-    return ramp(1.0 - f, stops_for(name))
+    """AGE in seconds -> RGB on colormap `name`. Recent -> bright (v=1), old -> dark (v=0), log scale. Every card and row of the feed is
+    tinted on every build, and most are past an end of the scale, where the answer is a stop (2026-12-25: 1,360 tints were a third of an
+    unchanged board's build)."""
+    a = float(age)
+    if a >= FADE_HI:
+        return stops_for(name)[0]
+    if a <= FADE_LO:
+        return stops_for(name)[-1]
+    a = max(FADE_LO, min(FADE_HI, a))                     # what is left: between the two, or no number at all
+    return ramp(1.0 - (math.log(a) - _LOG_LO) / _LOG_SPAN, stops_for(name))
 
 
 # ── semantic single-tone ramps (the user 2026-08-27) ──────────────────────────────────────────
