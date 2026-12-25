@@ -1,6 +1,7 @@
 //! event_model's text matchers, each a hand-written match of the Python regex its comment quotes (`\s`, `\w` and `re.I` as
 //! Python's str patterns read them: romp_views::pystr and pyre).
 
+use romp_json::Value;
 use romp_views::pyre::{ignorecase_eq, is_word};
 use romp_views::pystr::{is_space, skip_space, strip};
 
@@ -67,6 +68,63 @@ pub fn teammate(t: &str) -> bool {
 /// `<!--\s*romp-auto\s*-->`, anywhere.
 pub fn auto(t: &str) -> bool {
     comments(t).any(|r| r.strip_prefix("romp-auto").is_some_and(|r| skip_space(r).starts_with("-->")))
+}
+
+/// em.postal_mids: the mail a message's content carries, in order.
+pub fn mids(content: &Value) -> Vec<String> {
+    let mut out = Vec::new();
+    match content {
+        Value::Str(t) => ids(t, &mut out),
+        Value::Array(blocks) => blocks.iter().filter_map(|b| if let Value::Object(o) = b { Some(o) } else { None }).for_each(|b| {
+            let part = |k: &str| b.iter().find(|(n, _)| n == k).map(|(_, v)| v);
+            match (part("type"), part("text"), part("content")) {
+                (Some(Value::Str(ty)), Some(Value::Str(t)), _) if ty == "text" => ids(t, &mut out),
+                (Some(Value::Str(ty)), _, Some(Value::Str(t))) if ty == "tool_result" => ids(t, &mut out),
+                (Some(Value::Str(ty)), _, Some(v)) if ty == "tool_result" => encoded(v, &mut out),
+                _ => {}
+            }
+        }),
+        Value::Object(_) => return mids(&Value::Array(vec![content.clone()])),
+        _ => {}
+    }
+    out
+}
+
+/// em._encoded_mids: over the strings as JSON writes them.
+fn encoded(v: &Value, out: &mut Vec<String>) {
+    let mut one = |t: &str| {
+        if t.contains("romp-msg-id") {
+            ids(&romp_json::dumps(&Value::Str(t.to_string())), out);
+        }
+    };
+    match v {
+        Value::Str(t) => one(t),
+        Value::Array(a) => a.iter().for_each(|x| encoded(x, out)),
+        Value::Object(o) => {
+            for (k, x) in o {
+                if k.contains("romp-msg-id") {
+                    ids(&romp_json::dumps(&Value::Str(k.clone())), out);
+                }
+                encoded(x, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// `POSTAL_RE.findall`.
+fn ids(t: &str, out: &mut Vec<String>) {
+    let mut rest = t;
+    while let Some(at) = rest.find("<!--") {
+        rest = &rest[at + 4..];
+        let Some(r) = skip_space(rest).strip_prefix("romp-msg-id:").map(skip_space) else { continue };
+        let word = r.find(is_space).unwrap_or(r.len());
+        // the shortest word a closing mark follows, right away or past the space after the whole of it
+        let end = r.char_indices().skip(1).map(|(i, _)| i).take_while(|i| *i < word).find(|i| r[*i..].starts_with("-->"));
+        let Some(end) = end.or_else(|| (word > 0 && skip_space(&r[word..]).starts_with("-->")).then_some(word)) else { continue };
+        out.push(r[..end].to_string());
+        rest = &skip_space(&r[end..])[3..];
+    }
 }
 
 /// `<!--\s*romp-msg-id:\s*(\S+?)\s*-->`, anywhere.

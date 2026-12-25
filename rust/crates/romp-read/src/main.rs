@@ -22,6 +22,7 @@ mod awaiting;
 mod background;
 mod helpers;
 mod inputs;
+mod lane;
 mod typed;
 mod waits;
 
@@ -561,6 +562,21 @@ fn answer(msg: &Value, sessions: &mut HashMap<String, Session>, mail: &mut Mail,
         }
     }
     let t1 = Instant::now();
+    if *get(msg, "lane") != Value::Null {
+        let made = lane_text(msg, &sid, own, &tree, seen, cache);
+        a.ms[1] = t1.elapsed().as_secs_f64() * 1e3;
+        return match made {
+            Ok(Some(text)) => {
+                (a.part, a.entry) = (Some(text), "given");
+                a
+            }
+            Ok(None) => {
+                a.entry = "raced";
+                a
+            }
+            Err(e) => refuse(a, e),
+        };
+    }
     let mut snap = get(get(msg, "case"), "snapshot").clone();
     let asked = *get(msg, "ask") == Value::Bool(true);
     let inline = get(&snap, "liveMap").clone(); // a question may bring its own
@@ -676,6 +692,35 @@ fn answer(msg: &Value, sessions: &mut HashMap<String, Session>, mail: &mut Mail,
     }
     a.ms[1] = t1.elapsed().as_secs_f64() * 1e3;
     a
+}
+
+/// The segment part of a session's timeline lane, for `"lane": {"live", "branch", "naps", "state"}`; None when a file it is read from moved
+/// since the kernel read it.
+fn lane_text(msg: &Value, sid: &str, own: &mut Session, tree: &Rc<Tree>, seen: &Tree, cache: &mut Files) -> Result<Option<String>, String> {
+    let (ask, o) = (get(msg, "lane"), get(msg, "own"));
+    let dir = |k: &str| text(get(o, k)).unwrap_or("");
+    let files = Own { goals: dir("goals"), overrides: dir("overrides"), captions: dir("captions"), names: dir("names"), flags: dir("flags") };
+    let (store, captions) = (files.store(cache, sid)?, files.captions(cache, sid)?);
+    let state = Path::new(text(get(ask, "state")).unwrap_or(""));
+    let mut on = vec![files.captions_file(sid), state.join("archive").join(format!("{sid}.json"))];
+    on.extend(files.store_files(sid));
+    if num(get(o, "since")).is_some_and(|t| moved(&on, t.as_f64())) {
+        return Ok(None);
+    }
+    own.typed.follow(tree)?;
+    let typed = if std::ptr::eq(&**tree, seen) { own.typed.now()? } else { own.typed.bring(seen)? };
+    let naps = lane::naps(get(ask, "naps"))?;
+    lane::lane(&lane::Ask {
+        sid,
+        turns: typed.turns.as_deref().unwrap_or_default(),
+        store: &store.json,
+        typed: &store.typed,
+        captions: &captions.json,
+        live: *get(ask, "live") == Value::Bool(true),
+        branch: num(get(ask, "branch")),
+        naps: &naps,
+        state,
+    }).map(|v| Some(dumps(&v)))
 }
 
 /// kernel._feed_sub_record: what was read of the subagents folder goes with the part, last among its reads.

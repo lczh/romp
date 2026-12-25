@@ -1101,6 +1101,120 @@ for line in sys.stdin:
         self.assertEqual(self.sh.n["served"], 2, self.sh.report())
 
 
+@unittest.skipUnless(REAL.exists(), "scripts/build-rust-ext.sh was not run")
+class TimelineLanes(MessagesNotYetOnDisk):
+    """The segment part of a timeline lane (_lane_segments), made by both over random sessions with all a lane shows."""
+    test_the_part_over_them_is_pythons = test_one_left_out_or_altered_is_caught = None
+    SAY = ("fix the parser", "retry Retry  RETRY", "<!-- romp-auto --> <!-- romp-injected -->\n [ROMP] keep going\nand then stop", "x" * 399 + "   yz", " \n\n  second line first ",
+           "from a peer <!-- romp-msg-id: %s --> and <!--romp-msg-id:%s-->", "<!-- romp-open", "é" * 401)
+
+    def session(self, r, sid):
+        recs, prev, t, k = [], "a1", T0 + 60, 0
+        for i in range(r.randrange(1, 9)):
+            u = "p%d" % i; text = r.choice(self.SAY); text = text % ("m%d" % i, "é%d" % i) if "%s" in text else text
+            recs.append(fm.uline(t, r.choice((text, [{"type": "text", "text": text}, {"type": "text", "text": "more"}])), u, prev)); prev = u
+            if r.random() < .15:
+                recs[-1]["promptSource"] = "system"
+            for j in range(r.randrange(4)):
+                t += r.choice((1, 20, 400)); k += 1; u = "w%d" % k
+                if r.random() < .6:
+                    c = r.choice(([{"type": "text", "text": "Done with it."}], [{"type": "tool_use", "id": "k%d" % k, "name": "Bash", "input": {"command": "ls"}}]))
+                    recs.append(dict(fm.aline(t, "", u, prev, r.choice(("end_turn", "tool_use"))))); recs[-1]["message"]["content"] = c
+                else:
+                    inner = r.choice(("plain", "got <!-- romp-msg-id: r%d -->" % k, [{"type": "text", "text": "a\n<!-- romp-msg-id: q%d -->\n<!--\nromp-msg-id: no -->" % k}, {"romp-msg-id": "<!-- romp-msg-id: d%d-->" % k}]))
+                    recs.append(fm.uline(t, [{"type": "tool_result", "tool_use_id": "k%d" % (k - 1), "content": inner}], u, prev)); recs[-1].pop("promptSource")
+                prev = u
+            if r.random() < .3:                              # mail taken in the middle of a turn: the CLI writes it as an attachment
+                t += 2; k += 1
+                recs.append({"type": "queue-operation", "operation": "enqueue", "timestamp": fm.iso(t), "sessionId": sid, "content": None})
+                recs.append({"type": "attachment", "timestamp": fm.iso(t), "uuid": "s%d" % k, "parentUuid": prev, "attachment": {
+                    "type": "queued_command", "commandMode": "prompt", "prompt": r.choice(("mail %d <!-- romp-msg-id: z%d -->" % (k, k), [{"type": "text", "text": "mail %d <!-- romp-msg-id: z%d -->" % (k, k)}]))}}); prev = "s%d" % k
+            if r.random() < .15:
+                t += 5; k += 1
+                recs.append({"type": "system", "subtype": "compact_boundary", "timestamp": fm.iso(t), "uuid": "c%d" % k, "parentUuid": prev, "content": "Conversation compacted"}); prev = "c%d" % k
+            t += r.choice((3, 90, 900))
+        with open(self.tpath[sid], "a") as f:
+            f.write("".join(json.dumps(dict(x, n=r.random())) + "\n" for x in recs))
+        with open(jd.STATE / "states" / (sid + ".jsonl"), "w") as f:
+            at = T0 + 41
+            for _ in range(r.randrange(8)):
+                at += r.randrange(1, 700); f.write(json.dumps({"t": at + r.choice((0, .5)), "state": r.choice(("idle", "working"))}) + "\n")
+        return t, [x["uuid"] for x in recs if "uuid" in x]
+
+    def judged(self, r, sid, ids, t):
+        """Captions, a store with everything the judges leave a mark by, an archive."""
+        times = lambda: r.choice((None, 0, r.randrange(T0, t + 9), r.randrange(T0, t + 9) + .5, r.choice([int(i.split(":")[-2]) for i in ids] or [T0])))     # noqa: E731
+        rows = []
+        for i in ids:
+            for tail in ("", "#p", "#d"):
+                if r.random() < .5:
+                    head, at, h = i.rsplit(":", 2)
+                    drift = r.choice((0, 0, 1, -2, 7))
+                    if drift == 7:                           # and one as far off on the other side: the first of the two stands
+                        rows.append({"id": "%s:%d:%s%s" % (head, int(at) - 7, h, tail), "t": int(at) - 7, "grain": "segment", "caption": "before"})
+                        rows.append({"id": "%s:%d:%s%s" % (head, int(at) + 7, h, tail), "t": int(at) + 7, "grain": "segment", "caption": "after"}); continue
+                    row = {"id": "%s:%d:%s%s" % (head, int(at) + drift, h, tail), "t": times(), "grain": r.choice(("segment", "segment", "turn")), "caption": r.choice(("does a thing", "", None, "é thing"))}
+                    if r.random() < .15:
+                        row.pop(r.choice(("grain", "caption", "t")))
+                    rows.append(row)
+        r.shuffle(rows)
+        (jd.CAPDIR / (sid + ".jsonl")).write_text("".join(json.dumps(x) + "\n" for x in rows))
+        nodes = {}
+        for k in range(r.randrange(5)):
+            nd = {"id": "%s:g%d" % (sid, k), "t": times() or 0, "text": "goal %d" % k, "parentId": r.choice((None, sid + ":g0")), "trail": [], "log": [], "nodeComplete": False, "blocked": False, "cleared": False}
+            for key, v in (("mt", times()), ("distilledMt", times()), ("briefedMt", times()), ("summary", r.choice(("done so", "", None))), ("blockSummary", "stuck"), ("umbrella", r.random() < .5),
+                           ("origin", r.choice((None, {"peer": "x"}))), ("groupOp", r.choice((None, {"t": times(), "kind": r.choice(("merge", None))})))):
+                if r.random() < .5 and (v is not None or not key.endswith(("mt", "Mt"))):      # those are numbers where they are there
+                    nd[key] = v
+            for _ in range(r.randrange(4)):
+                nd["log"].append({"src": r.choice(("planner", "closer", "user")), "kind": r.choice(("done", "block", "reopen")), "ev_t": times(), "why": r.choice(("because", "", None)), "synth": r.random() < .2, "at": NOW})
+            nodes[nd["id"]] = nd
+        seams = [{"segs": [jd._seg_key(i) for i in ids], "t": r.randrange(T0, t + 9), "top": sid + ":g0", "text": "a cut"} for _ in range(r.randrange(3))]
+        st = {"rompUuid": sid, "seq": 1, "rev": 7, "placementsV": jd.PLACEMENTS_V, "placements": {}, "nodes": nodes, "status": {}, "seams": seams}
+        p = jd.GOALDIR / (sid + ".json"); p.with_suffix(".tmp").write_text(json.dumps(st)); os.replace(p.with_suffix(".tmp"), p)
+        arch = jd.STATE / "archive" / (sid + ".json"); arch.parent.mkdir(exist_ok=True)
+        arch.write_text(r.choice((json.dumps({"t": times(), "headline": "all of it"}), json.dumps({"t": NOW}), "not json", "{}")))
+
+    def lanes(self, seed, n, sh=None):
+        r, tails, be, seen = random.Random(seed), {}, km._UNOWNED, collections.Counter()
+        bodies = {sid: self.tpath[sid].read_text() for sid in fm.SIDS}
+        (jd.STATE / "states").mkdir(exist_ok=True); jd.CAPDIR.mkdir(parents=True, exist_ok=True)
+        for q in (mock.patch.object(be, "live_atoms", lambda sid: tails.get(sid, []), create=True), mock.patch.object(be, "prune_live", lambda *a, **k: None, create=True),
+                  mock.patch.dict(os.environ, {"ROMP_READ_BIN": str(REAL)}), mock.patch.object(rsh, "LANE_S", -1.0)):
+            q.start(); self.addCleanup(q.stop)
+        self.word("on")
+        for _ in range(n):
+            for sid in fm.SIDS:
+                self.tpath[sid].write_text(bodies[sid])
+                t, disk = self.session(r, sid)
+                tails[sid] = self.tail(r, sid, t, disk) if r.random() < .5 else []
+                parsed = km._parse(str(self.tpath[sid]), sid, T0 + 10 ** 5); path = str(self.tpath[sid])      # after all of it
+                self.judged(r, sid, [g["id"] for x in parsed["turns"] for g in km._segs_seam(x, {})], t)
+                naps = sorted([a, a + r.choice((50, 700.5))] for a in (r.randrange(T0 - 100, t + 100) for _ in range(r.choice((0, 0, 1, 3)))))
+                branch = r.choice((None, None, None, r.randrange(T0, t)))
+                with mock.patch.object(km, "_downtime", [tuple(x) for x in naps]):
+                    session = km._merge_live_atoms(parsed, sid)
+                    goals, fault = jd.load_goals_shared_or_fault(sid); self.assertIsNone(fault)
+                    v = km._lane_memo(sid, parsed, session, goals, km._captions(sid), km._stat_key(jd.CAPDIR / (sid + ".jsonl")), r.random() < .8, branch, True, {}, head=None, seen=(path, time.time() + 5))
+                for b in v[0]:
+                    seen.update(b.keys())
+                    seen["mail in a turn"] += any(m.startswith("z") for m in b.get("d", ()))
+                seen["naps"] += bool(naps); seen["branch"] += branch is not None; seen["compactions"] += len(v[3]); seen["captioner"] += len(v[4])
+                seen.update("%s %s" % (m["judge"], m["kind"]) for _, m in v[5]); seen["moved to the end"] += sum(1 for f, m in v[5] if f and m["t"] != f)
+                seen["live"] += session is not parsed
+            self.assertTrue(until(lambda: self.sh.q.empty() and not self.sh.busy), self.sh.report())
+        return seen
+
+    def test_a_lane_is_pythons(self):
+        seen, n = self.lanes(5, 150), self.sh.n
+        self.assertEqual({k: v for k, v in n.items() if k.startswith("lane") and k != "lane same"}, {}, self.sh.report())
+        self.assertEqual(n["lane same"], 450, self.sh.report())
+        self.assertGreater(seen["mail in a turn"], 8, dict(seen))
+        for k in ("id", "p", "w", "r", "q", "c", "m", "s", "d", "u", "t", "a", "o", "naps", "branch", "compactions", "captioner", "live", "moved to the end", "grouper merge", "grouper group", "courier plant",
+                  "planner mint", "planner sub", "planner done", "planner block", "closer close", "closer block", "distiller distill", "distiller brief", "archiver index"):
+            self.assertGreater(seen[k], 8, (k, dict(seen)))
+
+
 class Reasons(unittest.TestCase):
     def test_a_difference_is_named_by_its_place(self):
         a = {"x": [1, {"y": "secret"}], "z": 1}

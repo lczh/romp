@@ -4248,6 +4248,20 @@ the part's key; the text of a card could look like the port's own error; a renam
 served before a difference was found stayed. What the random worlds had in common is that none of them had a second writer or a
 state only the kernel's memory knows.
 
+## M2.7: the timeline's lanes (2026-12-24)
+
+**The question.** The feed was the first reader of the parsed transcript to move. The timeline is the second: can `romp-read` make a
+lane's segment part (`_lane_segments`), the bars, where each segment's work ended, the compactions and the judges' marks?
+
+**How.** `rust/crates/romp-read/src/lane.rs`, over the tree, the store and the captions the feed's part is already made of. The segments, seams
+and anchors were ported for the feed; new are the host's sleeps cut out of a bar, a caption found by the nearest time, the line of a prompt a
+bar carries, and the marks. Compared only, one lane a second, under the setting that compares the feed.
+
+**What it showed.** 4,050 random lanes agreed, and then 7 of the 11 lanes of a copy of a real state did not: 65 bars lacked the ids of the mail they
+carry. The reader notes those ids before it lets a tool's words go, and mail taken in the middle of a turn enters the tree another way. The random sessions
+had none; they do now, and fail without the fix. All 11 lanes are the same since, 17 ms for the lot. A copy of something real stays the check that
+decides.
+
 ## H1: the session host in Rust (2026-12-24)
 
 **What it is.** The first part of romp that Rust runs whole. Each session has a host process that holds its Claude Code CLI while

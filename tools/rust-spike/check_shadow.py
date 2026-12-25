@@ -80,9 +80,25 @@ def real(state, claude):
         settle(sh, n0 + sh.n["derived"] - sh.n["skipped"] - sh.n["unsent"] - d0)
     print("%d sessions alive, modes %s" % (len(alive), {k: v for k, v in km.em.assembly_stats().items() if v and ":" not in k} if hasattr(km.em, "assembly_stats") else ""))
     print(json.dumps(sh.report(), indent=1))
-    good = HANDED or served(km, sh, state, now, live)
+    good = lanes(km, sh, now, live) and (HANDED or served(km, sh, state, now, live))
     Path(state, "rust-shadow").unlink()
     return good and not (sh.n["entry diff"] or sh.n["entry refused"] or sh.n["tree refused"] or sh.n["tree diff"] or sh.n["lost"])
+
+
+def lanes(km, sh, now, live):
+    """Every living session's timeline lane, by both."""
+    was, km.rsh.LANE_S = km.rsh.LANE_S, -1.0
+    with km._LANES_LOCK:
+        km._lanes_memo.clear()
+    t = time.perf_counter(); km.build_timeline(now, live); took = time.perf_counter() - t
+    settle(sh, sh.n["answered"] + 1, wait=0.1)
+    end = time.monotonic() + 60
+    while time.monotonic() < end and (sh.busy or not sh.q.empty()):
+        time.sleep(0.02)
+    km.rsh.LANE_S = was
+    got = {k: v for k, v in sh.n.items() if k.startswith("lane")}
+    print("timeline lanes: %s; %.1f ms over there, the build with the comparing %.1f ms" % (got, sh.lane_ms, took * 1e3))
+    return bool(got) and set(got) <= {"lane same", "lane raced"}
 
 
 def served(km, sh, state, now, live):

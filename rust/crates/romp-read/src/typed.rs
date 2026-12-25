@@ -33,8 +33,16 @@ macro_rules! lean {
 }
 
 fn atom(a: &Atom) -> Result<t::Atom, String> {
+    let rec = &a.rec;
     let mut a: t::Atom = serde_json::from_slice(dumps(&Value::Object(a.rec.clone())).as_bytes()).map_err(|e| e.to_string())?;
     t::validate_atom(&a)?;
+    if a.mids.is_none()
+        && let Some((_, Value::Object(m))) = rec.iter().find(|(k, _)| k == "message")
+        && let Some((_, c)) = m.iter().find(|(k, _)| k == "content")
+    {
+        // the parser notes the mail of an atom it cuts down; any other (one absorbed into a turn, salvaged, live) still has its words
+        a.mids = Some(romp_events::text::mids(c)).filter(|m| !m.is_empty());
+    }
     lean!(a, t::Atom);
     if let Some(Some(m)) = &mut a.message {
         lean!(m, t::Message);

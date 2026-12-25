@@ -86,6 +86,19 @@ pub struct Stats {
     pub atoms_made: u64,
 }
 
+/// Note on an atom the mail its message carries, before the words it is in are let go.
+fn mark(a: &mut Value) {
+    if let Value::Object(o) = a
+        && let Some((_, Value::Object(m))) = o.iter().find(|(k, _)| k == "message")
+        && let Some((_, c)) = m.iter().find(|(k, _)| k == "content")
+    {
+        let ids = crate::text::mids(c);
+        if !ids.is_empty() {
+            o.push(("_mids".into(), Value::Array(ids.into_iter().map(Value::Str).collect())));
+        }
+    }
+}
+
 fn lean(mut a: Value) -> Value {
     fn keep(v: &mut Value, keys: &[&str]) {
         if let Value::Object(o) = v {
@@ -93,6 +106,7 @@ fn lean(mut a: Value) -> Value {
             o.shrink_to_fit();
         }
     }
+    mark(&mut a);
     if let Value::Object(o) = &mut a
         && let Some((_, m)) = o.iter_mut().find(|(k, _)| k == "message")
     {
