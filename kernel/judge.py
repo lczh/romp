@@ -4321,11 +4321,15 @@ def parsed_session(fsid, files, now, asm_mode_out=None, stats=None, states=None,
             _PARSE_FAILED[(fsid, leaf)] = (key, _change_stamp(files), session)
     elif key is not None:
         _parse_store(fsid, cut, key, session, leaf, human, (_am[-1] if _am else "full"))   # LRU, never a wholesale clear
+    if _PARSED_FN is not None:
+        _PARSED_FN(fsid, leaf, files, key, human, session)
     if fr is not None:                     # pin under the frame the KEY went into (never a re-read _frame: a
         with _frame_lock:                  #  parse spanning a pass boundary must not land keyless in the next
             return _frame_pin_parse(fr, fsid, session, key)   # frame); a concurrent first toucher wins
     return session
 
+
+_PARSED_FN = None                          # the Rust side's comparison, handed the references of each parse made while it is on (rust_tree.py)
 
 # The parses whose read FAILED, kept apart from the store: (fsid, leaf) -> (the key, the files' change stamp, the empty tree
 # marked _readFailed). One entry per session whose transcript cannot be read; dropped by the read that succeeds, by a stat

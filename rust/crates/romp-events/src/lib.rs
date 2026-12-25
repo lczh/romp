@@ -11,6 +11,7 @@
 //! raise, this refuses too, so Python gets to raise.
 //!
 //! - `live` (M2.4): the tree kept up to date as its files grow, equal to a cold parse after every step.
+//! - `rows` (M3.1): the tree as light rows, the shape of Python's assembly document.
 //!
 //! Not ported: the assembly checkpoint's seed (a restored tail's pre-cut facts), and `_asm_fold` with its gates: `live` answers
 //! the same question another way.
@@ -21,6 +22,7 @@ pub mod graph;
 pub mod live;
 pub mod pytime;
 pub mod rec;
+pub mod rows;
 pub mod text;
 pub mod tree;
 

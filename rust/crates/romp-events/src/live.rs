@@ -56,19 +56,19 @@ pub struct Live {
     lean: bool,
     /// What the atoms are built for: the session's id and whether it is SDK-backed.
     whose: Option<(String, bool)>,
-    files: Vec<Seen>,
+    pub(crate) files: Vec<Seen>,
     links: Vec<(String, String)>,
     cut: Option<String>,
-    g: Option<Graph>,
+    pub(crate) g: Option<Graph>,
     /// By `Id`: the facts, the (file, record number) and the atom.
     facts: Vec<Facts>,
-    source: Vec<(u32, u32)>,
+    pub(crate) source: Vec<(u32, u32)>,
     made: Vec<Option<Made<Rc<Atom>>>>,
     /// By splice: its dedup key, and its atom under a postal version.
     ways: Vec<Option<(i64, Th)>>,
     spliced: Vec<Option<(u64, Rc<Atom>)>>,
     /// The transcript's own atoms, the texts that landed and the skill loads, as of `postal`.
-    atoms: Vec<Rc<Atom>>,
+    pub(crate) atoms: Vec<Rc<Atom>>,
     landed: Vec<Rc<str>>,
     skill_loads: Option<Value>,
     postal: u64,
@@ -87,9 +87,8 @@ pub struct Stats {
 }
 
 /// Note on an atom the mail its message carries and what its tools were called on, before the words these are in are let go.
-fn mark(a: &mut Value) {
-    if let Value::Object(o) = a
-        && let Some((_, Value::Object(m))) = o.iter().find(|(k, _)| k == "message")
+fn mark(o: &mut Rec) {
+    if let Some((_, Value::Object(m))) = o.iter().find(|(k, _)| k == "message")
         && let Some((_, c)) = m.iter().find(|(k, _)| k == "content")
     {
         let (ids, tools) = (crate::text::mids(c), crate::text::tool_labels(c));
@@ -102,20 +101,16 @@ fn mark(a: &mut Value) {
     }
 }
 
-fn lean(mut a: Value) -> Value {
+fn lean(o: &mut Rec) {
     fn keep(v: &mut Value, keys: &[&str]) {
         if let Value::Object(o) = v {
             o.retain(|(k, _)| keys.contains(&k.as_str()));
             o.shrink_to_fit();
         }
     }
-    mark(&mut a);
-    if let Value::Object(o) = &mut a {
-        o.retain(|(k, _)| k != "toolUseResult" && k != "skillMd"); // the chat's, which reads its atoms whole (`Live::whole`)
-    }
-    if let Value::Object(o) = &mut a
-        && let Some((_, m)) = o.iter_mut().find(|(k, _)| k == "message")
-    {
+    mark(o);
+    o.retain(|(k, _)| k != "toolUseResult" && k != "skillMd"); // the chat's, which reads its atoms whole (`Live::whole`)
+    if let Some((_, m)) = o.iter_mut().find(|(k, _)| k == "message") {
         keep(m, &["role", "content", "model", "stop_reason"]);
         if let Value::Object(m) = m
             && let Some((_, Value::Array(blocks))) = m.iter_mut().find(|(k, _)| k == "content")
@@ -123,13 +118,17 @@ fn lean(mut a: Value) -> Value {
             blocks.iter_mut().for_each(|b| keep(b, &["type", "text", "id", "name", "tool_use_id"]));
         }
     }
-    a
 }
 
 impl Live {
     /// One that keeps of its messages only what is read here.
     pub fn slim() -> Live {
         Live { lean: true, ..Live::default() }
+    }
+
+    /// The transcript this is of, once it has read one.
+    pub fn leaf(&self) -> Option<&str> {
+        self.files.iter().find(|f| f.1).map(|f| f.0.as_str())
     }
 
     fn start_over(&mut self) {
@@ -313,9 +312,12 @@ impl Live {
                 };
                 let (atom, done) = e.emit(u, &mut r)?;
                 self.stats.atoms_made += u64::from(atom.is_some());
-                let mut atom = atom.map(|a| Atom::new(if self.lean { lean(a) } else { a })).transpose()?;
+                let mut atom = atom.map(Atom::new).transpose()?;
                 if let Some(a) = &mut atom {
                     a.from = Some(u);
+                    if self.lean {
+                        lean(&mut a.rec);
+                    }
                 }
                 *slot = Some(Made { key, atom: atom.map(Rc::new), done });
             }

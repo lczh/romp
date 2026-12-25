@@ -87,6 +87,9 @@ pub struct Atom {
     interrupt: bool,
     /// Its message's `stop_reason` is one of `END_STOPS`.
     stops: bool,
+    /// It has a `toolUseResult`, a `skillMd`: what a cut down one no longer shows.
+    pub(crate) result: bool,
+    pub(crate) skill: bool,
 }
 
 /// A turn, its atoms shared with whoever made them.
@@ -103,6 +106,15 @@ pub struct Turn {
     /// never of a parse.
     pub placed: Option<Vec<Option<String>>>,
     pub echo: bool,
+}
+
+impl Turn {
+    /// Whether it says what `b` says. The live tree hands out the same atoms while they stand, but makes the idle spans and the salvaged
+    /// replies anew each time.
+    pub fn same(&self, b: &Turn) -> bool {
+        (self.t, self.end, self.ended) == (b.t, b.end, b.ended) && self.id == b.id && self.trigger == b.trigger && self.atoms.len() == b.atoms.len()
+            && self.atoms.iter().zip(&b.atoms).all(|(x, y)| Rc::ptr_eq(x, y) || x.same(y))
+    }
 }
 
 /// `parse_session`'s answer.
@@ -151,7 +163,7 @@ fn num(v: Option<&Value>) -> Option<Num> {
     }
 }
 
-fn value(n: Num) -> Value {
+pub(crate) fn value(n: Num) -> Value {
     match n {
         Num::Int(i) => Value::Int(i),
         Num::Float(f) => Value::Float(f),
@@ -214,13 +226,15 @@ impl Atom {
             command: truthy(get(&rec, "command")),
             interrupt: user && text(&rec)?.starts_with("[Request interrupted by user"),
             stops: is(stop, "end_turn") || is(stop, "stop_sequence"),
+            result: get(&rec, "toolUseResult").is_some(),
+            skill: get(&rec, "skillMd").is_some_and(|v| *v != Value::Null),
             hash: OnceCell::new(),
             from: None,
             rec,
         })
     }
 
-    fn hash8(&self) -> Result<&str, Refused> {
+    pub(crate) fn hash8(&self) -> Result<&str, Refused> {
         if self.hash.get().is_none() {
             let _ = self.hash.set(sha1::hex(text(&self.rec)?.as_bytes())[..8].to_string());
         }
@@ -236,8 +250,30 @@ impl Atom {
         Atom::new(Value::Object(o))
     }
 
+    /// The same atom of the same record, by value.
+    fn same(&self, b: &Atom) -> bool {
+        (self.from, self.seq, self.result, self.skill) == (b.from, b.seq, b.result, b.skill) && self.rec == b.rec
+    }
+
     pub fn t(&self) -> Num {
         self.t
+    }
+
+    pub(crate) fn seq(&self) -> Num {
+        self.seq
+    }
+
+    pub(crate) fn assistant(&self) -> bool {
+        self.assistant
+    }
+
+    pub(crate) fn boundary(&self) -> bool {
+        self.boundary
+    }
+
+    /// `_is_opener`.
+    pub(crate) fn opens(&self) -> bool {
+        self.opener
     }
 
     pub fn is_user(&self) -> bool {
@@ -265,7 +301,7 @@ impl Atom {
 }
 
 /// Python's `max` and `min` over numbers: the first of equals.
-fn first_by(it: impl Iterator<Item = Num>, want: Ordering) -> Option<Num> {
+pub(crate) fn first_by(it: impl Iterator<Item = Num>, want: Ordering) -> Option<Num> {
     it.reduce(|a, b| if b.py_cmp(a) == want { b } else { a })
 }
 

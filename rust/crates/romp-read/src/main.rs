@@ -15,6 +15,7 @@
 //! `want` is null, and the answer carries the part itself, "part": text (null when refused), with what the kernel keeps beside it:
 //! "anchors" {node: [prompt, work]}, "looked" {"folder", "agents"} and "refusedLogin". With "serve": true as well the part is the next line, as it is, with its "head":
 //! what the kernel reads of it. A line {"shared": …} brings what the questions after it share, and has no answer.
+//! With "tree": true and "have": a version, the answer has "light": the session itself as light rows (light.rs), and `bytes` of them after it.
 //! `inputs` is whether the files read here say what the kernel handed over. The part is derived over them where they do.
 //! `tree`, `inputs` and `entry` are "same", "diff", "refused", "raced" (a file moved on since Python read it) or "none" (not asked).
 
@@ -24,6 +25,7 @@ mod chat;
 mod helpers;
 mod inputs;
 mod lane;
+mod light;
 mod typed;
 mod units;
 mod waits;
@@ -71,6 +73,8 @@ struct Session {
     states: Option<(At, Vec<Value>)>,
     /// The last tree with its turns' digest (rust_shadow.outline).
     digest: Option<(Rc<Tree>, String)>,
+    /// The tree the kernel has the rows of.
+    given: Option<light::Given>,
     used: u64,
 }
 
@@ -490,6 +494,8 @@ struct Answer {
     anchors: Value,
     looked: Value,
     refused_login: bool,
+    /// The session as light rows: what is said of them, and they.
+    light: Option<(Value, String)>,
     tree: &'static str,
     inputs: &'static str,
     /// Each helper answered here, by its key in the snapshot.
@@ -499,8 +505,18 @@ struct Answer {
     ms: [f64; 2],
 }
 
+impl Answer {
+    fn none() -> Answer {
+        Answer { part: None, head: Value::Null, anchors: Value::Null, looked: Value::Null, refused_login: false, light: None, tree: "none", inputs: "none", helpers: vec![], entry: "none", why: String::new(), ms: [0.0; 2] }
+    }
+
+    fn refused(why: String) -> Answer {
+        Answer { tree: "refused", entry: "refused", why, ..Answer::none() }
+    }
+}
+
 fn answer(msg: &Value, sessions: &mut HashMap<String, Session>, mail: &mut Mail, cache: &mut Files, shared: &mut Shared, tick: u64) -> Answer {
-    let mut a = Answer { part: None, head: Value::Null, anchors: Value::Null, looked: Value::Null, refused_login: false, tree: "none", inputs: "none", helpers: vec![], entry: "none", why: String::new(), ms: [0.0; 2] };
+    let mut a = Answer::none();
     let raced = |mut a: Answer| {
         a.tree = "raced";
         if *get(msg, "want") != Value::Null || *get(msg, "ask") == Value::Bool(true) {
@@ -527,8 +543,11 @@ fn answer(msg: &Value, sessions: &mut HashMap<String, Session>, mail: &mut Mail,
     if let Err(e) = mail.bring(text(get(msg, "postal")).unwrap_or("")) {
         return refuse(a, format!("the postal log: {e}"));
     }
-    let own = sessions.entry(sid.clone()).or_insert_with(|| Session { tasks: Tasks::default(), launches: Launches::default(), typed: Default::default(), store: Store::in_pieces(8 << 20), live: Live::slim(), states: None, digest: None, used: 0 });
+    let own = sessions.entry(sid.clone()).or_insert_with(|| Session { tasks: Tasks::default(), launches: Launches::default(), typed: Default::default(), store: Store::in_pieces(8 << 20), live: Live::slim(), states: None, digest: None, given: None, used: 0 });
     own.used = tick;
+    if *get(msg, "tree") == Value::Bool(true) && own.live.leaf().is_some_and(|l| l != leaf) {
+        return refuse(a, "another transcript than the one held for this session".into()); // it would drop the one its parts are made of
+    }
     let path = Path::new(text(get(msg, "states")).unwrap_or(""));
     let now = (stamp(path), num(get(msg, "now")));
     let same = own.states.as_ref().is_some_and(|(at, _)| *at == now);
@@ -556,7 +575,11 @@ fn answer(msg: &Value, sessions: &mut HashMap<String, Session>, mail: &mut Mail,
         leaf_override: text(get(msg, "cut")),
         plant: None,
     };
-    let tree = match own.live.kept(&mut own.store, &ask, &mail.index, mail.version, same) {
+    let made = own.live.kept(&mut own.store, &ask, &mail.index, mail.version, same);
+    if made.is_err() || own.given.as_ref().is_some_and(|g| g.1 != own.live.stats.cold) {
+        own.given = None; // a parse begun anew shares no atom with it: it would be a second copy, and stands for nothing
+    }
+    let tree = match made {
         Ok(t) => t,
         Err(e) => return refuse(a, e.0.to_string()),
     };
@@ -591,6 +614,17 @@ fn answer(msg: &Value, sessions: &mut HashMap<String, Session>, mail: &mut Mail,
         }
     }
     let t1 = Instant::now();
+    if *get(msg, "tree") == Value::Bool(true) {
+        let made = light::light(own, &tree, &files, &leaf, get(msg, "have"));
+        a.ms[1] = t1.elapsed().as_secs_f64() * 1e3;
+        return match made {
+            Ok(made) => {
+                (a.light, a.entry) = (Some(made), "given");
+                a
+            }
+            Err(e) => refuse(a, e.0.to_string()),
+        };
+    }
     if *get(msg, "units") != Value::Null {
         let made = own.typed.follow(&tree).map_err(String::from).and_then(|typed| {
             let ask = get(msg, "units");
@@ -976,7 +1010,7 @@ fn main() {
                     if shared.typed.is_none() && shared.came != Value::Null {
                         shared = Shared::new(&shared.came); // it was out for the part that failed
                     }
-                    Answer { part: None, head: Value::Null, anchors: Value::Null, looked: Value::Null, refused_login: false, tree: "refused", inputs: "none", helpers: vec![], entry: "refused", why: "a panic".into(), ms: [0.0; 2] }
+                    Answer::refused("a panic".into())
                 });
                 (get(&msg, "id").clone(), a)
             }
@@ -985,7 +1019,7 @@ fn main() {
                 continue;
             }
             Err(e) => {
-                (Value::Null, Answer { part: None, head: Value::Null, anchors: Value::Null, looked: Value::Null, refused_login: false, tree: "refused", inputs: "none", helpers: vec![], entry: "refused", why: format!("the line: {}", e.reason()), ms: [0.0; 2] })
+                (Value::Null, Answer::refused(format!("the line: {}", e.reason())))
             }
         };
         if let Some(x) = sessions.values_mut().max_by_key(|x| x.used) {
@@ -1002,6 +1036,7 @@ fn main() {
         }
         let (id, mut a) = a;
         let mut part = a.part.take();
+        let (light, rows) = a.light.take().unwrap_or((Value::Null, String::new()));
         let raw = a.head != Value::Null && part.is_some();
         let row = obj(vec![
             ("id", id),
@@ -1014,11 +1049,12 @@ fn main() {
             ("anchors", a.anchors),
             ("looked", a.looked),
             ("refusedLogin", Value::Bool(a.refused_login)),
+            ("light", light),
             ("why", s(&a.why)),
             ("ms", Value::Array(a.ms.iter().map(|m| Value::Float((m * 100.0).round() / 100.0)).collect())),
             ("held", Value::Int(held(&sessions) as i64)),
         ]);
-        let said = writeln!(out, "{}", dumps(&row)).and_then(|()| part.map_or(Ok(()), |p| writeln!(out, "{p}"))).and_then(|()| out.flush());
+        let said = writeln!(out, "{}", dumps(&row)).and_then(|()| part.map_or(Ok(()), |p| writeln!(out, "{p}"))).and_then(|()| out.write_all(rows.as_bytes())).and_then(|()| out.flush());
         if said.is_err() {
             return;
         }

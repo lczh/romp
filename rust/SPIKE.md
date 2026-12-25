@@ -4339,6 +4339,79 @@ that lacks a file now counts as a difference like any other and ends the serving
 More is what is to be expected: `helpers.rs` answers what a session waits on for an idle turn and an open one alike, and reads the agents' files for it, where Python does not ask
 while a turn is open. That costs a part being made once more when such a file moves, nothing else.
 
+## M3.1: the parsed transcript as light rows (2026-12-25)
+
+**The question.** The kernel's 43 readers of a parsed session read it through two small classes (`PreTurn`, `LazyAtoms`) whenever part of it came from the event model's assembly
+document: a turn with its scalars, an atom with its fields and a marker in place of its body, bodies read from the file by offset. If Rust gives the tree in that shape, the
+readers can stay as they are while the parse, about 3,500 lines of Python, stops running. Can it? Here the answer is compared only.
+
+**The answer.** `{"tree": true, "have": version}` to `romp-read` (`light.rs`; the rows in `romp-events/src/rows.rs`): a version, how many leading turns stand since the one the asker
+has, the later turns whole, and a line of JSON for each of their atoms: the number of its record in its file, offset and length, its fields in the order a restored atom has them, and
+the marker. A turn stands when it is equal by value: the idle spans are made anew at every update, so their addresses say nothing. A parse begun anew stands for nothing, since the same
+atoms may be elsewhere in a rewritten file. With them come the texts that landed (the new ones), the skill loads, the file that could not be read, and the cut: where a document written
+now would cut, by the writer's own rule. The asker decides when to move one it keeps (`_ASM_TAIL_SHARE`).
+
+**Nothing is held twice.** The rows are written from the live tree at each question and kept nowhere. Two bits were added to an atom, that it had a structured result or a skill's text, which the
+cut down tree had forgotten. The segments are computed over that tree and not over the feed's typed copy of it, so a session no feed asks about gets none.
+
+**The comparing.** `kernel/rust_tree.py`, behind `STATE/rust-tree` beside `STATE/rust-shadow`. `judge.parsed_session` hands the references of a parse it just made to a thread of its own.
+That one makes the same rows of Python's tree with the event model's helpers and compares them as text. Between two answers it holds two numbers a turn, those of the row the other side gave, so a turn wrongly
+said to stand is seen. Restored turns are read off their document and no atom of them is built. Of an atom not yet in a document the file is read at the offset given: it must be that record's line. Its number and
+its reading order nothing live can say; for a restored turn the document has both.
+
+**One difference hides no other.** A lasting one ended the comparison at first, and had the whole session sent again at every parse. Now every turn is compared, what the other side said is held whatever this side
+says, and a place is written down once for a session. A restored turn is looked at a second time without its idle spans: with nothing else apart the parse counts as `restored`, with anything else as `diff`. A turn
+said to stand that is not what was held is asked for again with all others, since only its row tells a stale prefix from a turn taken from a document since. Where the numbers of turns part, they are found by id.
+
+**Why to believe it.** `tools/rust-spike/check_tree.py`. The first oracle is the document itself: what it keeps in its record rows is taken out of Rust's by the writer's rule, and the
+rest must be the document's to the letter, the cut included. The second is Python's whole tree, which goes past the cut. The third is the running parse, folded or restored, through the glue.
+
+| | trees | rows of documents | different |
+|---|---|---|---|
+| 11 real sessions (461 MB) | 11, of 47,168 atoms | 46,024 | 0 |
+| the parses of 43 of romp's test files, as files that grow in nine steps | 15,021 | 1,243,543 | 0 |
+| random transcripts, the same way (seeds f1 to f6, 3,000 each) | 147,862 | 369,099 | 0 |
+| one record at a time appended to the four largest | 244 | (through the glue) | 0 |
+
+The rows were right at the first comparison, which is reason to doubt the comparison: 28 mistakes planted in the answers are all seen by the document's side, and by the glue's all but the five it has nothing
+to hold against (three in the cut, the number and the order of a record not yet in a document). An answer of another shape is a difference too. Of 32 planted in the Rust sources the random files catch 28. Two change nothing (a turn's atoms are in time
+order, so its last time is its greatest; its end is one of its atoms'). One was in a branch nothing could reach, which is gone. One, any version taken for the one given last, has a test of its own now.
+
+**What random files corrected.** Only the cut, three times, each on damaged input: a parent on the path that no file holds counts as a record before the cut; two atoms of one uuid (a message absorbed, and a
+later record) are one to the writer, whose turns then do not add up, so it writes none; and messages absorbed under no uuid are all where the first of them is, and alike but for their words are one, with the same
+end (found by the review; all 1,531 such messages in the real transcripts have a uuid). One planted mistake went unseen until the random tools gave results with mail in them.
+
+**Where Python differs from itself.** A parse restored from a document keeps what stood when that was written. Where a states row lands late, or an idle span was still open at the
+write, the restored tree is not the whole parse's. Rust answers as the whole parse. In the random files the running parse is dropped now and then, to be restored: in 1,010 of the 147,862 states it was not the whole
+one, and the glue named each turn that differed and no other, but for 236 old ones where the numbers of turns part. 455 of them had idle spans alone apart (`restored`; 140 with the logs written in time order). The
+other 555 (224) are `diff`. In 448 the numbers of turns part: in the dozen looked at, the document was cut inside what is one turn now. The rest are salvaged replies given twice, the author of a mail that landed
+late, and the like. In real transcripts replayed on their own clocks (a document at a turn's end, more records, a restore) 38 of 734 restores differed, in two or fewer of ten sessions a run, each in one turn, by the
+end of a rest and nothing else. A row in the log says where the restored part ends
+(`cutTurn`), since a turn after it can differ for the same reasons. The restored cut can also stand past the one the rule gives now, after turns were taken back; that is counted (`treeRows cut behind`) and is no difference.
+
+**What is not seen.** A session written to all the while is raced: asked half a second after the parse, as while parts are served, with a record every half second, 15 of 20 questions came to nothing. The answers after them
+are small again, since what is held stays good. `tree` on /perf says of how many sessions no parse was ever compared, and the most parses in a row one of them has without.
+
+**Cost.** For the thread that parsed: 7 to 12 us. The four largest sessions, 60 records appended one by one, medians, the exchange and the JSON included:
+
+| transcript | first answer | an appended record | of it the rows and the cut | size of the answer, median / largest | comparing it |
+|---|---|---|---|---|---|
+| 129 MB, 34,484 records | 315 ms, 7.1 MB | 4.0 ms | 1.8 ms | 0.2 / 11 KB | 0.4 ms |
+| 92 MB, 12,645 | 132 ms, 2.3 MB | 1.2 ms | 0.5 ms | 0.2 / 107 KB | 1.5 ms |
+| 73 MB, 19,594 | 171 ms, 3.6 MB | 1.6 ms | 0.8 ms | 0.3 / 67 KB | 0.9 ms |
+| 57 MB, 22,978 | 157 ms, 3.8 MB | 1.9 ms | 0.9 ms | 0.3 / 81 KB | 0.9 ms |
+
+Most appended records are no atom (`mode`, `queue-operation` and the like), so most answers have no turn in them. A long open turn is said whole each time (388 KB in
+another run, on a session with one of 880 atoms). So this is no faster than Python's own fold (M2.4), and slower on the longest session. The first comparing of one of these sessions cost 50 to 630 ms
+over three runs, in slices of 2 ms with as long a rest between them.
+
+Memory of `romp-read` over the 11 sessions after the feed, the lanes and the chats, `vmmap`: 289 MB in use before this change, 285 with it, 285 after every tree was asked for twice from nothing. Its
+footprint is that and what the allocator keeps: 553 to 618 MB before this change (five runs), 461 to 602 with it, and 15 to 29 MB more in the same process once the trees were asked for, 2.6 to 5%. The tree given last
+is let go of when a parse begins anew, by any question: held on to, it was a second copy of the session (75 MB in use where 48 are, on the largest).
+
+**Before Python can use them.** A day of comparing on the live kernel. An index class over the rows for `LazyAtoms` (`build`, `uuid_of`, `tool_ids`, `user_facts`). The glue must keep the cut it was given
+and move it by the share. The question would have to be asked at once and ahead of the comparisons, where it now takes its turn in the one queue, and a refusal or a dead process needs a parse in Python as today.
+
 ## H1: the session host in Rust (2026-12-24)
 
 **What it is.** The first part of romp that Rust runs whole. Each session has a host process that holds its Claude Code CLI while
