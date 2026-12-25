@@ -718,8 +718,7 @@ class MessagesNotYetOnDisk(_Shadowed):
         n, why = self.sh.n, self.sh.report()
         self.assertEqual({k: v for k, v in n.items() if k.endswith(("diff", "refused", "raced")) or k in ("lost", "unsent", "dropped")}, {}, why)
         self.assertGreater(n["live"], 200, why)
-        self.assertEqual({k for k in self.sh.reasons}, {"skipped: a turn with an echo placed in it"}, why)
-        self.assertLess(n["skipped"], n["live"] / 3, why)
+        self.assertEqual((dict(self.sh.reasons), n["skipped"]), ({}, 0), why)
 
     def test_one_left_out_or_altered_is_caught(self):
         real, over = self.sh.message, collections.Counter()

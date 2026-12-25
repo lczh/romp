@@ -11,6 +11,7 @@ struct Held {
     id: String,
     trigger: Option<Value>,
     times: (Num, Num, bool),
+    placed: (Option<Vec<Option<String>>>, bool),
     atoms: Vec<Rc<Atom>>,
 }
 
@@ -48,7 +49,7 @@ fn atom(a: &Atom) -> Result<t::Atom, String> {
 
 impl Held {
     fn stands(&self, now: &Turn) -> bool {
-        self.id == now.id && self.times == (now.t, now.end, now.ended) && self.trigger == now.trigger && self.atoms.len() == now.atoms.len()
+        self.id == now.id && self.times == (now.t, now.end, now.ended) && self.trigger == now.trigger && self.placed.0 == now.placed && self.placed.1 == now.echo && self.atoms.len() == now.atoms.len()
             && self.atoms.iter().zip(&now.atoms).all(|(a, b)| Rc::ptr_eq(a, b))
     }
 }
@@ -97,9 +98,11 @@ impl Typed {
                 ended: Some(turn.ended),
                 id: Some(turn.id.clone()),
                 trigger: Some(trigger),
+                placed_echoes: turn.placed.clone().map(Some),
+                echo_turn: turn.echo.then_some(serde_json::Value::Bool(true)),
                 ..t::Turn::default()
             };
-            let held = Held { id: turn.id.clone(), trigger: turn.trigger.clone(), times: (turn.t, turn.end, turn.ended), atoms: turn.atoms.clone() };
+            let held = Held { id: turn.id.clone(), trigger: turn.trigger.clone(), times: (turn.t, turn.end, turn.ended), placed: (turn.placed.clone(), turn.echo), atoms: turn.atoms.clone() };
             if i < self.held.len() {
                 (turns[i], self.held[i]) = (made, held);
             } else {

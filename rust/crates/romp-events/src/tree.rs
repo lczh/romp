@@ -97,6 +97,10 @@ pub struct Turn {
     pub t: Num,
     pub end: Num,
     pub ended: bool,
+    /// The unsent messages the kernel placed here by their time (`placedEchoes`), and that the turn is of nothing else (`echoTurn`):
+    /// never of a parse.
+    pub placed: Option<Vec<Option<String>>>,
+    pub echo: bool,
 }
 
 /// `parse_session`'s answer.
@@ -270,6 +274,8 @@ pub(crate) fn segment(atoms: &[Rc<Atom>], plant: Option<Plant>) -> Vec<Turn> {
     let open = |a: &Rc<Atom>, trigger: Option<Value>| Turn {
         id: String::new(),
         trigger,
+        placed: None,
+        echo: false,
         atoms: vec![a.clone()],
         t: a.t,
         end: a.t,

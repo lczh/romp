@@ -410,6 +410,11 @@ fn shown(tree: &Tree, over: &Value) -> Result<Tree, String> {
             t: at("t")?,
             end: at("end")?,
             ended: *get(t, "ended") == Value::Bool(true),
+            placed: match get(t, "placedEchoes") {
+                Value::Array(ids) => Some(ids.iter().map(|u| text(u).map(str::to_string)).collect()),
+                _ => None,
+            },
+            echo: *get(t, "echoTurn") == Value::Bool(true),
         });
     }
     Ok(Tree { turns, rompuuid: tree.rompuuid.clone(), name: tree.name.clone(), dir: tree.dir.clone(), color: tree.color.clone(),

@@ -364,7 +364,7 @@ def generic(why):
     return s[:160]
 
 
-_TURN = {"id", "trigger", "t", "end", "ended", "atoms"}
+_TURN = {"id", "trigger", "t", "end", "ended", "atoms", "placedEchoes", "echoTurn"}
 
 
 def overlay(disk, shown):
@@ -381,7 +381,7 @@ def overlay(disk, shown):
                 out.append([i, i + 1])
             continue
         if set(t) - _TURN and any(t.get(k) for k in set(t) - _TURN):
-            return "a turn with an echo placed in it"
+            return "a turn this side has no word for"
         of = next((j for j, d in enumerate(disk) if d["id"] == t["id"]), None)
         place = {id(a): j for j, a in enumerate(disk[of]["atoms"])} if of is not None else {}
         atoms = []
@@ -396,6 +396,7 @@ def overlay(disk, shown):
             else:
                 atoms.append([j, j + 1])
         out.append({"id": t["id"], "t": t["t"], "end": t["end"], "ended": t["ended"], "of": of, "atoms": atoms,
+                    "placedEchoes": t.get("placedEchoes"), "echoTurn": t.get("echoTurn"),
                     "trigger": {"uuid": (t["trigger"] or {}).get("uuid")} if t.get("trigger") is not None else None})
     return out
 
