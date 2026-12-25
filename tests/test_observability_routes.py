@@ -29,6 +29,7 @@ import urllib.error
 from http.server import ThreadingHTTPServer
 from romp_load import load_source
 from pathlib import Path
+from unittest import mock
 
 HERE = os.path.dirname(os.path.realpath(__file__))
 BIN = os.path.join(os.path.dirname(HERE), "bin")
@@ -145,6 +146,22 @@ class ObservabilityRoutes(unittest.TestCase):
         self.assertEqual(frames, [], "no badge frame reached the shell")
         self.assertIsNone(km._BADGE_LAST[0])
         self.assertIsNone(km._built_feed[1], "the pusher's cache is not filled by a read")
+
+    def test_feed_json_is_built_in_one_world(self):
+        """The rows change between one read and the next (a task's words, a state): a card holds the build's, wherever it asks for them. Until
+        2026-12-25 a build on a request's thread read them anew at every ask: one card in 544 named a task as it was a moment later."""
+        km._live_map = self._saved[0]; reads, seen = [], []
+
+        def read(*_a):
+            reads.append({"n": len(reads)}); return reads[-1]
+
+        def build(now, live_map):
+            seen.append([live_map] + [km._live_map() for _ in range(3)]); return {"type": "feed", "asks": []}
+        with mock.patch.object(km, "_live_read", read), mock.patch.object(km, "_live_shared", lambda *a: (read(), 1, 2.0)), mock.patch.object(km, "build_feed", build), \
+                mock.patch.object(km, "_fleet_view_sig", lambda *a: ("sig",)):
+            self.assertEqual(self._get("/feed.json")[0], 200)
+        self.assertEqual([x["n"] for x in seen[0]], [seen[0][0]["n"]] * 4)
+        self.assertIsNone(getattr(km._live_scope, "snapshot", None))
 
     def test_feed_json_reuses_its_copy_on_the_pushers_own_question(self):
         """A poller hitting the route every second must not pay a build per hit, and an idle board

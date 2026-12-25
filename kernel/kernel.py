@@ -74153,7 +74153,7 @@ def _push_all(live_map=None):
 
 
 @contextlib.contextmanager
-def _connect_push_scope():
+def _connect_push_scope(live_map=None):
     """The world a connect push reads, opened ONCE for the push the way _pusher_cycle opens the pusher's (2026-10-10): the
     liveness snapshot with its stamp, the sid->path memo, the discover rows, the billing-availability memo, the
     subagents-tree samples, the caption-map slot and the names snapshot. Yields the snapshot for _push's `live_map`.
@@ -74168,13 +74168,16 @@ def _connect_push_scope():
     The snapshot ages through the push exactly as a cycle's does through the cycle; the next cycle reads the world afresh. A
     thread that already holds a snapshot (a pusher cycle, a jobs pass) is left as it is: nothing is opened, None is yielded,
     and _push pays its own read as before. Every slot opened here is cleared in the finally, the chat loop's own scopes with
-    them (_chat_push_scopes_close), so nothing outlives the push on the lane thread, a liveness read that raised included."""
+    them (_chat_push_scopes_close), so nothing outlives the push on the lane thread, a liveness read that raised included.
+
+    `live_map`: the snapshot a caller that builds outside any push has read already (GET /feed.json's, _pure_feed)."""
     if getattr(_live_scope, "snapshot", None) is not None:
         yield None
         return
     try:
-        live_map, _, _live_scope.snapshot_t = _live_shared()   # the snapshot and its stamp, taken before its read (_push's
-        #                                                          world_t, as a cycle's; the shared map's own when it serves)
+        if live_map is None:
+            live_map, _, _live_scope.snapshot_t = _live_shared()   # the snapshot and its stamp, taken before its read (_push's
+        #                                                              world_t, as a cycle's; the shared map's own when it serves)
         _live_scope.snapshot = live_map
         _live_scope.paths = {}
         _live_scope.sessions = {}
@@ -75255,7 +75258,10 @@ def _pure_feed(now, live_map):
             #                                      that moves during the build busts the next check
         started = time.time()                # the dirty floor for the next GET: a mutation after this may be missed below
         _t0 = time.monotonic()
-        feed = build_feed(now, live_map) if _task_tracking_on() else _feed_off_frame(now, live_map)   # off (T404): no build
+        # in one world, as every build of the pusher's: half of what a card reads takes the live rows from _live_map(), which on a
+        # request's thread is a fresh read each time, so a card could name a session's tasks as they were and as they are (2026-12-25)
+        with _connect_push_scope(live_map):
+            feed = build_feed(now, live_map) if _task_tracking_on() else _feed_off_frame(now, live_map)   # off (T404): no build
         _PERF_STATS.build("feedJson", False, time.monotonic() - _t0)
         feed["buildId"] = bid
         _PURE_FEED = (feed, time.time(), started, sig)
