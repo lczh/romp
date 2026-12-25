@@ -78,6 +78,7 @@ CENSUS = {
     "_chat_fold_get": ("memo", "the sealed prefix: every gate it checks is an input classified here, and its output is the events an unfolded build produces"),
     "_chat_fold_put": ("out", "the fold entry's write"),
     "_chat_memo_bump": ("out", "a memo counter's increment"),
+    "_chat_pl_precheck": ("sig", "pathlink", "the directories a pending path token could land in and the served listing, as the signature takes them"),
     "_chat_postal_rev": ("sig", "postal", "this session's revision of the postal index: the records addressed to or from it, their outcomes, and the no-recipient bucket, folded when the payload carries postal traffic (2026-09-18)"),
     "_chat_postal_relevant": ("pure", "over a raw event"),
     "_chat_seam_open_at": ("pure", "over the events"),

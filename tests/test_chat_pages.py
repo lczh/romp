@@ -580,8 +580,9 @@ class KeyCounts(unittest.TestCase):
         km._uniq_event_uuids(stale_tail, [], seen=stale)
         self.assertIsNone(stale_tail[0].get("key"), "with the stale counts the same key would have been minted twice")
         src = open(os.path.join(BIN, "romp-kernel")).read()
-        i = src.index('"keyCounts": _key_counts(events[:_b])')
-        self.assertIn("_uniq_event_uuids(events[_pref_len:_b], events[:_pref_len],", src[i - 1200:i], "the pass precedes the commit")
+        self.assertEqual(km._key_counts(events[p:b], km._key_counts(events[:p])), counts, "added to the entry's counts, or counted whole")
+        i = src.index('"keyCounts": (_key_counts(_newpart, _fe["keyCounts"])')
+        self.assertIn("_uniq_event_uuids(events[_pref_len:_b], events[:_pref_len],", src[i - 1400:i], "the pass precedes the commit")
 
 
 class ZeroMaterialization(Harness):
