@@ -2759,6 +2759,12 @@ the same journal, lease, log and handover file, and
 `tests/test_session_host.py` runs its process tests on both. A hello and a
 lease from the Rust host carry `impl: "rust"`.
 
+An update of this checkout (the banner's **Update**, or the automatic one) runs
+the script again where it has been run before, so the Rust programs stay those
+of the commit the kernel runs. A build that fails is said in the Log and holds
+the update up no further: the programs of the build before stay. After a
+`git pull` by hand run the script yourself, then `romp refresh`.
+
 The same setting lets each session's mail server (`romp-postal-service mcp`,
 which the CLI starts for the postal tools) rest: after a minute with no request
 it becomes `romp-host --rest`, 1.3 MB in place of 34, and turns back into the
