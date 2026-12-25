@@ -1496,7 +1496,7 @@ class _PerfStats:
         #                                                published one, unkeyed, published (THE SHARED LIVENESS SNAPSHOT, 2026-10-23)
         memos["ghostDropped"] = dict(_GHOST_DROPPED, restamped=dict(_GHOST_DROPPED["restamped"]))   # the spawned-at ghost
         #   floor's drops: bgTasks and agents (cumulative, once per build), and what a RE-STAMP dropped (2026-09-14)
-        memos["quietPace"] = {"paceS": _quiet_pace(), "rests": _QUIET["rests"], "streak": _QUIET["streak"],
+        memos["quietPace"] = {"paceS": _quiet_pace(), "rests": _QUIET["rests"], "paced": _QUIET["paced"], "streak": _QUIET["streak"],
                               "stood": _BOARD["stood"], "pushes": _BOARD["full"], "tabStood": _BOARD["tabStood"], "late": _BOARD["late"], "lateBy": dict(_BOARD["lateBy"]),
                               "tabLate": dict(_BOARD["tabLate"])}   # STATE/quiet-pace
         memos["rustShadow"] = _rust_shadow().report()
@@ -74883,18 +74883,32 @@ _feed_wire = None   # (feed_src, ledgers, wire_feed, ms, sig, parts) — ms = a 
 _bars_wire = None   # (timeline, warming, bars, ms, sig, parts) — the same shape for the bars
 _skel_wire = None   # (timeline, frame, pre, sig) — the lanes {type:"data"} frame projected from the same cached build
 # THE PACE OF THE SHARED VIEWS. With sessions at work the view signature moves on nearly every push, so without a floor the feed and the
-# timeline would be built on every push. In June 2026 a build took 1 to 1.6 s and the floor was two seconds; since the per-session parts
-# are kept (2026-09, 2026-10) one takes 15 to 40 ms, and the floor itself was then most of what a card or a bar waited for: half of them
-# over a second after the line they show was written. So the floor is half a second, and grows with what a build costs: ten times the
-# last one's own time, up to the two seconds it was, so that a view's builds take a tenth of the pusher at most (its frames, bells and
-# badges come on top) and a board that grows slow is paced as before. A connect serves a build younger than it, and the chat has its own path, neither is held by it. An idle board
-# reuses its build by the signature, whatever its age.
-REBUILD_MIN_S, REBUILD_MAX_S, REBUILD_COST = 0.5, 2.0, 10
+# timeline would be built on every push. In June 2026 a build took 1 to 1.6 s and the floor was two seconds; since the per-session parts are
+# kept (2026-09, 2026-10) one takes 15 to 40 ms. So the floor is ten times what the last build took, and a view's builds take a tenth of the
+# pusher at most (its frames, bells and badges come on top), up to the two seconds it was, so that a board that grows slow is paced as
+# before; and never under a fifth of a second. It was half a second at the least until 2026-12-25, and that was what a change waited that
+# came soon after another: 507 ms nearly every time; 5 ms, at most 148, since (three small sessions in a lab). A connect serves a build
+# younger than it, and the chat has its own path, neither is held by it. An idle board reuses its build by the signature, whatever its age.
+REBUILD_MIN_S, REBUILD_MAX_S, REBUILD_COST = 0.2, 2.0, 10
 
 
 def _rebuild_floor(started, built):
     """How long after `built` the build that began at `started` is served although the view signature has moved."""
     return max(REBUILD_MIN_S, min(REBUILD_MAX_S, REBUILD_COST * (built - started)))
+
+
+_PACE_DUE = [0.0]       # when the first view held back since the pusher last rested may be built; 0.0: none is
+
+
+def _paced(started, built):
+    """Whether a view whose signature has moved is still served as it was built. Then something waits to be shown, and no event will say when:
+    the pusher rests no longer than that (_pusher_rest), and its push is not an empty one a board could stand on (_pusher_cycle_jobs)."""
+    due = built + _rebuild_floor(started, built)
+    if time.time() >= due:
+        return False
+    if not _PACE_DUE[0] or due < _PACE_DUE[0]:
+        _PACE_DUE[0] = due
+    return True
 
 
 # Monotonic id of each feed BUILD, assigned at build START (the user 2026-07-21). It is how a client tells
@@ -75109,7 +75123,7 @@ def _feed_servable(sig, connect):
     # back to Completed. REBUILD_MIN_S stays keyed on the FINISH (e[2]): it rate-limits build COST,
     # so back-to-back starts must not shrink its window.
     dirty = not connect and _dirty_since(e[3])
-    return e[1] is not None and not dirty and (connect or e[0] == sig or (time.time() - e[2]) < _rebuild_floor(e[3], e[2]))
+    return e[1] is not None and not dirty and (connect or e[0] == sig or _paced(e[3], e[2]))
 
 
 def _build_feed_locked(now, live_map, sig):
@@ -79470,7 +79484,7 @@ def _timeline_cache_fresh(sig):
     e = _built_timeline
     if e[1] is None or _dirty_since(e[3]):
         return False
-    return e[0] == sig or (time.time() - e[2]) < _rebuild_floor(e[3], e[2])
+    return e[0] == sig or _paced(e[3], e[2])
 
 
 def _timeline_skeleton(tl):
@@ -79514,7 +79528,7 @@ def _timeline_cold_lanes(live_map, sig, world_t=None):
     m = _tl_cold_lanes[0]
     if m is not None and m[6] > world_t:              # the memo read a newer world than this caller's: served as it stands
         return m
-    if m is None or _dirty_since(m[1]) or (m[0] != sig and time.time() - m[5] >= _rebuild_floor(m[1], m[5])):
+    if m is None or _dirty_since(m[1]) or (m[0] != sig and not _paced(m[1], m[5])):
         started = time.time()
         frame = {"type": "data", "data": build_timeline(int(world_t), live_map, with_bars=False, live_only=True)}
         pre = json.dumps(frame)
@@ -81895,7 +81909,9 @@ def _pusher_cycle_jobs(now, live_map, any_client):
         _live_scope.board_print = _print
         try:
             _push_all(live_map=live_map)
-            if (_PERF_STATS.marks(), jd._GOAL_IO["saves"], jd._GOAL_IO["writes"]) == _m_push:
+            if _PACE_DUE[0]:
+                pass                      # a view is held back by its pace: there is something to send, only not yet
+            elif (_PERF_STATS.marks(), jd._GOAL_IO["saves"], jd._GOAL_IO["writes"]) == _m_push:
                 _BOARD["print"], _BOARD["at"] = _print, _t_push   # it sent and wrote nothing: this print's push is an empty one
             elif _floor:
                 _BOARD["late"] += 1       # the floor found what the print had not seen move, or a pane's minutely repost was due
@@ -82464,7 +82480,7 @@ QUIET_PACE_ON_S, QUIET_PACE_MAX_S = 2.0, 5.0
 QUIET_AFTER = 8                                    # idle cycles in a row: four seconds of nothing
 QUIET_TOUCH_S = 10.0
 LOOP_REST_S = 0.5
-_QUIET = {"streak": 0, "touched": 0.0, "resting": False, "woke": True, "key": (), "pace": 0.0, "rests": 0}
+_QUIET = {"streak": 0, "touched": 0.0, "resting": False, "woke": True, "key": (), "pace": 0.0, "rests": 0, "paced": 0}
 
 
 def _quiet_pace():
@@ -82526,8 +82542,15 @@ def _loop_rest():
 
 
 def _pusher_rest():
-    """The pusher's wait between cycles: True when an event ended it, False when the backstop did. An event starts the count over."""
-    rest = _loop_rest()
+    """The pusher's wait between cycles: True when an event ended it, False when the backstop did, or the pace of a view that was held
+    back (_paced). An event starts the count over."""
+    rest, due = _loop_rest(), _PACE_DUE[0]
+    if due:
+        _PACE_DUE[0] = 0.0
+        left = max(0.0, due - time.time())
+        if left < rest:
+            rest = left
+            _QUIET["paced"] += 1
     _QUIET["resting"] = rest > LOOP_REST_S             # set before the wait: a touch in between sets the wake, which the wait then sees
     _QUIET["rests"] += rest > LOOP_REST_S
     woke = _pusher_wake.wait(rest)
