@@ -3,10 +3,13 @@
 import math
 import os
 import random
+import tempfile
 import unittest
 
 from romp_load import load_source
 
+os.environ["XDG_STATE_HOME"] = tempfile.mkdtemp()   # before the load, as every module that loads romp's code does
+os.environ.pop("ROMP_STATE_DIR", None)
 cm = load_source("romp_colormap_ends", os.path.join(os.path.dirname(os.path.dirname(os.path.realpath(__file__))), "kernel", "colormap.py"))
 
 

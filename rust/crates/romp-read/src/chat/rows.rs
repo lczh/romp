@@ -47,6 +47,8 @@ pub struct Ask<'a> {
     /// By record, which of its thinking blocks are notes to the person (kernel/narration.py).
     pub narration: &'a Value,
     pub landed: &'a dyn Fn(&str) -> bool,
+    /// Whether the notes past the last atom are wanted too ("late"): a page has none.
+    pub after: bool,
 }
 
 type Res<T> = Result<T, String>;
@@ -522,5 +524,10 @@ pub fn rows(a: &Ask) -> Res<Value> {
         }
     }
     let at = r.at.iter().map(|n| Value::Int(*n as i64)).collect();
-    Ok(obj(vec![("events", Value::Array(r.out)), ("starts", Value::Array(starts)), ("page", page), ("last_t", last_t), ("last_model", last_model), ("cursors", Value::Array(at))]))
+    let made = r.out.len();
+    if a.after {
+        r.notes(Num::Float(f64::INFINITY))?;
+    }
+    let late = r.out.split_off(made);
+    Ok(obj(vec![("events", Value::Array(r.out)), ("late", Value::Array(late)), ("starts", Value::Array(starts)), ("page", page), ("last_t", last_t), ("last_model", last_model), ("cursors", Value::Array(at))]))
 }

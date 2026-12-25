@@ -51692,16 +51692,20 @@ def build_session(sid, now, live_map=None, path_override=None, tail_cap_t=None, 
     # Agent/Task cards: the agent join, the running preview, the landed report (plans/subagent-transcripts.md).
     # Tail events only in fold mode — the sealed prefix's cards are gated by _chat_agents_moved and held
     # open by _chat_agent_open_at below.
+    _rs_rows = None                           # the Rust side's copy of these rows, to be finished as this list is and compared (rust_shadow.py)
     if not path_override and tail_first is None and thread_cut is None and not sidechain:
-        _rust_shadow().rows(sid, sess["path"], session, events, _pref_len, _tstart, _n_page, (_fk, _hi, _hi_ext), _rs_start,
-                            ((_ri, _gi, _ei, _oi, _cgi), last_t, last_model), (orphans, recoveries, gaveups, gestures, efforts), _narr)
+        _rs_rows = _rust_shadow().rows(sid, sess["path"], session, events, _pref_len, _tstart, _n_page, (_fk, _hi, _hi_ext), _rs_start,
+                                       ((_ri, _gi, _ei, _oi, _cgi), last_t, last_model), (orphans, recoveries, gaveups, gestures, efforts), _narr)
     _agent_states = _stamp_agents(by_tool, sess["path"], tm0, _sdk_spawned_at(sid), meta_path=meta_path)
+    _n_made = len(events)
     if page is None:
         _flush_recoveries(tail_cap_t)                   # a recovery on the still-open tail turn (t past the last atom) → bottom of the flow
     #                                                     (tail_cap_t: an episode render stops at its /clear — later notes belong to the next episode)
     # The post-passes run over the TAIL only (issue 903): the prefix was hydrated, stamped and tlId'd
     # when it was sealed, and its inputs were gated above. `_raw_tail` keeps the pre-hydration events
     # so the commit can record which of them the postal index can still change.
+    if _rs_rows is not None:
+        _rs_rows.agents(events[_n_made:])
     _prefix, events = events[:_pref_len], events[_pref_len:]   # `events` is the TAIL until the join below
     _raw_tail = list(events)
     _raw_turn = {}                            # id(raw event) / raw uuid → the turn index it was emitted in
@@ -51785,6 +51789,8 @@ def build_session(sid, now, live_map=None, path_override=None, tail_cap_t=None, 
         for _e in events[len(_prefix):]:
             if _e.get("uuid") in _streamed_uuids:
                 _e["streamed"] = True
+    if _rs_rows is not None and page is None:
+        _rs_rows.done(events[len(_prefix):], False, _turn_is_open, _tail_cuts, (_bs_store or {}).get("seams"), _streamed_uuids, None, _pidx, _msum)
     if not path_override and page is None and _n_pref > 0 and tail_first is None:
         # ── COMMIT the prefix: whole ENDED turns, sealed at a turn boundary the tail cannot reach back
         # across. Recorded from the events as built (a scan of the NEW part only), so the loop body above
@@ -51924,8 +51930,10 @@ def build_session(sid, now, live_map=None, path_override=None, tail_cap_t=None, 
                             if _raw_turn.get(id(_e), _raw_turn.get(_e.get("uuid"), _fk)) >= _hi), None)
             if _cut_at is not None:
                 del events[_cut_at:]
-        _branch_marker(sid, events)                     # a fork's departure chip sits after its cut event, in whichever page
+        _pg_fork = _branch_marker(sid, events)          # a fork's departure chip sits after its cut event, in whichever page
         _uniq_event_uuids(events)                       # every event addressable, once (the proto-2 wire keys on it)
+        if _rs_rows is not None:
+            _rs_rows.done(events, True, _turn_is_open, _tail_cuts, (_bs_store or {}).get("seams"), _streamed_uuids, _pg_fork, _pidx, _msum)
         return {"type": "chatPage", "id": sid, "events": events, "lo": _lo, "hi": _hi, "n": len(_turns)}
     if tail_first is not None:
         # tail-first: the transcript's events alone, like an episode render, with the fork's departure chip and the keys

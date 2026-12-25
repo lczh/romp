@@ -67,6 +67,69 @@ class _Made:
         self.kind, self.want = kind, want
 
 
+def _bare(rows):
+    """Rows without what the kernel adds from the disk or its backend."""
+    return [{k: v for k, v in e.items() if k not in ROW_EXTRAS} for e in rows]
+
+
+class _Rows:
+    """One range of rows on its way through build_session, asked about once the chat's list is finished: what is stamped on them from the
+    kernel's own memory is noted as it happens."""
+
+    def __init__(self, sh, n, sid, msg, want, made):
+        self.sh, self.n, self.sid, self.msg, self.want, self.made = sh, n, sid, msg, want, made
+        self.before = {i: dict(e) for i, e in enumerate(made) if e.get("name") in ("Agent", "Task")}
+        self.stamps, self.late = [], []
+
+    def agents(self, late):
+        """After _stamp_agents: what it wrote. `late`: the notes past the last atom, in the list since."""
+        try:
+            self.stamps = [[i, {k: v for k, v in self.made[i].items() if k not in ROW_EXTRAS and (k not in was or was[k] is not v and was[k] != v)}]
+                           for i, was in self.before.items()]
+            self.late = json.dumps(_bare(late), default=str)
+        except Exception as e:                              # noqa: BLE001 - counted, never the chat's problem
+            self.drop(e)
+
+    def drop(self, e):
+        self.sh.reasons["rows unsent: %s" % type(e).__name__] += 1
+        self.msg = None
+
+    def done(self, events, page, is_open, cuts, seams, streamed, branch, index, captions):
+        """The finished rows, and what they were finished with."""
+        if self.msg is None:
+            return
+        km, sh = self.sh.km, self.sh
+        try:
+            want = json.loads(self.want)
+            want["late"], want["done"] = json.loads(self.late or "[]"), _bare(events)
+            rows, mail = [*self.made], {"index": {}, "bodies": {}, "captions": {}, "names": {}, "colors": {}, "byName": {}}
+            for e in rows:
+                said = e.get("md") if e.get("kind") == "user" else e.get("output")
+                for mid in km.em.POSTAL_RE.findall(said) if isinstance(said, str) and "romp-msg-id" in said else ():
+                    if mid in index:
+                        mail["index"][mid] = index[mid]
+            out = [e for e in events if e.get("kind") == "postal-service" and e.get("direction") == "out"]
+            bodies = km._postal_body_rows(index) if out else {}
+            for e in out:
+                mail["byName"][e["peer"]] = e["color"]
+                if e["body"] in bodies:
+                    mail["bodies"][e["body"]] = bodies[e["body"]]
+            # the captions only where a card asked for one: a marker a tool's output merely quotes makes no card, and the map is dear to load
+            shown = {e.get("mid") for e in events if e.get("kind") == "postal-service"} - {None}
+            said = captions() if shown else {}
+            mail["captions"] = {mid: said.get(mid) for mid in shown}
+            for who in {r["fromId"] for r in mail["index"].values() if r["fromId"]}:
+                mail["names"][who], mail["colors"][who] = km._name_of(who), km._name_color(who)
+            uuids = {e.get("uuid") for e in events}
+            self.msg["rows"]["finish"] = {"page": bool(page), "agents": self.stamps, "open": bool(is_open), "cuts": list(cuts), "seams": seams, "mail": mail,
+                                          "streamed": sorted(u for u in streamed or () if u in uuids), "branch": branch}
+            sh.q.put_nowait((self.n, self.sid, None, json.dumps(self.msg, default=_plain), _Made("rows", json.dumps(want, default=str))))
+        except queue.Full:
+            sh.n["rows dropped"] += 1
+        except Exception as e:                              # noqa: BLE001 - counted, never the chat's problem
+            self.drop(e)
+
+
 class Shadow:
     def __init__(self, km):
         self.km, self.jd, self.em = km, km.jd, km.em
@@ -417,8 +480,9 @@ class Shadow:
 
     def rows(self, sid, path, ps, events, first, starts, page, span, start, end, notes, narration):
         """The rows build_session's loop made of turns `span` (from, the page's end, past what a late result fills), before anything is
-        stamped on the whole list: events[first:], for the other side to make too. Compared, never served; one tab a second at most,
-        and no list past ROWS_MOST rows or ROWS_BYTES."""
+        stamped on the whole list: events[first:], for the other side to make too, and then to finish as the chat shows them (what this
+        returns takes the finished list; None: this one is not compared). Compared, never served; one tab a second at most, and no list
+        past ROWS_MOST rows or ROWS_BYTES."""
         if not self.enabled() or not self.turn_for(sid, self.rowed, ROWS_S):
             return
         made = events[first:]
@@ -433,7 +497,7 @@ class Shadow:
                 self.reasons["rows skipped: " + msg] += 1
                 return
             lo, hi, ext = span
-            want = json.dumps({"events": [{k: v for k, v in e.items() if k not in ROW_EXTRAS} for e in made], "starts": [starts[i] - first for i in sorted(starts)],
+            want = json.dumps({"events": _bare(made), "late": None, "starts": [starts[i] - first for i in sorted(starts)],
                                "page": page - first if page is not None else None, "last_t": end[1], "last_model": end[2], "cursors": list(end[0])}, default=str)
             before = next((e for e in reversed(events[:first]) if e.get("kind") != "thinking"), None)
             uuids = {a.get("uuid") for t in ps["turns"][lo:ext] for a in t["atoms"]} if narration else ()
@@ -443,9 +507,7 @@ class Shadow:
                              "notes": dict(zip(("orphans", "recoveries", "gaveups", "gestures", "efforts"), notes)),
                              "afterInterrupt": bool((before or {}).get("interruptMarker")), "openSkill": any(e.get("kind") == "tool" and e.get("name") == "Skill" and not e.get("skillMd") for e in events[:first]),
                              "narration": {u: sorted(narration[u]) for u in uuids if u in narration}})
-            self.q.put_nowait((n, sid, None, json.dumps(msg, default=_plain), _Made("rows", want)))
-        except queue.Full:
-            self.n["rows dropped"] += 1
+            return _Rows(self, n, sid, msg, want, made)
         except Exception as e:                              # noqa: BLE001 - counted, never the chat's problem
             self.reasons["rows unsent: %s" % type(e).__name__] += 1
 

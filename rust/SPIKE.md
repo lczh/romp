@@ -4316,6 +4316,19 @@ goals and none, permission prompts and work in the background among them, 168 of
 
 That is what the comparing on the live kernel is for, and why a day of it comes before serving.
 
+## M2.12: the chat's rows, finished (2026-12-25)
+
+M2.9's rows were the loop's own, before build_session stamps the whole list. Now they are finished too (`chat/finish.rs`), as the chat shows them: mail in place of the calls and
+prompts that carried it, why a stop came, the timeline's bar and the turn of each row, the running calls, and of a page its cut, the fork's chip and the keys. A page of older turns
+is thereby whole but for what the kernel asks the disk or a backend about a row (path links, previews, pins, task outputs, queue ids).
+
+What is only in the kernel's memory goes along as facts: what `_stamp_agents` wrote on the agents' rows, the mail log's rows for the ids and texts that occur, names, colors,
+captions, whether the turn is open, the seams, the fork's cut. The agents' stamps are therefore handed over and not made here. The question is asked once the list is finished, so a
+build that ends early asks nothing.
+
+Random sessions with mail in every form, cuts, forks, seams and messages lost long ago: over 800 lists, the same. Fourteen planted mistakes: thirteen are caught. The other, counting a
+turn of lost messages as one the CLI ran when looking for the last stop, changes nothing that can be seen: such a turn comes before the last one's start.
+
 ## H1: the session host in Rust (2026-12-24)
 
 **What it is.** The first part of romp that Rust runs whole. Each session has a host process that holds its Claude Code CLI while
