@@ -355,8 +355,13 @@ PY
 @test "retry reconciles a stale pending marker (new/ already empty)" {
     mkdir -p "$XDG_STATE_HOME/romp/postal/mail-pending"
     touch "$XDG_STATE_HOME/romp/postal/mail-pending/uuid-ghost"   # marker but no new/ mail
+    run "$POSTAL" retry                                # beside a bus, which alone knows what mail it has in hand: refused, and said
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"nothing done"* ]]
+    kill "$BUS_PID" 2>/dev/null; wait "$BUS_PID" 2>/dev/null || true
     run "$POSTAL" retry
     [ "$status" -eq 0 ]
+    [[ "$output" != *"nothing done"* ]]
     [ ! -e "$XDG_STATE_HOME/romp/postal/mail-pending/uuid-ghost" ]   # reconciled away
 }
 

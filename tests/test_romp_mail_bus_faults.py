@@ -3,10 +3,12 @@
 does not run, a setting that cannot be read, no interpreter to go back to. What the two programs do alike is held by
 tests/romp_mail_bus_harness.py; this is what only the Rust one has to get right. Every bus here is this file's own, on a private port and
 state root, in a copy of the checkout. Skipped where scripts/build-rust-ext.sh was not run."""
+import collections
 import http.client
 import http.server
 import json
 import os
+import re
 import select
 import shutil
 import signal
@@ -43,13 +45,19 @@ def until(what, wait=15):
     return what()
 
 
+MARKER = re.compile("<!-- romp-" + r"msg-id: (\S+) -->")            # in two pieces, so no whole marker stands in this file
+
+
 class Kernel(http.server.ThreadingHTTPServer):
-    """Lists `sessions`, which wait for an answer of the user's, so that nothing is pushed to them, and says yes to everything else."""
+    """Lists `sessions`, which wait for an answer of the user's, so that nothing is pushed to them, and says yes to everything else. Mail
+    it took it knows, as the real one does: `handed` says how often each message reached its session. While `is_mute` it takes mail and
+    hangs up without a word."""
     daemon_threads = True
 
     def __init__(self):
         kernel = self
         self.sessions, self.asked = [{"id": i, "name": n, "state": "asking", "dir": ""} for i, n in ((WEB, "web"), (API, "api"))], []
+        self.handed, self.is_mute = collections.Counter(), False
 
         class Handler(http.server.BaseHTTPRequestHandler):
             def log_message(self, *a):
@@ -58,6 +66,12 @@ class Kernel(http.server.ThreadingHTTPServer):
             def answer(self):
                 body = self.rfile.read(int(self.headers.get("Content-Length") or 0))
                 kernel.asked.append((self.command, self.path, json.loads(body) if body else None))
+                if self.path == "/deliver":
+                    ids = MARKER.findall(kernel.asked[-1][2]["text"])
+                    kernel.handed.update(i for i in ids if i not in kernel.handed)
+                    if kernel.is_mute:
+                        self.close_connection = True
+                        return
                 out = json.dumps(kernel.sessions if self.path.startswith("/sessions") else {"ok": True, "injected": True}).encode()
                 self.send_response(200)
                 self.send_header("Content-Length", str(len(out)))
@@ -147,6 +161,14 @@ class Lab(unittest.TestCase):
     def held(self, box, sid=API):
         d = self.state / "postal/mail" / sid / box
         return sorted(os.listdir(d)) if d.is_dir() else []
+
+    def record(self, sid=API):
+        """The mail in doubt, or in hand."""
+        p = self.state / "postal/mail-in-doubt" / sid
+        return sorted(p.read_text().split()) if p.exists() else []
+
+    def awake(self, state="idle"):
+        self.kernel.sessions = [dict(s, state=state) for s in self.kernel.sessions]
 
     def run_command(self, *argv, **kw):
         return subprocess.run([str(a) for a in argv], env=self.env, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=30, **kw)
@@ -362,6 +384,84 @@ class MailAndItsReader(Lab):
         self.send("next")
         self.assertEqual(([m["body"] for m in self.ask("GET", "/inbox?id=" + API)[1]["messages"]], self.logged().count("went before it had")), (["next"], broken))
         self.assertLess(time.monotonic() - t, 10)
+
+    def test_mail_is_in_hand_until_its_reader_has_all_of_it(self):
+        """While a slow client reads, no retry pass gives its mail to the session too; and a bus that is killed then leaves it on record."""
+        self.end(self.bus)
+        self.env["ROMP_POSTAL_RETRY"] = "1"
+        self.up()
+        for cut in (False, True):
+            self.awake("asking")
+            for i in range(8):
+                self.send("%d" % i * 700000)
+            ids = self.held("new")
+            s = socket.create_connection(("127.0.0.1", self.port), timeout=20)
+            s.sendall(("GET /drain?id=%s HTTP/1.1\r\nX-Romp-Token: %s\r\n\r\n" % (API, TOKEN)).encode())
+            select.select([s], [], [], 20)
+            self.awake()
+            time.sleep(2.5)                                       # two passes of the retry loop
+            self.assertEqual((self.held("new"), self.record(), self.kernel.handed), ([], ids, {}), "neither unread nor asked about")
+            if cut:
+                self.bus.kill()
+                self.bus.wait(10)
+                s.close()
+                self.up()
+                self.assertTrue(until(lambda: not self.record()), self.logged())
+                self.assertEqual((dict(self.kernel.handed), self.held("new")), (dict.fromkeys(ids, 1), []), "nobody had read it")
+            else:
+                said = b"".join(iter(lambda: s.recv(1 << 20), b""))
+                s.close()
+                self.assertEqual([m["id"] for m in json.loads(said.partition(b"\r\n\r\n")[2])["messages"]], ids)
+                self.assertTrue(until(lambda: not self.record()))
+                self.assertEqual((self.held("new"), self.kernel.handed, self.rows("unexec")), ([], {}, []))
+
+    def test_what_one_program_has_in_doubt_the_other_asks_about(self):
+        """Handed over by exec from Rust to Python, and by a stop from Python to Rust, with a record of every kind."""
+        self.end(self.bus)
+        self.env["ROMP_POSTAL_RETRY"] = "1"
+        log = self.state / "timeline/messages.jsonl"
+
+        def plant(n, box, *rows):
+            mid = "1766600000.%d_%s.testhost" % (n, "%032x" % n)
+            if box:
+                (self.state / "postal/mail" / WEB / box).mkdir(parents=True, exist_ok=True)
+                (self.state / "postal/mail" / WEB / box / mid).write_text("From: api\nFrom-Id: %s\nDate: 2026-03-01T10:00:00+0000\nX-Kind: question\n\nplanted %d\n" % (API, n))
+            with open(log, "a") as f:
+                for ev in ("sent",) + rows:
+                    f.write(json.dumps(dict({"t": 1766600000, "ev": ev, "id": mid}, **({"from": "api", "from_id": API, "to_id": WEB, "body": "planted %d" % n} if ev == "sent" else {}))) + "\n")
+            return mid
+        log.parent.mkdir(parents=True, exist_ok=True)
+        for first, words, n in (("rust", "bus clients", 10), ("python", "clients", 20)):
+            self.say(words)
+            wanted = [plant(n, "new"), plant(n + 1, "cur"), plant(n + 2, "cur", "exec"), plant(n + 3, "new", "exec"), plant(n + 4, "cur", "exec", "unexec")]
+            over = [plant(n + 5, "cur", "exec", "unexec", "bounced"), plant(n + 6, "")]
+            (self.state / "postal/mail-in-doubt").mkdir(parents=True, exist_ok=True)
+            (self.state / "postal/mail-in-doubt" / WEB).write_bytes("".join(i + "\n" for i in wanted + over).encode() + b"\xff\xfe\n../x\n")
+            self.kernel.handed.clear()
+            self.awake()
+            self.kernel.is_mute = True                            # it takes all it is asked to, and says nothing
+            self.up()
+            self.assertEqual(self.serving(), first)
+            self.assertTrue(until(lambda: "/deliver" in [a[1] for a in self.kernel.asked]), self.logged())
+            self.assertNotEqual(self.record(WEB), [])
+            if first == "rust":
+                self.say("clients")
+                self.assertTrue(until(lambda: self.serving() == "python"), self.logged())
+                self.assertIsNone(self.bus.poll())
+            else:
+                self.bus.terminate()
+                self.bus.wait(10)
+                self.say("bus clients")
+                self.up()
+                self.assertEqual(self.serving(), "rust")
+            self.kernel.is_mute = False
+            self.assertTrue(until(lambda: self.record(WEB) == [] and not self.held("new", WEB) and len(self.kernel.handed) == 5, 30), (self.record(WEB), self.logged()[-3000:]))
+            self.assertEqual(self.kernel.handed, dict.fromkeys(wanted, 1), first)
+            sent = {r["id"]: "bounced" if r["bounced"] else "read" if r["exec"] else "pending" for r in self.ask("GET", "/sent?id=" + API)[1]["sent"]}
+            self.assertEqual([sent[i] for i in wanted + over], ["read"] * 5 + ["bounced", "pending"], first)
+            self.assertIn("2 entries of its record are no message ids", self.logged())
+            self.end(self.bus)
+            self.kernel.asked.clear()
 
     def test_every_character_is_mail_and_half_of_one_is_none(self):
         text = "a \U0010fffd\U0010f800\U0010f7ff\U0010ffff b \U0001f642"

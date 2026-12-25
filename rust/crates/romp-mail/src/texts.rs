@@ -1,12 +1,15 @@
 //! The mail service's texts, copied out of postal/postal_service.py. Written by scripts/mail_texts.py: change them there, then run it.
 
 /// The file these are from (handoff::fingerprint): the one whose work this program does.
-pub const FINGERPRINT: &str = "411071 8636d99bde52d510";
+pub const FINGERPRINT: &str = "428322 ae1b1572d147e7a2";
 pub const HOST: &str = "127.0.0.1";
 pub const REPLY_HINT: &str = "To reply (only if you have something substantive to add, not just to acknowledge): romp mail send --kind delegate|coordinate|question <name> \"<text>\" — put the whole point in your first sentence.";
 pub const NOT_RECORDED_TEXT: &str = "the send was not recorded (the message log could not be written), so it was not delivered — nothing is lost; retry";
 pub const WHY_INBOX_UNREADABLE: &str = "inbox file unreadable, moved aside";
+pub const WHY_CUT_AND_GONE: &str = "the session ended while the message was being handed over; it may not have been read";
+pub const WHY_CUT_AND_AFAR: &str = "handing it over to the session's host was cut short and nothing says that it arrived; it may not have been read";
 pub const REFUSAL_WHYS: [&str; 4] = ["not published: ", "not parked:", "outbox record unreadable, moved aside", "inbox file unreadable, moved aside"];
+pub const RECALLED: &str = ".tmp-recalled";
 pub const THREAD_REG_UNREADABLE: &str = "?";
 pub const ISOLATION_SENDER: &str = "isolation: YOUR OWN mailbox is OFF. This session is in postal isolation (its mailbox icon is toggled off on its timeline lane), so it can't send OR receive any mail. This is NOT the recipient's mailbox — the recipient is fine; nothing was sent. To fix, ask the USER to toggle THIS session's mailbox back on in the timeline, then retry. When you relay this, say it's YOUR mailbox that's off, not theirs.";
 pub const UNREADABLE_REG_SENDER: &str = "isolation: YOUR OWN mail is held because this session's record (its entry under the kernel's sdk/ directory) cannot be read, so the bus cannot tell what kind of session this is. Mail to and from it is held until the record is repaired. Nothing was sent, and this is final: do not route around it. Tell the user the session record cannot be read.";
@@ -72,7 +75,7 @@ pub const TEMP_STAYS: &str = "mail publish: %s is out but its temp could not be 
 // _mark_pending
 pub const MARKER_LEFT: &str = "mail-pending marker for %s left as it stands: its inbox cannot be read";
 
-// read_box
+// _read_box
 pub const INBOX_UNLISTED: &str = "inbox of %s cannot be listed (%s: %s)";
 
 // format_inbox
@@ -157,7 +160,7 @@ pub const CLEARED: &str = "(cleared)";
 pub const RECALL_USAGE: &str = "usage: romp mail recall <to> [id]\n";
 pub const RECALL_READ: &str = "; they may already have read it";
 pub const RECALL_KEPT: &str = "[romp mail] not recalled: the message to '%s' (id %s) %s%s";
-pub const RECALLED: &str = "[romp mail] recalled %d message(s) to '%s' before they were read";
+pub const RECALL_DONE: &str = "[romp mail] recalled %d message(s) to '%s' before they were read";
 pub const RECALL_NOTHING: &str = "[romp mail] nothing to recall (already read or delivered, or none queued to '%s')";
 
 // _hook_box
@@ -225,8 +228,12 @@ pub const FILE_UNREADABLE: &str = "%s: %s is unreadable (errno %s: %s) and could
 
 // _mail_unreadable
 pub const INBOX_OF: &str = "inbox %s";
-pub const MAIL_ASIDE: &str = "mail for %s: %s could not be read (errno %s: %s); moved aside to %s; the sender's receipt reads refused";
+pub const MAIL_ASIDE: &str = "%s could not be read (errno %s: %s); moved aside to %s; the sender's receipt reads refused";
 pub const WITH_ERRNO: &str = "%s (errno %s)";
+
+// _tell_moved_aside
+pub const MAIL_FOR: &str = "mail for %s: %s";
+pub const NOTICE_FAILED: &str = "the notice for %s could not be posted: %s";
 
 // _say_inbox_unreadable_once
 pub const INBOX_SKIPPED: &str = "%s; skipped until it can be listed";
@@ -263,6 +270,10 @@ pub const ORPHAN_NOTE: &str = "the bounce note for %s";
 pub const ORPHAN_FAILED: &str = "bounce to %s failed: %s";
 pub const ORPHAN_WHY: &str = "recipient exited; unread mail destroyed by the orphan sweep";
 
+// _tell_cut_and_gone
+pub const MAY_NOT_HAVE_ARRIVED: &str = "↩ MAY NOT HAVE ARRIVED — your message to '%s': %s. Resend or route elsewhere if it matters.\nOriginal: %s";
+pub const CUT_NOTE: &str = "the note for %s";
+
 // _warn_stuck_mail
 pub const STUCK_SITE: &str = "stuck-mail warning";
 pub const STUCK_NOTE: &str = "the warning for %s";
@@ -295,6 +306,7 @@ pub const OVERSIZE_WAITS: &str = "push to %s: message %s is %d bytes, over the %
 
 // _doubt_read
 pub const DOUBT_UNREAD: &str = "mail in doubt for %s: its record cannot be read (%s); asked about once it reads";
+pub const DOUBT_DAMAGED: &str = "mail in doubt for %s: %d entries of its record are no message ids and are passed over";
 
 // _doubt_write
 pub const DOUBT_UNWRITTEN: &str = "mail in doubt for %s: its record could not be written (%s)";
@@ -358,6 +370,12 @@ pub const CLAIM_UNRECORDED: &str = "held claim %s for %s: the marker could not b
 pub const CLAIM_BACK: &str = "held claim %s for %s put back in new/ (cur/ reads again)";
 pub const CLAIMS_UNWRITTEN: &str = "held claims marker for %s could not be rewritten (%s)";
 
+// _retry_pending
+pub const DOUBT_NOT_BACK: &str = "mail in doubt for %s could not be put back: %s";
+
+// _retry_loop
+pub const RETRY_FAILED: &str = "the retry pass failed: %s: %s";
+
 // _reconcile_markers
 pub const RECONCILE_FAILED: &str = "marker reconcile failed: %s";
 
@@ -378,6 +396,7 @@ pub const START_NOTICE: &str = "mail service start: %s (the log names each)";
 
 // serve
 pub const ALREADY_RUNNING: &str = "bus already running on %d (%s)";
+pub const NOT_SORTED: &str = "the mail the last bus had in hand could not be sorted: %s: %s";
 pub const BUS_UP: &str = "bus up on %s (pid %d)";
 
 // peer_update

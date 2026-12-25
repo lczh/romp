@@ -16,8 +16,9 @@ ROOT = Path(__file__).resolve().parent.parent
 SOURCE = ROOT / "postal" / "postal_service.py"
 TARGET = ROOT / "rust" / "crates" / "romp-mail" / "src" / "texts.rs"
 
-CONSTANTS = ("HOST", "REPLY_HINT", "NOT_RECORDED_TEXT", "WHY_INBOX_UNREADABLE", "REFUSAL_WHYS", "THREAD_REG_UNREADABLE", "ISOLATION_SENDER", "UNREADABLE_REG_SENDER",
-             "THREAD_MAIL_OFF_SENDER", "WHY_CARRIED", "WHY_STOPPED_BEFORE_PUBLISH", "TESTS_ROOT_MARK", "OWN_PORT_MARK", "PUSH_SENTINEL", "MCP_INSTRUCTIONS", "USAGE")
+CONSTANTS = ("HOST", "REPLY_HINT", "NOT_RECORDED_TEXT", "WHY_INBOX_UNREADABLE", "WHY_CUT_AND_GONE", "WHY_CUT_AND_AFAR", "REFUSAL_WHYS", "RECALLED", "THREAD_REG_UNREADABLE",
+             "ISOLATION_SENDER", "UNREADABLE_REG_SENDER", "THREAD_MAIL_OFF_SENDER", "WHY_CARRIED", "WHY_STOPPED_BEFORE_PUBLISH", "TESTS_ROOT_MARK", "OWN_PORT_MARK", "PUSH_SENTINEL",
+             "MCP_INSTRUCTIONS", "USAGE")
 
 INLINE = {
     "_self_id_why": {"CODEX_BLANK": "CODEX_THREAD_ID is set but empty"},
@@ -40,7 +41,7 @@ INLINE = {
     "_tl_append": {"LOG_FAILED": "timeline log %s: append failed", "LOG_BACK": "timeline log %s writes again"},
     "_publish_new": {"NO_HARD_LINKS": "mail publish: hard links", "TEMP_STAYS": "mail publish: %s is out"},
     "_mark_pending": {"MARKER_LEFT": "mail-pending marker for"},
-    "read_box": {"INBOX_UNLISTED": "inbox of %s cannot be listed"},
+    "_read_box": {"INBOX_UNLISTED": "inbox of %s cannot be listed"},
     "format_inbox": {"INBOX_HEAD": "\U0001F4EC New message(s)", "INBOX_DATE": " (%s)", "INBOX_PARKED": "  ⏸ parked while", "INBOX_OWN": "  (this is YOUR OWN message",
                      "MARK_ID": "\n<!-- romp-msg-id", "MARK_KIND": "\n<!-- romp-msg-kind", "INBOX_ROW": "\n— from "},
     "_from_disp": {"FROM_NOBODY": "an unidentified session"},
@@ -63,7 +64,7 @@ INLINE = {
     "cli_inbox": {"WHICH_SESSION": "can't tell which session"},
     "cli_working": {"NOT_A_SESSION": "not in a romp session", "WORKING": "[romp mail] working", "CLEARED": "(cleared)"},
     "cli_recall": {"RECALL_USAGE": "usage: romp mail recall", "RECALL_READ": "; they may already", "RECALL_KEPT": "[romp mail] not recalled",
-                   "RECALLED": "[romp mail] recalled", "RECALL_NOTHING": "[romp mail] nothing to recall"},
+                   "RECALL_DONE": "[romp mail] recalled", "RECALL_NOTHING": "[romp mail] nothing to recall"},
     "_hook_box": {"REGISTRY_UNREAD": "the session registry %s"},
     "cli_drain": {"DRAIN_INBOX_FAULT": "Your mail could not be checked", "DRAIN_NO_ANSWER": "drain for %s", "DRAIN_UNREACHED": "The mail service could not be reached"},
     "_mcp_no_identity": {"MCP_IDENTITY_BROKEN": "This session's own identity did not resolve", "MCP_NOT_A_SESSION": "Not inside a romp session."},
@@ -82,7 +83,8 @@ INLINE = {
                         "NOTICE_UNANSWERED": "did not answer"},
     "_say_refused_once": {"REFUSED_KEPT": "%s: %s was refused"},
     "_say_unreadable_once": {"FILE_UNREADABLE": "%s: %s is unreadable"},
-    "_mail_unreadable": {"INBOX_OF": "inbox %s", "MAIL_ASIDE": "mail for %s: %s", "WITH_ERRNO": "%s (errno %s)"},
+    "_mail_unreadable": {"INBOX_OF": "inbox %s", "MAIL_ASIDE": "%s could not be read", "WITH_ERRNO": "%s (errno %s)"},
+    "_tell_moved_aside": {"MAIL_FOR": "mail for %s: %s", "NOTICE_FAILED": "the notice for %s"},
     "_say_inbox_unreadable_once": {"INBOX_SKIPPED": "%s; skipped until"},
     "restore": {"RESTORE_UNREADABLE": "restore of %s for %s: its", "RESTORE_FAILED": "restore of %s for %s: the"},
     "restore_stranded": {"RESTORE_NEEDS": "id and a list of", "RESTORED_STRANDED": "restore for %s: %d message(s) the",
@@ -94,6 +96,7 @@ INLINE = {
     "_push_disabled": {"SENTINELS_UNREAD": "the push sentinels", "SENTINELS_LAST": "the last known", "SENTINELS_NONE": "no answer known"},
     "_sweep_orphans": {"UNDELIVERED": "↩ UNDELIVERED —", "ORPHAN_SITE": "orphan sweep", "ORPHAN_NOTE": "the bounce note", "ORPHAN_FAILED": "bounce to %s failed:",
                        "ORPHAN_WHY": "recipient exited;"},
+    "_tell_cut_and_gone": {"MAY_NOT_HAVE_ARRIVED": "↩ MAY NOT HAVE ARRIVED", "CUT_NOTE": "the note for"},
     "_warn_stuck_mail": {"STUCK_SITE": "stuck-mail warning", "STUCK_NOTE": "the warning for", "STUCK_FAILED": "stuck-warn to %s", "BUS_NAME": "Romp Postal Service"},
     "_stuck_warn_text": {"HELD_UNREADABLE": "↩ HELD — '%s' has", "HELD_THREAD": "↩ HELD — '%s' is", "STILL_UNDELIVERED": "↩ STILL UNDELIVERED"},
     "format_push": {"PUSH_PARKED": " · ⏸ parked (you", "PUSH_HEAD": "## 📬 from %s ·", "PUSH_ID": "<!-- romp-msg-id:", "PUSH_KIND": "<!-- romp-msg-kind:",
@@ -104,7 +107,7 @@ INLINE = {
                          "OVERSIZE_BOUNCED": "push to %s: message %s is %d bytes, over the %d-byte /deliver limit;",
                          "OVERSIZE_HELD": "push to %s: the oversize message %s could not be put back (cur/ unreadable); its claim is held$",
                          "OVERSIZE_WAITS": "push to %s: message %s is %d bytes, over the %d-byte /deliver limit,"},
-    "_doubt_read": {"DOUBT_UNREAD": "mail in doubt for"},
+    "_doubt_read": {"DOUBT_UNREAD": "mail in doubt for %s: its record", "DOUBT_DAMAGED": "mail in doubt for %s: %d entries"},
     "_doubt_write": {"DOUBT_UNWRITTEN": "mail in doubt for"},
     "_ask_about_doubt": {"DOUBT_ANSWERED": "push to %s: %d", "DOUBT_NOT_TAKEN": "; %d not taken,", "DOUBT_HELD": "; %d held for the"},
     "_push": {"NO_KERNEL": "kernel unreachable", "NO_ANSWER": "no answer from", "EARLIER_POST": "an earlier post", "ANSWERED_HTTP": "kernel answered",
@@ -122,13 +125,15 @@ INLINE = {
     "_restart_self": {"SOURCE_CHANGED": "source changed"},
     "_hold_claim": {"CLAIM_UNRECORDED": "held claim %s for"},
     "_retry_held_claims": {"CLAIM_BACK": "held claim %s for", "CLAIMS_UNWRITTEN": "held claims marker"},
+    "_retry_pending": {"DOUBT_NOT_BACK": "mail in doubt for %s could"},
+    "_retry_loop": {"RETRY_FAILED": "the retry pass failed"},
     "_reconcile_markers": {"RECONCILE_FAILED": "marker reconcile"},
     "_rebuild_rows_for_rowless_mail": {"ROWLESS_STAYS": "mail %s for %s stands", "ROWLESS_MENDED": "mail %s for %s stood"},
     "_sweep_unfinished_writes": {"TEMP_UNKNOWN": "unfinished mail %s for %s left", "TEMP_KEPT": "unfinished mail %s for %s could",
                                  "TEMP_OF_PUBLISHED": "unfinished mail %s for %s removed at start;", "TEMP_REMOVED": "unfinished mail %s for %s removed at start%s",
                                  "TEMP_CLOSED": "; its sent row", "START_REMOVED": "%d unfinished mail", "START_STANDING": "%d of them the temp of a message",
                                  "START_RECOVERED": "%d delivered message(s)", "START_NOTICE": "mail service start:"},
-    "serve": {"ALREADY_RUNNING": "bus already running", "BUS_UP": "bus up on %s (pid"},
+    "serve": {"ALREADY_RUNNING": "bus already running", "NOT_SORTED": "the mail the last bus", "BUS_UP": "bus up on %s (pid"},
     "peer_update": {"PEER_NEEDS_TRUST": "host and trust", "PEER_NEEDS_PORT": "host and port required"},
     "self_host": {"HOST_UNSAFE": "self_host: kernel", "HOST_ENV_UNSAFE": "self_host: ROMP_POSTAL_HOST=%r"},
     "readbox_put": {"RECEIPT_UNSAFE": "readbox_put: refusing", "RECEIPT_UNWRITTEN": "readbox_put %s/%s:"},

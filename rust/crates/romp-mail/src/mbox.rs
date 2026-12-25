@@ -116,16 +116,25 @@ pub fn is_empty(dir: &Path) -> Option<bool> {
 
 /// Make mail-pending/<sid> say whether that session has unread mail; to be called after any change to its new/.
 pub fn mark_pending(postal: &Path, sid: &str) {
-    let (dir, marker) = (postal.join("mail-pending"), postal.join("mail-pending").join(sid));
-    match is_empty(&mailbox(postal, sid).join("new")) {
+    let (dir, new) = (postal.join("mail-pending"), mailbox(postal, sid).join("new"));
+    let marker = dir.join(sid);
+    let touch = || {
+        if let Ok(f) = fs::OpenOptions::new().append(true).create(true).open(&marker) {
+            let _ = f.set_modified(std::time::SystemTime::now());
+        }
+    };
+    match is_empty(&new) {
         _ if sid.is_empty() => {}
         None => say(&fill(texts::MARKER_LEFT, &[sid])),
-        Some(true) => drop(fs::remove_file(marker)),
+        Some(true) => {
+            // a send that came in since the look above had its own marker removed just now
+            if fs::remove_file(&marker).is_ok() && is_empty(&new) != Some(true) {
+                touch();
+            }
+        }
         Some(false) => {
             let _ = fs::create_dir_all(&dir);
-            if let Ok(f) = fs::OpenOptions::new().append(true).create(true).open(marker) {
-                let _ = f.set_modified(std::time::SystemTime::now());
-            }
+            touch();
         }
     }
 }
