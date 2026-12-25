@@ -86,7 +86,7 @@ pkill -f "$ROMP_DIR/bin/romp-kernel"  2>/dev/null || true
 # belongs to that session, not to romp's daemons.
 _bus_pats=()
 for _d in "$ROMP_DIR" "$(cd "$ROMP_DIR" && pwd -P)"; do
-    _bus_pats+=("$_d/bin/romp-postal-service serve" "$_d/postal/postal_service.py serve")
+    _bus_pats+=("$_d/bin/romp-postal-service serve" "$_d/postal/postal_service.py serve" "$_d/bin/romp-mail serve")
 done
 _bus_up() { local p; for p in "${_bus_pats[@]}"; do pgrep -f "$p" >/dev/null 2>&1 && return 0; done; return 1; }
 for _p in "${_bus_pats[@]}"; do pkill -f "$_p" 2>/dev/null || true; done

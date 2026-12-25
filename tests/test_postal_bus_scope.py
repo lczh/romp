@@ -515,6 +515,8 @@ class BusScope(unittest.TestCase):
         for name in names + ["postal_service.py"]:
             self.assertIn(name, sb.POSTAL_BUS_SERVE_NAMES, "a name the bus's script runs under")
             self.assertTrue(sb._is_postal_bus_serve("python3 /x/%s serve" % name), name)
+        for cmd in ("/bin/sh /x/bin/romp-mail serve", "/x/rust/target/ext/romp-mail serve", "/x/rust/target/ext/romp-mail /x/bin/romp-postal-service serve"):
+            self.assertTrue(sb._is_postal_bus_serve(cmd), "the Rust bus, at its start and once it runs: " + cmd)
 
     # ── unchanged: everyone else starts the bus in place ────────────────────────────────────────────────────────────
     @unittest.skipUnless(os.path.exists("/proc/self/cgroup"), "no procfs here")

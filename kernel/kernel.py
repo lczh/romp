@@ -11841,9 +11841,9 @@ def _restart_class(path):
     in-process too). postal/ is NEVER imported here — the bus is its own process with its own
     restart verb, and bouncing the kernel for a bus change restarts the WRONG thing. cli/ is
     loaded per `romp` invocation, never by this process — the next run picks it up. .md files
-    are docs wherever they live. Everything else in the four trees is kernel-class: when unsure,
-    the restart is the safe converge."""
-    if path.endswith(".md"):
+    are docs wherever they live. bin/romp-mail starts the mail service's programs, once a call.
+    Everything else in the four trees is kernel-class: when unsure, the restart is the safe converge."""
+    if path.endswith(".md") or path == "bin/romp-mail":
         return "skip"
     if path == "bin/romp-postal-service" or path.startswith("postal/"):
         return "bus"

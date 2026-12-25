@@ -1,0 +1,630 @@
+//! The mailboxes: a message put in, read, claimed, given back, held or in doubt. Every change is one rename or one link, and the row that
+//! records it follows in the order postal_service.py has, so that a stop between any two of them leaves what a start mends.
+use super::{Bus, Stop, There, say};
+use crate::halves::{of_path, plain};
+use crate::ident::is_missing;
+use crate::json::{Look, Value, dumps, object, string};
+use crate::mbox::{Letter, Mail, header_value, is_empty, is_safe_id, mailbox, mark_pending, marker_value};
+use crate::py::{self, fill, first, repr};
+use crate::{sys, texts};
+use std::fs;
+use std::io::{self, ErrorKind, Seek, SeekFrom, Write};
+use std::path::{Path, PathBuf};
+
+pub const LOG: &str = "messages.jsonl";
+
+/// `str(e)` of an OSError about a file.
+pub fn why(e: &io::Error, path: &Path) -> String {
+    py::Fault::os(e, Some(path)).text
+}
+
+fn why_two(e: &io::Error, from: &Path, to: &Path) -> String {
+    format!("{} -> {}", why(e, from), repr(&of_path(to)))
+}
+
+fn fault(path: &Path) -> impl Fn(io::Error) -> Stop + '_ {
+    move |e| Stop::Fault(why(&e, path))
+}
+
+pub fn kind(e: &io::Error) -> &'static str {
+    py::Fault::os(e, None).kind
+}
+
+pub fn errno(e: &io::Error) -> String {
+    e.raw_os_error().map_or_else(|| "None".into(), |n| n.to_string())
+}
+
+/// `e.strerror`.
+fn said(e: &io::Error) -> String {
+    let text = py::errno(e);
+    text.split_once("] ").map_or(text.clone(), |(_, s)| s.into())
+}
+
+/// What stands at a path, None for nothing there; a path that cannot be asked about ends the work, as in pathlib.
+fn look(path: &Path) -> Result<Option<fs::Metadata>, Stop> {
+    match fs::metadata(path) {
+        Ok(m) => Ok(Some(m)),
+        Err(e) if is_missing(&e) || e.raw_os_error().is_none() => Ok(None),
+        Err(e) => Err(fault(path)(e)),
+    }
+}
+
+pub fn is_there(path: &Path) -> Result<bool, Stop> {
+    Ok(look(path)?.is_some())
+}
+
+pub fn is_dir(path: &Path) -> Result<bool, Stop> {
+    Ok(look(path)?.is_some_and(|m| m.is_dir()))
+}
+
+pub fn is_file(path: &Path) -> Result<bool, Stop> {
+    Ok(look(path)?.is_some_and(|m| m.is_file()))
+}
+
+/// The names in a directory as they come. One that is not UTF-8 is not the mail service's, and stays where it is.
+pub fn names(dir: &Path) -> io::Result<Vec<String>> {
+    let mut out = Vec::new();
+    for entry in fs::read_dir(dir)? {
+        out.extend(entry?.file_name().into_string());
+    }
+    Ok(out)
+}
+
+/// `path.mkdir(parents=True, exist_ok=True)`.
+pub fn mkdir(path: &Path) -> Result<(), Stop> {
+    match fs::create_dir(path) {
+        Err(e) if e.kind() == ErrorKind::NotFound => {
+            path.parent().map_or(Ok(()), mkdir)?;
+            fs::create_dir(path).or_else(|e| if path.is_dir() { Ok(()) } else { Err(fault(path)(e)) })
+        }
+        Err(e) if !path.is_dir() => Err(fault(path)(e)),
+        _ => Ok(()),
+    }
+}
+
+/// Write `text` beside `path` and move it there whole.
+pub fn replace(tmp: &Path, path: &Path, text: &str) -> io::Result<()> {
+    fs::write(tmp, text)?;
+    fs::rename(tmp, path)
+}
+
+/// Where a file that must survive lies.
+#[derive(PartialEq, Clone, Copy)]
+pub enum Place {
+    Present,
+    Missing,
+    Unreadable,
+}
+
+/// Only "there is no such file" is Missing: a record behind a door that cannot be opened is not gone.
+pub fn place(path: &Path) -> Place {
+    match fs::metadata(path) {
+        Ok(_) => Place::Present,
+        Err(e) if e.kind() == ErrorKind::NotFound => Place::Missing,
+        Err(_) => Place::Unreadable,
+    }
+}
+
+#[derive(PartialEq, Clone, Copy)]
+pub enum Restored {
+    Back,
+    Missing,
+    /// cur/ cannot be read: neither put back nor sent again.
+    Unknown,
+}
+
+/// One message to deliver here. `from` and `body` are as the request had them.
+#[derive(Clone)]
+pub struct Sending<'a> {
+    pub to: &'a str,
+    pub from: Value,
+    pub from_id: &'a str,
+    pub body: Value,
+    pub kind: &'a str,
+    pub from_host: &'a str,
+    pub park: bool,
+    pub tracked: bool,
+    pub relayed: bool,
+    pub marker: &'a str,
+}
+
+impl<'a> Sending<'a> {
+    pub fn new(to: &'a str, from: &str, from_id: &'a str, body: &str) -> Sending<'a> {
+        Sending { to, from: string(from), from_id, body: string(body), kind: "", from_host: "", park: false, tracked: false, relayed: false, marker: "" }
+    }
+
+    /// A claimed message sent again, for the want of the file.
+    pub fn again(to: &'a str, m: &'a Value) -> Sending<'a> {
+        let is = |name| m.get(name) == Some(&Value::Bool(true));
+        let plain = Sending::new(to, m.text("from"), m.text("from_id"), m.text("body"));
+        Sending { park: is("park"), relayed: is("relayed"), kind: m.text("kind"), from_host: m.text("from_host"), ..plain }
+    }
+}
+
+impl Bus {
+    pub fn mailroot(&self) -> PathBuf {
+        self.postal.join("mail")
+    }
+
+    /// The mailboxes there are.
+    pub fn boxes(&self) -> Result<Vec<String>, Stop> {
+        let root = self.mailroot();
+        if !is_dir(&root)? {
+            return Ok(Vec::new());
+        }
+        let mut out = names(&root).map_err(fault(&root))?;
+        let mut odd = None;
+        out.retain(|n| is_dir(&root.join(n)).unwrap_or_else(|e| {
+            odd.get_or_insert(e);
+            false
+        }));
+        odd.map_or(Ok(out), Err)
+    }
+
+    /// Append a row to the message log: whether it landed, a fault said once until one does again. Told where the end is, the system also
+    /// keeps a write that is not the file's first to the limit a file may grow to.
+    pub fn append<'a>(&self, members: impl IntoIterator<Item = (&'a str, Value)>) -> bool {
+        let row = object(members);
+        let path = self.st.root.join("timeline").join(LOG);
+        let landed = path.parent().map_or(Ok(()), mkdir).map_err(|e| e.text().to_string()).and_then(|()| {
+            let mut f = fs::OpenOptions::new().append(true).create(true).open(&path).map_err(|e| why(&e, &path))?;
+            f.seek(SeekFrom::End(0)).and_then(|_| f.write_all((dumps(&row) + "\n").as_bytes())).map_err(|e| py::errno(&e))
+        });
+        let was_failing = std::mem::replace(&mut self.memory().log_fails, landed.is_err());
+        match &landed {
+            Ok(()) if was_failing => say(&fill(texts::LOG_BACK, &[LOG])),
+            Err(why) if !was_failing => say(&fill(texts::LOG_FAILED, &[LOG, why])),
+            _ => {}
+        }
+        landed.is_ok()
+    }
+
+    /// The row of something that happens now.
+    pub fn row<const N: usize>(&self, event: &str, members: [(&str, Value); N]) -> bool {
+        self.append([("t", Value::Int(self.clock.seconds())), ("ev", string(event))].into_iter().chain(members))
+    }
+
+    pub fn mark(&self, sid: &str) {
+        mark_pending(&self.postal, sid);
+    }
+
+    /// Say once that `what` was refused at `site`, until it goes through there again.
+    pub fn say_refused(&self, site: &str, what: &str, why: &str) {
+        if self.memory().refused.insert(site.into()) {
+            say(&fill(texts::REFUSED_KEPT, &[site, what, why]));
+        }
+    }
+
+    pub fn is_over(&self, site: &str) {
+        self.memory().refused.remove(site);
+    }
+
+    fn new_id(&self) -> Result<String, Stop> {
+        let random = sys::random::<16>().map_err(fault(Path::new("/dev/urandom")))?;
+        Ok(format!("{}.{}_{}.{}", self.clock.seconds(), std::process::id(), sys::hex(&random), self.host()))
+    }
+
+    /// This moment as the Date header has it.
+    fn date(&self) -> String {
+        let Some(t) = sys::local(self.clock.seconds()) else { return String::new() };
+        let (sign, off) = (if t.offset < 0 { '-' } else { '+' }, t.offset.abs());
+        let seconds = if off % 60 != 0 { format!("{:02}", off % 60) } else { String::new() };
+        format!("{:04}-{:02}-{:02}T{:02}:{:02}:{:02}{sign}{:02}{:02}{seconds}", t.year, t.month, t.day, t.hour, t.minute, t.second, off / 3600, off / 60 % 60)
+    }
+
+    /// Write a message into a box, unread, under a new id, which is returned; its row follows. Refused: nothing was delivered and nothing
+    /// is recorded, and the sender may try again.
+    pub fn deliver(&self, s: &Sending) -> Result<String, Stop> {
+        let relayed = s.relayed && s.kind == "question";
+        let marker = if relayed { marker_value(s.marker) } else { String::new() };
+        let mb = mailbox(&self.postal, s.to);
+        if !is_safe_id(s.to) {
+            return Err(Stop::Fault("unsafe session id".into()));
+        }
+        for d in ["tmp", "new", "cur"] {
+            mkdir(&mb.join(d))?;
+        }
+        let id = self.new_id()?;
+        let from = if s.from == Value::Null { String::new() } else { s.from.str() };
+        let given = if s.from.truthy() { from.as_str() } else { "" };
+        let headers = [("from", from.as_str(), given), ("from_host", s.from_host, s.from_host), ("from_id", s.from_id, s.from_id), ("kind", s.kind, s.kind)];
+        let broke: Vec<&str> = headers.into_iter().filter(|(_, v, given)| header_value(v) != *given).map(|(n, ..)| n).collect();
+        if !broke.is_empty() {
+            say(&fill(texts::HEADER_BREAKS, &[s.to, &broke.join(", ")]));
+        }
+        let Value::Str(body) = &s.body else { return Err(Stop::Fault("can only concatenate str (not another type) to str".into())) };
+        let date = self.date();
+        let letter = Letter { from: &from, from_id: s.from_id, date: &date, park: s.park, kind: s.kind, from_host: s.from_host, relayed, relay_marker: &marker, body,
+                              ..Letter::default() };
+        let (text, tmp, dst) = (letter.text(), mb.join("tmp").join(&id), mb.join("new").join(&id));
+        // what is written of it stays, as Python leaves it: a start removes it and says so
+        let mut file = fs::File::create(&tmp).map_err(fault(&tmp))?;
+        let text = plain(&text)
+            .map_err(|(at, half)| Stop::Fault(format!("'utf-8' codec can't encode character '\\u{half:04x}' in position {at}: surrogates not allowed")))?;
+        file.write_all(text.as_bytes()).map_err(|e| Stop::Fault(py::errno(&e)))?;
+        drop(file);
+        let mut row = vec![("t", Value::Int(self.clock.seconds())), ("ev", string("sent")), ("id", string(&id)), ("from", s.from.clone()), ("from_id", string(s.from_id)),
+                           ("to_id", string(s.to)), ("body", s.body.clone())];
+        row.extend(s.park.then_some(("park", Value::Bool(true))));
+        row.extend((!s.kind.is_empty()).then(|| ("kind", string(s.kind))));
+        row.extend(relayed.then_some(("relayed", Value::Bool(true))));
+        row.extend((!marker.is_empty()).then(|| ("relayMarker", string(&marker))));
+        row.extend(s.tracked.then_some(("tracked", Value::Bool(true))));
+        row.push(("from_host", string(s.from_host)));
+        let site = format!("deliver:{}", s.to);
+        if let Err(why) = self.publish(&tmp, &dst) {
+            let _ = fs::remove_file(&tmp);
+            let text = fill(texts::NOT_PUBLISHED, &[s.to, &id, &why]);
+            if self.memory().refused.insert(site) {
+                self.notice(&(text + texts::SENDER_HOLDS));
+            } else {
+                say(&text);
+            }
+            return Err(Stop::Refused(fill(texts::NOT_PLACED, &[&why])));
+        }
+        self.is_over(&site);
+        if !self.append(row) {
+            // the message without its row: taken back, unless somebody has it already
+            let taken = fs::remove_file(&dst);
+            let stands = match &taken {
+                Ok(()) => None,
+                Err(e) if e.kind() == ErrorKind::NotFound => Some(fill(texts::READ_BEFORE_ROW, &[s.to, &id])),
+                Err(e) => Some(fill(texts::STANDS_ROWLESS, &[s.to, &id, &why(e, &dst)])),
+            };
+            if let Some(text) = &stands {
+                self.notice(text);
+            }
+            self.mark(s.to);
+            return if stands.is_some() { Ok(id) } else { Err(Stop::Refused(texts::NOT_RECORDED_TEXT.into())) };
+        }
+        self.mark(s.to);
+        Ok(id)
+    }
+
+    /// Give a finished file its name in new/, never over a message that stands there: by a hard link, or where there are none by a look
+    /// and a rename. Otherwise why not.
+    fn publish(&self, tmp: &Path, to: &Path) -> Result<(), String> {
+        let stands = || Err(texts::ALREADY_STANDS.to_string());
+        match fs::hard_link(tmp, to) {
+            Ok(()) => {
+                if let Err(e) = fs::remove_file(tmp) {
+                    say(&fill(texts::TEMP_STAYS, &[&to.file_name().unwrap_or_default().to_string_lossy(), &why(&e, tmp)]));
+                }
+                Ok(())
+            }
+            Err(e) if e.kind() == ErrorKind::AlreadyExists => stands(),
+            Err(e) => {
+                if !std::mem::replace(&mut self.memory().no_links, true) {
+                    say(&fill(texts::NO_HARD_LINKS, &[&why_two(&e, tmp, to)]));
+                }
+                match look(to) {
+                    Ok(None) => fs::rename(tmp, to).map_err(|e| why_two(&e, tmp, to)),
+                    Ok(Some(_)) => stands(),
+                    Err(e) => Err(e.text().into()),
+                }
+            }
+        }
+    }
+
+    /// Move a message nobody can read out of the inbox, into the box beside it, and tell its sender.
+    fn set_aside(&self, path: &Path, sid: &str, e: &io::Error) -> Result<(), Stop> {
+        let name = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
+        let mb = mailbox(&self.postal, sid);
+        let (days, second) = (self.clock.seconds().div_euclid(86400), self.clock.seconds().rem_euclid(86400));
+        let (y, m, d) = super::wire::civil(days);
+        let stem = format!("{name}.corrupt-{y:04}{m:02}{d:02}T{:02}{:02}{:02}Z", second / 3600, second / 60 % 60, second % 60);
+        let (mut aside, mut n) = (stem.clone(), 0);
+        while look(&mb.join(&aside))?.is_some() {
+            n += 1;
+            aside = format!("{stem}-{n}");
+        }
+        match fs::rename(path, mb.join(&aside)) {
+            Err(gone) if gone.kind() == ErrorKind::NotFound => return Ok(()),
+            Err(_) => {
+                if self.memory().unreadable.insert((path.into(), e.raw_os_error())) {
+                    say(&fill(texts::FILE_UNREADABLE, &[&fill(texts::INBOX_OF, &[sid]), &name, &errno(e), &said(e)]));
+                }
+                return Ok(());
+            }
+            Ok(()) => {}
+        }
+        let who = self.name_for(sid, None)?;
+        self.notice(&fill(texts::MAIL_ASIDE, &[&who, &name, &errno(e), &said(e), &aside]));
+        let why = fill(texts::WITH_ERRNO, &[texts::WHY_INBOX_UNREADABLE, &errno(e)]);
+        self.row("bounced", [("id", string(&name)), ("to_id", string(sid)), ("why", string(&why))]);
+        self.mark(sid);
+        Ok(())
+    }
+
+    /// A message of new/ read: None when it is gone, or was unreadable and is set aside.
+    pub fn open_mail(&self, path: &Path, sid: &str) -> Result<Option<Mail>, Stop> {
+        match Mail::read(path) {
+            Ok(m) => Ok(Some(m)),
+            Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
+            Err(e) => self.set_aside(path, sid, &e).map(|()| None),
+        }
+    }
+
+    pub fn unlisted(sid: &str, e: &io::Error, dir: &Path) -> String {
+        fill(texts::INBOX_UNLISTED, &[sid, kind(e), first(&why(e, dir), 120)])
+    }
+
+    pub fn say_unlisted(&self, sid: &str, why: &str) {
+        if self.memory().unlisted.insert(sid.into()) {
+            say(&fill(texts::INBOX_SKIPPED, &[why]));
+        }
+    }
+
+    /// The unread mail of a session, oldest first. `claim`: each message is claimed as it is read, while whoever asked is there to have it;
+    /// once he is not, what was claimed for him goes back.
+    pub fn read_box(&self, sid: &str, claim: Option<There>) -> Result<Vec<Value>, Stop> {
+        let mb = mailbox(&self.postal, sid);
+        let new = mb.join("new");
+        if !is_safe_id(sid) || !self.why_off(sid).is_empty() || !is_dir(&new)? {
+            return Ok(Vec::new());
+        }
+        if claim.is_some() {
+            mkdir(&mb.join("cur"))?;
+        }
+        let mut waiting = names(&new).map_err(|e| Stop::Unlisted(Bus::unlisted(sid, &e, &new)))?;
+        waiting.sort();
+        self.memory().unlisted.remove(sid);
+        let mut out = Vec::new();
+        for id in waiting {
+            let path = new.join(&id);
+            if !is_file(&path)? {
+                continue;
+            }
+            let Some(mail) = self.open_mail(&path, sid)? else { continue };
+            if let Some(there) = claim {
+                if !there() {
+                    self.give_back(sid, &out);
+                    return Err(Stop::Gone);
+                }
+                let to = mb.join("cur").join(&id);
+                match fs::rename(&path, &to) {
+                    Ok(()) => {}
+                    // recalled, or claimed by another reader: not this one's to hand over
+                    Err(e) if e.kind() == ErrorKind::NotFound => continue,
+                    Err(e) => return Err(Stop::Fault(why_two(&e, &path, &to))),
+                }
+                self.row("exec", [("id", string(&id))]);
+                self.queue_receipt(&mail, false, &id);
+            }
+            out.push(mail.entry(&id));
+        }
+        if claim.is_some() {
+            self.mark(sid);
+        }
+        Ok(out)
+    }
+
+    /// Claimed mail that nobody was shown: unread again. What is no longer in cur/ is somebody else's by now.
+    pub fn give_back(&self, sid: &str, mail: &[Value]) {
+        for id in mail.iter().map(|m| m.text("id")) {
+            if self.restore(sid, id) == Restored::Unknown {
+                self.hold_claim(sid, id);
+            }
+        }
+    }
+
+    /// Put a claimed message back in new/ under its own id.
+    pub fn restore(&self, sid: &str, id: &str) -> Restored {
+        if !is_safe_id(sid) || !is_safe_id(id) {
+            return Restored::Missing;
+        }
+        let mb = mailbox(&self.postal, sid);
+        let (from, to) = (mb.join("cur").join(id), mb.join("new").join(id));
+        match place(&from) {
+            Place::Present => {}
+            Place::Missing => return Restored::Missing,
+            Place::Unreadable => {
+                say(&fill(texts::RESTORE_UNREADABLE, &[id, sid]));
+                return Restored::Unknown;
+            }
+        }
+        let mail = Mail::read(&from).unwrap_or_else(|_| Mail::parse(""));
+        match fs::create_dir_all(mb.join("new")).and_then(|()| fs::rename(&from, &to)) {
+            Err(e) if e.kind() == ErrorKind::NotFound => return Restored::Missing,
+            Err(e) => {
+                say(&fill(texts::RESTORE_FAILED, &[id, sid, kind(&e)]));
+                return Restored::Unknown;
+            }
+            Ok(()) => {}
+        }
+        self.row("unexec", [("id", string(id))]);
+        self.queue_receipt(&mail, true, "");
+        self.mark(sid);
+        Restored::Back
+    }
+
+    /// Mail that came from another machine's bus is owed a read receipt, which that bus is told by the cross-host half: the receipt is
+    /// written where that half looks for it, and a readbox with something in it makes this bus hand over (Bus::reason_to_go).
+    fn queue_receipt(&self, mail: &Mail, unread: bool, delivered_as: &str) {
+        let field = |name| mail.get(name).unwrap_or("");
+        let (id, via, origin) = (field("x-peer-mid"), field("x-peer-via"), field("x-from-host"));
+        if id.is_empty() || via.is_empty() {
+            return;
+        }
+        let mut receipt = vec![("mid".to_string(), string(id)), ("t".into(), Value::Int(self.clock.seconds()))];
+        if !delivered_as.is_empty() {
+            receipt.push(("dmid".into(), string(delivered_as)));
+        }
+        if unread {
+            receipt.push(("unread".into(), Value::Bool(true)));
+        }
+        if !origin.is_empty() && origin != via {
+            receipt.push(("origin".into(), string(origin)));
+        }
+        if !is_safe_id(via) || !is_safe_id(id) {
+            return say(&fill(texts::RECEIPT_UNSAFE, &[&repr(via), &repr(id)]));
+        }
+        let path = self.postal.join("readbox").join(via).join(format!("{id}.json"));
+        if let Err(why) = self.put_whole(&path, &Value::Object(receipt)) {
+            say(&fill(texts::RECEIPT_UNWRITTEN, &[via, id, &why]));
+        }
+    }
+
+    /// A record written beside its place, to the disk, and then moved there (_atomic_json_put). Otherwise why not.
+    pub fn put_whole(&self, path: &Path, v: &Value) -> Result<(), String> {
+        let dir = path.parent().unwrap_or(Path::new("/"));
+        mkdir(dir).map_err(|e| e.text().to_string())?;
+        let name = path.file_name().unwrap_or_default().to_string_lossy();
+        let tmp = dir.join(format!("{name}.tmp-{}-{}", std::process::id(), sys::hex(&sys::random::<4>().unwrap_or_default())));
+        let written = fs::File::create(&tmp).map_err(|e| why(&e, &tmp)).and_then(|mut f| {
+            f.write_all(dumps(v).as_bytes()).and_then(|()| f.sync_all()).map_err(|e| py::errno(&e))?;
+            fs::rename(&tmp, path).map_err(|e| why_two(&e, &tmp, path))
+        });
+        if written.is_err() {
+            let _ = fs::remove_file(&tmp);
+        } else {
+            let _ = fs::File::open(dir).and_then(|d| d.sync_all());
+        }
+        written
+    }
+
+    // ---- claims nobody can answer for yet: held, and in doubt
+
+    /// Note that a claimed message is to go back to new/ once cur/ can be read.
+    pub fn hold_claim(&self, sid: &str, id: &str) {
+        if !is_safe_id(sid) || !is_safe_id(id) {
+            return;
+        }
+        let dir = self.postal.join("mail-held");
+        let note = dir.join(sid);
+        let noted = mkdir(&dir).and_then(|()| look(&note)).and_then(|there| {
+            let have = if there.is_some() { py::read_text_anyhow(&note).map_err(fault(&note))? } else { String::new() };
+            if !have.split_whitespace().any(|m| m == id) {
+                let mut f = fs::OpenOptions::new().append(true).create(true).open(&note).map_err(fault(&note))?;
+                f.write_all(format!("{id}\n").as_bytes()).map_err(|e| Stop::Fault(py::errno(&e)))?;
+            }
+            Ok(())
+        });
+        if let Err(e) = noted {
+            say(&fill(texts::CLAIM_UNRECORDED, &[id, sid, e.text()]));
+        }
+        self.row("unexec", [("id", string(id))]);
+    }
+
+    pub fn retry_held(&self) {
+        let dir = self.postal.join("mail-held");
+        let Ok(notes) = names(&dir) else { return };
+        for sid in notes.into_iter().filter(|n| dir.join(n).is_file()) {
+            let note = dir.join(&sid);
+            let Ok(text) = py::read_text_anyhow(&note) else { continue };
+            let ids: Vec<&str> = text.split_whitespace().filter(|m| is_safe_id(m)).collect();
+            let mut keep = String::new();
+            let mut kept = 0;
+            for id in &ids {
+                match self.restore(&sid, id) {
+                    Restored::Unknown => {
+                        keep += &format!("{id}\n");
+                        kept += 1;
+                    }
+                    Restored::Back => say(&fill(texts::CLAIM_BACK, &[id, &sid])),
+                    Restored::Missing => {}
+                }
+            }
+            if let Err(e) = if kept > 0 { fs::write(&note, &keep) } else { fs::remove_file(&note) } {
+                say(&fill(texts::CLAIMS_UNWRITTEN, &[&sid, &why(&e, &note)]));
+            }
+            if kept != ids.len() {
+                self.mark(&sid);
+            }
+        }
+    }
+
+    /// The claimed messages of `sid` whose /deliver got no answer. None when their record cannot be read.
+    pub fn doubt_read(&self, sid: &str) -> Option<Vec<String>> {
+        let text = match py::read_text_anyhow(&self.postal.join("mail-in-doubt").join(sid)) {
+            Ok(text) => text,
+            Err(e) if e.kind() == ErrorKind::NotFound => String::new(),
+            Err(e) => {
+                if self.memory().doubt_unread.insert(sid.into()) {
+                    say(&fill(texts::DOUBT_UNREAD, &[sid, kind(&e)]));
+                }
+                return None;
+            }
+        };
+        self.memory().doubt_unread.remove(sid);
+        let mut out: Vec<String> = Vec::new();
+        for id in text.split_whitespace().filter(|m| is_safe_id(m)) {
+            if !out.iter().any(|o| o == id) {
+                out.push(id.into());
+            }
+        }
+        Some(out)
+    }
+
+    fn doubt_write(&self, sid: &str, ids: &[String]) -> bool {
+        let dir = self.postal.join("mail-in-doubt");
+        let done = if ids.is_empty() {
+            fs::remove_file(dir.join(sid)).or_else(|e| if e.kind() == ErrorKind::NotFound { Ok(()) } else { Err(e) })
+        } else {
+            let text: String = ids.iter().map(|m| format!("{m}\n")).collect();
+            fs::create_dir_all(&dir).and_then(|()| replace(&dir.join(format!(".{sid}.tmp")), &dir.join(sid), &text))
+        };
+        if let Err(e) = &done {
+            say(&fill(texts::DOUBT_UNWRITTEN, &[sid, kind(e)]));
+        }
+        done.is_ok()
+    }
+
+    /// Whether the record now names them all.
+    pub fn doubt_add(&self, sid: &str, ids: &[String]) -> bool {
+        if ids.is_empty() || !ids.iter().all(|m| is_safe_id(m)) {
+            return false;
+        }
+        let _lock = self.lock();
+        let Some(mut have) = self.doubt_read(sid) else { return false };
+        for id in ids {
+            if !have.contains(id) {
+                have.push(id.clone());
+            }
+        }
+        self.doubt_write(sid, &have)
+    }
+
+    pub fn doubt_forget(&self, sid: &str, ids: &[String]) {
+        let _lock = self.lock();
+        let Some(have) = self.doubt_read(sid) else { return };
+        let left: Vec<String> = have.iter().filter(|m| !ids.contains(m)).cloned().collect();
+        if left.len() < have.len() {
+            self.doubt_write(sid, &left);
+        }
+    }
+
+    pub fn doubt_sids(&self) -> Vec<String> {
+        let dir = self.postal.join("mail-in-doubt");
+        names(&dir).unwrap_or_default().into_iter().filter(|n| is_safe_id(n) && dir.join(n).is_file()).collect()
+    }
+
+    /// One claimed message as a reader gets it.
+    pub fn claimed(&self, sid: &str, id: &str) -> (Place, Option<Value>) {
+        match Mail::read(&mailbox(&self.postal, sid).join("cur").join(id)) {
+            Ok(mail) => (Place::Present, Some(mail.entry(id))),
+            Err(e) if e.kind() == ErrorKind::NotFound => (Place::Missing, None),
+            Err(_) => (Place::Unreadable, None),
+        }
+    }
+
+    /// Claimed mail that did not land goes back to new/: how many could not be answered for and are held.
+    pub fn put_back(&self, sid: &str, mail: &[Value]) -> Result<usize, Stop> {
+        let mut unknown = 0;
+        for m in mail {
+            match self.restore(sid, m.text("id")) {
+                Restored::Back => {}
+                Restored::Missing => drop(self.deliver(&Sending::again(sid, m))?),
+                Restored::Unknown => {
+                    self.hold_claim(sid, m.text("id"));
+                    unknown += 1;
+                }
+            }
+        }
+        Ok(unknown)
+    }
+
+    pub fn is_box_empty(&self, sid: &str) -> Option<bool> {
+        is_empty(&mailbox(&self.postal, sid).join("new"))
+    }
+}

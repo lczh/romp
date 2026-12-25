@@ -5821,6 +5821,22 @@ def _bus_scope_pending(logf, launcher, unit):
                    % (launcher.pid, unit))
 
 
+def _rust_serve():
+    """The command line and the environment that start the bus in Rust (rust/crates/romp-mail), or None: the setting (STATE/rust-mail, a file
+    of words) does not name `bus`, or that program is not built here. It leaves to this file what it does not do, by becoming this file's
+    `serve`, for which it needs to know the interpreter. This file's own `serve` never becomes that program, so the two cannot go round."""
+    try:
+        if "bus" not in (STATE.parent / "rust-mail").read_text().split():
+            return None
+    except (OSError, ValueError):
+        return None
+    root = Path(__file__).resolve().parent.parent
+    launcher = root / "bin" / "romp-mail"
+    if not all(os.access(p, os.X_OK) for p in (launcher, root / "rust" / "target" / "ext" / "romp-mail")):
+        return None
+    return [str(launcher), "serve"], dict(os.environ, ROMP_MAIL_PYTHON=sys.executable)
+
+
 def ensure():
     """Make sure the bus is reachable. On a designated client-only host (remote),
     rely on the ssh tunnel rather than starting a local bus."""
@@ -5837,11 +5853,29 @@ def ensure():
     serve_argv = [sys.executable, os.path.abspath(__file__), "serve"]
     inside = _bus_scope_caller()  # 2026-09-22: started from inside a session, the bus gets a scope of its own (above)
     unit = capture = launcher = None
+    rust = None if inside else _rust_serve()   # (in a scope of its own, on Linux, the bus is this file's)
     try:
         _bus_launch_sweep(logf)       # an earlier launch's words land before this one's, whoever starts it (2026-09-23)
         if inside:
             unit = _bus_scope_unit()
             capture = _bus_launch_capture(unit)
+        if rust:
+            try:
+                launcher = subprocess.Popen(rust[0], env=rust[1], stdout=logf, stderr=logf, stdin=subprocess.DEVNULL, start_new_session=True)
+            except OSError as e:
+                launcher = None
+                _bus_scope_say(logf, "[postal] the Rust bus could not be started (%s); starting this one\n" % e)
+            for _ in range(80):       # ~8s, or until that process ends: it has become this file's serve, or a bus that answers, or nothing. (Twice
+                #                       the time below: leaving a start to this file, it may have waited on a slow kernel first, as this will.)
+                if ping():
+                    return True
+                if launcher is None or launcher.poll() is not None:
+                    break
+                time.sleep(0.1)
+            else:
+                return ping()         # still at its start (a kernel slow to answer it): never a second bus beside it
+            if launcher is not None:
+                _bus_scope_say(logf, "[postal] the Rust bus ended (%s) before it answered; starting this one\n" % launcher.returncode)
         launcher = subprocess.Popen(_bus_scope_argv(serve_argv, unit) if inside else serve_argv, stdout=logf,
                                     stderr=capture[1] if capture else logf, stdin=subprocess.DEVNULL,
                                     start_new_session=True)
@@ -6159,6 +6193,26 @@ def _mcp_call(name, args):
 
 MCP_REST_AFTER_S = 60.0      # an MCP server nobody has asked anything for this long rests (_mcp_rest)
 _LOCAL_ENV = "ROMP_POSTAL_LOCAL"   # set across a rest: this session was already confirmed local to its bus
+_RUST_ENV = "ROMP_POSTAL_MCP_ASKED"   # this session was once given to the Rust server; it is here again, so it stays
+
+def _rust_mcp():
+    """The Rust program (rust/crates/romp-mail) that serves a session in 3 MB and needs no rest, or None: the setting (STATE/rust-mail, a
+    file of words) does not name `mcp`, it is not built, it was made from another state of this file, or it had this session and gave
+    it back. That program would leave the work here in each of these cases, and the two must not go round once a minute."""
+    try:
+        if _RUST_ENV in os.environ or "mcp" not in (STATE.parent / "rust-mail").read_text().split():
+            return None
+        here = Path(__file__).resolve()
+        rust = here.parent.parent / "rust" / "target" / "ext" / "romp-mail"
+        said = subprocess.run([str(rust), "--fingerprint"], stdin=subprocess.DEVNULL, capture_output=True, timeout=5)
+        source, h = here.read_bytes(), 0xCBF29CE484222325
+        if said.returncode or said.stdout.split()[:1] != [str(len(source)).encode()]:
+            return None
+        for b in source:                         # FNV-1a, as scripts/mail_texts.py has it: 40 ms, once in a session's life
+            h = (h ^ b) * 0x100000001B3 & 0xFFFFFFFFFFFFFFFF
+        return str(rust) if said.stdout.split()[1:] == [b"%016x" % h] else None
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return None
 
 def _mcp_rest():
     """Become the small Rust program that waits for the next request (romp-host --rest, 1.4 MB where this process holds
@@ -6166,13 +6220,23 @@ def _mcp_rest():
     throughout. A request after a rest waits for one Python start more, about a tenth of a second.
 
     Only under STATE/rust-host (docs/reference.md), with the program built, and once this session's presence needs no
-    more beats (_LOCAL_CONFIRMED): the resting program sends none. Returns when it could not; the caller then stays."""
+    more beats (_LOCAL_CONFIRMED): the resting program sends none. Returns when it could not; the caller then stays.
+
+    Where the Rust mail server is to serve (_rust_mcp), this becomes that one instead, for good: so a session that was
+    started before the setting, or before that program was there, moves over at its next quiet minute."""
+    if not _LOCAL_CONFIRMED[0]:
+        return
+    server = _rust_mcp()
+    if server:
+        try:
+            sys.stdout.flush()
+            os.execve(server, [server, "mcp"], dict(os.environ, **{_LOCAL_ENV: "1", _RUST_ENV: "1", "ROMP_MAIL_PYTHON": sys.executable}))
+        except (OSError, ValueError) as e:
+            _log("mcp: not handed to %s (%s)" % (server, type(e).__name__))
     try:
         if (STATE.parent / "rust-host").read_text().strip().lower() not in ("on", "1", "true", "yes"):
             return
     except (OSError, ValueError):
-        return
-    if not _LOCAL_CONFIRMED[0]:
         return
     rust = os.environ.get("ROMP_HOST_BIN") or str(Path(__file__).resolve().parent.parent / "rust" / "target" / "ext" / "romp-host")
     try:

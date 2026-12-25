@@ -54,7 +54,7 @@ while [[ -L "$src" ]]; do
         *)  src="$(cd "$(dirname "$src")" && pwd)/$tgt" ;;
     esac
 done
-postal="$(cd "$(dirname "$src")/../bin" 2>/dev/null && pwd)/romp-postal-service"
+postal="$(cd "$(dirname "$src")/../bin" 2>/dev/null && pwd)/romp-mail"
 [[ -x "$postal" ]] || exit 0
 
 "$postal" ensure >/dev/null 2>&1

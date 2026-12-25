@@ -85,6 +85,13 @@ name = "romp-json"
 version = "0.0.0"
 
 [[package]]
+name = "romp-mail"
+version = "0.0.0"
+dependencies = [
+ "romp-json",
+]
+
+[[package]]
 name = "romp-read"
 version = "0.0.0"
 dependencies = [

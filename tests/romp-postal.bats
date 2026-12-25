@@ -4,11 +4,13 @@
 # CLI client ops, the loop guard, the stdio MCP server, and autostop. The kernel's
 # session listing is a fixture file (ROMP_SESSIONS_FILE), so no real sessions are needed.
 
-POSTAL="$(cd "$(dirname "$BATS_TEST_FILENAME")/../bin" && pwd)/romp-postal-service"
+SERVICE="$(cd "$(dirname "$BATS_TEST_FILENAME")/../bin" && pwd)/romp-postal-service"
+POSTAL="$SERVICE"
 
 setup() {
     TEST_DIR="$(mktemp -d)"
     export XDG_STATE_HOME="$TEST_DIR/state"
+    if [ -n "${ROMP_MAIL_RUST:-}" ]; then on_rust; fi
     # Port base BELOW the ephemeral floor (Linux default range is 32768-60999): the old 47200+N
     # sat inside it, so on a loaded runner any outgoing connection could transiently hold the
     # exact port as its SOURCE port — the bus's bind failed, the process died, and with stderr
@@ -51,6 +53,28 @@ setup() {
     fi
 }
 
+# ROMP_MAIL_RUST=1 (tests/romp-mail-rust.bats): the same tests through bin/romp-mail with the commands turned on for Rust, in a
+# checkout whose Python program notes each start in $LEFT.
+on_rust() {
+    local repo="${SERVICE%/bin/*}" co="$TEST_DIR/checkout"
+    mkdir -p "$XDG_STATE_HOME/romp" "$co/bin" "$co/postal" "$co/rust/target/ext"
+    echo clients > "$XDG_STATE_HOME/romp/rust-mail"
+    cp "$repo/bin/romp-mail" "$co/bin/"
+    cp "$repo/rust/target/ext/romp-mail" "$co/rust/target/ext/"
+    ln -s "$repo/postal/postal_service.py" "$co/postal/"
+    LEFT="$TEST_DIR/left"; : > "$LEFT"
+    printf '#!/bin/sh\necho "$1 ${ROMP_POSTAL_PEERS:-}" >> "%s"\nexec "%s" "$@"\n' "$LEFT" "$SERVICE" > "$co/bin/romp-postal-service"
+    chmod +x "$co/bin/romp-postal-service"
+    POSTAL="$co/bin/romp-mail"
+}
+
+# With a bus up, Rust serves every command but these, and anything in the scheme before peer mode (ROMP_POSTAL_PEERS=0).
+served_by_rust() {
+    local left; left="$(grep -vxE '(serve|mcp|sweep|retry|remote) |[a-z]+ 0' "$LEFT")" || return 0
+    echo "# left to Python: $left" >&2
+    return 1
+}
+
 # Spawn the bus on $1, retrying on up to $2 candidate ports (each stepped +500, clear of every
 # per-test number). A dead bus process moves to the next candidate — a transient source-port
 # collision is survivable, and each attempt's stderr lands in $TEST_DIR/bus.log for the failure
@@ -81,8 +105,11 @@ postal_spawn_bus() {
 }
 
 teardown() {
+    local rc=0
     kill "$BUS_PID" 2>/dev/null
+    if [ -n "${ROMP_MAIL_RUST:-}" ]; then served_by_rust || rc=1; fi
     rm -rf "$TEST_DIR"
+    return $rc
 }
 
 mb() { echo "$XDG_STATE_HOME/romp/postal/mail/$1"; }
@@ -276,7 +303,7 @@ PY
 @test "tool descriptions use only the DELEGATE/COORDINATE/QUESTION vocabulary (no stale ASK:/FYI:/HANDOFF:)" {
     # f537fd1 unified the lead-word vocabulary, but missed the revive_session examples; this guards
     # against any old caps-colon lead word creeping back into the MCP tool descriptions / norms.
-    run grep -nE "\b(ASK|FYI|HANDOFF):" "$POSTAL"
+    run grep -nE "\b(ASK|FYI|HANDOFF):" "$SERVICE"
     [ "$status" -ne 0 ]   # grep finds nothing → non-zero → pass
 }
 

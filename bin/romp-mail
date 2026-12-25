@@ -1,0 +1,14 @@
+#!/bin/sh
+# romp-mail: the mail service's commands, as bin/romp-postal-service takes them. Runs that program, or the Rust one
+# (rust/crates/romp-mail) where scripts/build-rust-ext.sh has built it and there is a setting, STATE/rust-mail: a file of words
+# (clients, mcp, bus). The Rust one reads it and becomes the Python one for whatever it does not turn on. The file is asked for
+# here as well, so that without it nothing depends on a program that may not run on this machine.
+me="${BASH_SOURCE:-$0}"     # bin/romp reads this file into its own shell, and has another $0
+case "$me" in
+    /*) here="${me%/*}" ;;
+    */*) here="$PWD/${me%/*}" ;;
+    *) here="$PWD" ;;
+esac
+rust="$here/../rust/target/ext/romp-mail"
+[ -e "${ROMP_STATE_DIR:-${XDG_STATE_HOME:-${HOME:-}/.local/state}/romp}/rust-mail" ] && [ -x "$rust" ] && exec "$rust" "$@"
+exec "$here/romp-postal-service" "$@"

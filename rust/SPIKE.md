@@ -4359,3 +4359,43 @@ remembered as a no, and a kernel never told of a handover was cut off. Each has 
 
 **What it saves.** Measured on macOS: 1.4 MB against 25 MB for each live session, and no measurable CPU at rest against about
 0.15% of a core.
+
+## P1: the mail service in Rust (2026-12-25)
+
+**What it is.** The second whole program after the session host: `postal/postal_service.py`, which holds the mail between sessions (`serve`, "the bus"), answers a session's
+postal tools (`mcp`) and runs `romp mail` and the hooks that bring mail at a turn's end. `romp-mail` (`rust/crates/romp-mail`, no crates beyond the workspace's own) is all three,
+each behind its word in `STATE/rust-mail`: `clients`, `mcp`, `bus`. Nothing is on by default, and with no such file the Rust program is not even started.
+
+**Why this one.** Four directions were scouted and measured first (the parse, serving what is compared, the load, the mail). No Rust direction makes romp faster to look at. This one
+replaces a program instead of adding a second reader beside Python, keeps all its state in files, and changes rarely (one commit in December), so the way back is an exec.
+
+**What stays Python's.** Mail between machines: a tunnel to another bus, a stored record of one, or a peer's request, and the Rust bus finishes what it has in hand and becomes the
+Python one by exec, on the same files. Also minting the token, a proxy, odd settings. Never half done.
+
+**The fingerprint.** The program carries the length and hash of the Python file it was made from and leaves everything to Python beside any other, so a later fix there cannot be
+passed by. `scripts/mail_texts.py` writes it with the texts, which are copied and never retyped; `tests/test_romp_mail_texts.py` needs no build and fails until someone has looked.
+
+**Why to believe it.** Everything is compared with the Python program, as processes, on private ports and state:
+- commands: 2,760 random command lines and worlds, then a reviewer's own 7,400; output, exit code, requests and files;
+- the bus: a harness that plays the same random scenario to two buses and compares every answer, file, log row and call to the kernel after each step; Python against Python shows no
+  difference in eleven rounds of 330, 26 planted mistakes are each found, and the Rust bus shows none;
+- each session's server: random conversations over pipes, 17 planted mistakes found.
+
+Independent reviews then found what those did not. Both programs killed at each of about 1,100 points between two effects, and either started over what was left: the same. 18 races
+held open, 783 failing file operations, 16 hand-overs under traffic: nothing lost or doubled that Python keeps. Three rare losses of the port's own, all repaired: a character of the
+last 2,048 code points taken for half a pair, a request done for a client that had left during a slow start, an answer cut after 30 s with its mail already taken. And around it: a
+one-word note `serve` started a bus, a hand-over without a `python3` ended the service, a torn binary left the commands no way back, `ensure` had none either.
+
+**An answer nobody read.** Better than Python's here: a write into a socket succeeds although the client is gone, so mail given to a reader that broke off was marked read and seen by
+nobody. After an answer with mail the bus waits for the client's end, two seconds at most, and looks whether bytes were left unacknowledged; if the client did not read to the end, all of
+it goes back unread, since no caller uses a part. 1,758 readers that broke off: 0 lost, 0 twice (149 of 1,473 lost before it).
+
+**What it saves.** Measured on macOS, a busy machine: the Stop hook 156 to 52 ms, `romp mail peek` 147 to 44 ms, a session's server 100 to 16 ms to its first answer and 42 to under
+3 MB, the bus 46 to 4 MB, the listing of 40 sessions 790 to 268 ms.
+
+**Python's own faults, kept as they are in both** (each reproduced): a bus stopped between taking a message and handing it on loses it; on macOS a recall and a read of the same
+instant can both succeed; a doubtful delivery that is then refused is made twice; a pending marker removed while a send crosses it leaves that mail unnoticed; a log row cut by a full
+disk swallows the next. The first is next, in both programs: the record of mail in doubt written before the message is taken, not after.
+
+**When the Python commands and bus go.** The owner's to say; proposed: once the Rust ones have served this machine for four weeks without a lost, doubled or stuck message. Until then every change is made
+twice, which the fingerprint enforces.

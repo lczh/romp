@@ -31,6 +31,19 @@ setup() {
     mkdir -p "$TEST_DIR/hooks" "$TEST_DIR/bin"
     cp "$(cd "$(dirname "$BATS_TEST_FILENAME")/../hooks" && pwd)/romp-postal-ensure.sh" "$TEST_DIR/hooks/"
     HOOK="$TEST_DIR/hooks/romp-postal-ensure.sh"
+    # the hook runs bin/romp-mail, which runs the stub. With ROMP_MAIL_RUST=1 (tests/romp-mail-rust.bats) the Rust program
+    # stands between the two, finds no bus (nothing listens on port 1) and must hand the stub the same command line. That it
+    # is the Rust program, and turned on, shows in the one command that needs neither a bus nor the stub, which is not there yet.
+    local repo; repo="$(cd "$(dirname "$BATS_TEST_FILENAME")/.." && pwd)"
+    cp "$repo/bin/romp-mail" "$TEST_DIR/bin/"
+    export ROMP_POSTAL_PORT=1 ROMP_KERNEL_PORT=1 ROMP_SERVE_TOKEN=hook-test-token
+    if [ -n "${ROMP_MAIL_RUST:-}" ]; then
+        mkdir -p "$TEST_DIR/rust/target/ext" "$TEST_DIR/postal" "$XDG_STATE_HOME/romp"
+        cp "$repo/rust/target/ext/romp-mail" "$TEST_DIR/rust/target/ext/"
+        ln -s "$repo/postal/postal_service.py" "$TEST_DIR/postal/"
+        echo clients > "$XDG_STATE_HOME/romp/rust-mail"
+        "$TEST_DIR/bin/romp-mail" help >/dev/null || return 1
+    fi
     export CALL_LOG="$TEST_DIR/calls.log"
     cat > "$TEST_DIR/bin/romp-postal-service" <<'STUB'
 #!/usr/bin/env bash

@@ -42,8 +42,8 @@ case "$source_kind" in resume|startup) ;; *) exit 0 ;; esac
 pending_dir="${ROMP_STATE_DIR:-${XDG_STATE_HOME:-$HOME/.local/state}/romp}/postal/mail-pending"
 [[ -f "$pending_dir/$sid" || -f "$pending_dir/$ROMP_SID" ]] || exit 0
 
-# Locate romp-postal-service via this hook's REAL (symlink-followed) path: the hook lives
-# at dotfiles/claude/hooks/ and romp-postal-service at dotfiles/scripts/.
+# Locate romp-mail (the mail service, whichever program runs it) via this hook's REAL
+# (symlink-followed) path: the hook lives in the checkout's hooks/ and romp-mail in its bin/.
 src="${BASH_SOURCE[0]}"
 while [[ -L "$src" ]]; do
     tgt="$(readlink "$src")"
@@ -52,7 +52,7 @@ while [[ -L "$src" ]]; do
         *)  src="$(cd "$(dirname "$src")" && pwd)/$tgt" ;;
     esac
 done
-postal="$(cd "$(dirname "$src")/../bin" 2>/dev/null && pwd)/romp-postal-service"
+postal="$(cd "$(dirname "$src")/../bin" 2>/dev/null && pwd)/romp-mail"
 [[ -x "$postal" ]] || exit 0
 
 # Hand off to the bus: force-deliver once the prompt is live. Non-blocking — the
