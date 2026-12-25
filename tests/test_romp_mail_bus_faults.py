@@ -385,6 +385,17 @@ class MailAndItsReader(Lab):
         self.assertEqual(([m["body"] for m in self.ask("GET", "/inbox?id=" + API)[1]["messages"]], self.logged().count("went before it had")), (["next"], broken))
         self.assertLess(time.monotonic() - t, 10)
 
+    def test_a_client_that_stands_still_and_then_goes_has_not_read_its_mail(self):
+        self.send("wanted")
+        ids = self.held("new")
+        with socket.create_connection(("127.0.0.1", self.port), timeout=20) as s:
+            s.sendall(("GET /drain?id=%s HTTP/1.1\r\nX-Romp-Token: %s\r\n\r\n" % (API, TOKEN)).encode())
+            s.recv(20)
+            time.sleep(3)
+            self.assertEqual((self.held("new"), self.record()), ([], ids), "in hand all the while")
+        self.assertTrue(until(lambda: self.held("new") == ids), self.logged())
+        self.assertEqual(self.record(), [])
+
     def test_mail_is_in_hand_until_its_reader_has_all_of_it(self):
         """While a slow client reads, no retry pass gives its mail to the session too; and a bus that is killed then leaves it on record."""
         self.end(self.bus)

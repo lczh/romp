@@ -16,7 +16,7 @@ use std::os::fd::AsFd;
 use std::time::Duration;
 
 /// A client's wait for the bus, longer than the two listings a refusal costs it (kernel.rs).
-const WAIT: Duration = Duration::from_secs(15);
+pub const WAIT: Duration = Duration::from_secs(15);
 
 /// The bus, as this machine's clients ask it: the commands here, and each session's server (mcp.rs).
 pub struct Bus<'a>(pub &'a State);
@@ -29,9 +29,9 @@ pub struct BusError {
 }
 
 impl BusError {
-    /// The bus's 503 for an inbox that cannot be listed.
+    /// The bus's 503 for an inbox that cannot be listed, or in which nothing can be claimed.
     pub fn is_inbox_fault(&self) -> bool {
-        self.status == Some(503) && self.text.contains("cannot be listed")
+        self.status == Some(503) && ["cannot be listed", "cannot be claimed"].iter().any(|s| self.text.contains(s))
     }
 }
 

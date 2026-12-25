@@ -50,7 +50,7 @@ harness and takes its time from there. These are the names whoever writes anothe
 WHAT IT CANNOT SEE. The order of two writes inside one step, unless a fault or a kill falls between them. What fsync
 leaves after a power cut. Real durations: a limit is reported by the bus and replaced, not measured, so a bus that reports
 12 s and waits 20 is not caught. Races, beyond the few pairs played here: a missing lock can pass; and a mail-pending marker written by two threads at once is not compared. A disk that
-is full (a file size limit stands in for it, and the bus's log is not compared under it). A /deliver answer that is JSON but
+is full (a file size limit stands in for it, and the bus's log is not compared under it; closed directories stand in for what it refuses to move). A /deliver answer that is JSON but
 no object. How a machine finds its own name (ROMP_POSTAL_HOST is always set). An order that hangs on Python's hash seed,
 which two buses forked from one process share. Anything between machines, the restart when the program's own file changes,
 the start through `ensure`, systemd scopes, SIGTERM's effect inside a pass, memory and speed. The Server header is not
@@ -651,6 +651,180 @@ def _m_damage(pm):
 def _m_recalled(pm):
     real = pm._tl_append
     pm._tl_append = lambda f, o: real(f, o) and o.get("ev") != "recall"
+
+
+@mutant("stuck-mail-settled")
+def _m_stuck(pm):
+    real = pm._hold_claim
+    pm._hold_claim = lambda sid, mid: real(sid, mid) or True
+
+
+@mutant("kernel-told-the-bus-holds-it")
+def _m_unnamed(pm):
+    real = pm.restore_stranded
+
+    def restore_stranded(data):
+        res, code = real(data)
+        return ({"ok": True, **{k: v for k, v in res.items() if k not in ("ok", "error")}}, 200) if code == 503 else (res, code)
+    pm.restore_stranded = restore_stranded
+
+
+@mutant("one-message-stops-the-claim")
+def _m_claim_stops(pm):
+    real = pm.Path.rename
+
+    def rename(self, target):
+        try:
+            return real(self, target)
+        except FileNotFoundError:
+            raise
+        except OSError as e:
+            if self.parent.name == "new":
+                raise ValueError(e)
+            raise
+    pm.Path.rename = rename
+
+
+@mutant("nothing-claimed-counts-as-a-turn")
+def _m_empty_turn(pm):
+    real = pm._drain_locked
+
+    def drain(sid):
+        now, (count, last), res = time.time(), pm.STREAKS.get(sid, (0, 0)), real(sid)
+        if res["paused"] and count <= pm.MAX:
+            pm.STREAKS[sid] = (count + 1 if now - last <= pm.WINDOW else 1, now)
+        return res
+    pm._drain_locked = drain
+
+
+@mutant("nothing-claimed-reads-as-no-mail")
+def _m_no_mail(pm):
+    real = pm.read_box
+
+    def read_box(sid, consume):
+        try:
+            return real(sid, consume)
+        except pm.InboxUnreadable as e:
+            if "cannot be claimed" in str(e):
+                return []
+            raise
+    pm.read_box = read_box
+
+
+@mutant("room-again-and-nothing-written")
+def _m_not_saved(pm):
+    pm._save_doubts = lambda: True
+
+
+@mutant("unread-mail-destroyed-untold")
+def _m_untold(pm):
+    real = pm._sweep_box
+
+    def sweep_box(*a):
+        deliver = pm.deliver
+
+        def lost(*b, **kw):
+            try:
+                return deliver(*b, **kw)
+            except OSError:
+                return "lost"
+        pm.deliver = lost
+        try:
+            real(*a)
+        finally:
+            pm.deliver = deliver
+    pm._sweep_box = sweep_box
+
+
+@mutant("told-again-at-every-sweep")
+def _m_told_again(pm):
+    class Forgets(set):
+        def add(self, item):
+            pass
+    pm._GIVEN_UP = Forgets()
+
+
+@mutant("one-sender-ends-the-session")
+def _m_sender_ends(pm):
+    real, failed = pm._tell_cut_and_gone, set()
+
+    def tell(sid, *a):
+        if sid in failed:
+            return False
+        try:
+            return real(sid, *a)
+        except Exception:
+            failed.add(sid)
+            raise
+    pm._tell_cut_and_gone = tell
+
+
+@mutant("a-fault-with-its-path-is-new-each-time")
+def _m_path_in_fault(pm):
+    pm._bare = str
+
+
+@mutant("old-clock-beside-the-unreadable")
+def _m_old_clock(pm):
+    real = pm._ask_about_doubt
+
+    def ask(sid, reply_tool):
+        since, (landed, settled) = pm._DOUBT_REFUSED.get(sid), real(sid, reply_tool)
+        if since is not None and settled and not landed and pm._doubt_open(sid):
+            pm._DOUBT_REFUSED[sid] = since
+        return landed, settled
+    pm._ask_about_doubt = ask
+
+
+@mutant("unwritten-record-forgotten")
+def _m_unsaved(pm):
+    class Forgets(dict):
+        def __setitem__(self, k, v):
+            pass
+    pm._DOUBT_UNSAVED = Forgets()
+
+
+@mutant("mail-in-doubt-noted-as-well")
+def _m_noted_twice(pm):
+    hold, open_ = pm._hold_claim, pm._doubt_open
+
+    def hold_claim(sid, mid):
+        pm._doubt_open = lambda sid, take=False: []
+        try:
+            return hold(sid, mid)
+        finally:
+            pm._doubt_open = open_
+    pm._hold_claim = hold_claim
+
+
+@mutant("note-rewritten-in-place")
+def _m_note_in_place(pm):
+    def retry_held(m):
+        keep = [mid for mid in m.read_text(errors="replace").split() if pm._safe_id(mid) and pm.restore(m.name, mid) == pm.RESTORE_UNKNOWN]
+        m.write_text("".join(mid + "\n" for mid in keep)) if keep else m.unlink()
+        pm._mark_pending(m.name)
+    pm._retry_held = retry_held
+
+
+@mutant("one-fault-ends-the-sweep")
+def _m_sweep_ends(pm):
+    real = pm._say_fault_once
+
+    def say(where, text):
+        real(where, text)
+        if text and where.startswith(("sweep ", "gone ")):
+            raise OSError(text)
+    pm._say_fault_once = say
+
+
+@mutant("unreadable-mail-in-the-way")
+def _m_in_the_way(pm):
+    real = pm._ask_about_doubt
+
+    def ask(sid, reply_tool):
+        landed, settled = real(sid, reply_tool)
+        return landed, settled and not pm._doubt_open(sid)
+    pm._ask_about_doubt = ask
 
 
 @mutant("cut-row-swallows-the-next")
@@ -3137,8 +3311,242 @@ class Scenario:
         self.op_restart()
         self.ask_all("GET /sent?id=" + y["id"])
 
+    def shut(self, *rels):
+        """What a full disk refuses, by a mode on its directories: nothing moves and nothing new is made there. For `during`."""
+        def change(w):
+            for rel in rels:
+                p = w.path(*rel.split("/"))
+                os.makedirs(p, exist_ok=True)
+                os.chmod(p, 0o555)
+        return change
+
+    def mend(self, *rels):
+        for w in self.worlds:
+            for rel in rels:
+                os.chmod(w.path(*rel.split("/")), 0o755)
+        self.trail.append("   room again")
+
+    def in_the_way(self, box, mid):
+        """A directory under the name a message would take: this one cannot be moved, and every other can."""
+        for w in self.worlds:
+            os.makedirs(os.path.join(w.path("postal", "mail"), box, w.resolve(mid), "x"))
+        return lambda: [shutil.rmtree(os.path.join(w.path("postal", "mail"), box, w.resolve(mid))) for w in self.worlds]
+
+    def s_no_room(self):
+        """A full disk: mail that can be neither put back nor noted, with a record of it and without, and claims that fail part way."""
+        x, y = self.people("asking", "asking")
+        new, held, doubt, seen = "postal/mail/%s/new" % x["id"], "postal/mail-held", "postal/mail-in-doubt", []
+        for has_record in self.rng.sample([True, False], 2):
+            for _ in range(2):                      # one read long ago, which the kernel hands back below
+                self.op_send_plain(x, y)
+                seen.append(self.newest())
+                self.ask_all("GET /inbox?id=" + x["id"])
+            texts = [self.text() for _ in range(3)] + (["b" * 950000] if self.rng.random() < 0.5 else [])
+            self.ask_all(*[("/send", {"to": x["id"], "from": "cron", "from_id": "ext:cron", "body": text}) for text in texts])
+            stuck = self.newest()
+            x["state"] = "idle"
+            self.deliver_as(x, self.rng.choice(["no", (503, "x")]), *self.rng.choice([("no", "take"), ("take",), ("drop-taken", "take"), ("busy", "no")]))
+            with contextlib.nullcontext() if has_record else self.closed(doubt, 0o555):
+                self.during("/deliver", self.shut(new, held))
+                self.pass_()                        # nowhere to put it
+                self.ask_all("GET /sent?id=" + y["id"], *[("/restore", {"id": x["id"], "mids": mids}) for mids in ([stuck], seen[-1:], ["not-there", stuck, seen[-2]])])
+                self.pass_()                        # and asked about all the same
+                self.mend(new, held)
+                self.deliver_as(x, "take")
+                self.pass_()
+                self.pass_()
+            x["state"] = "asking"
+            self.policy()
+            back = self.in_the_way(x["id"] + "/new", seen[-1])
+            with self.closed(held, 0o555):          # one of two goes back, and the other is on no file: the kernel keeps both
+                self.ask_all(("/restore", {"id": x["id"], "mids": seen[-2:]}))
+            back()
+            self.ask_all(("/restore", {"id": x["id"], "mids": seen[-2:]}), "GET /drain?id=" + x["id"])
+        for has_record in self.rng.sample([True, False], 2):
+            mids = []
+            for _ in range(3):
+                self.op_send_plain(x, y)
+                mids.append(self.newest())
+            back = self.in_the_way(x["id"] + "/cur", mids[1])
+            with contextlib.nullcontext() if has_record else self.closed(doubt, 0o555):
+                self.ask_all(self.rng.choice(["GET /drain?id=", "GET /inbox?id="]) + x["id"], "GET /sent?id=" + y["id"])
+                x["state"] = "idle"
+                self.policy()
+                self.pass_()
+                x["state"] = "asking"
+                self.policy()
+            back()
+            self.ask_all("GET /inbox?id=" + x["id"])
+
+    def s_notes(self):
+        """mail-held: a note of which one message goes back and another cannot, in a directory that takes no new file and in one that does;
+        and mail in doubt, which is not noted as well."""
+        x, y = self.people("asking", "asking")
+        mids = []
+        for _ in range(3):
+            self.op_send_plain(x, y)
+            mids.append(self.newest())
+        self.ask_all("GET /inbox?id=" + x["id"])
+        with self.closed("postal/mail/%s/cur" % x["id"], 0):
+            self.ask_all(("/restore", {"id": x["id"], "mids": mids}))
+            self.pass_()
+        back = self.in_the_way(x["id"] + "/new", mids[self.rng.randrange(3)])
+        with self.closed("postal/mail-held", 0o555):
+            self.pass_()                            # the note cannot be written anew, and stands as it was
+        self.pass_()
+        self.write("postal/mail-held/.%s.tmp" % x["id"], mids[0] + "\n")     # what a stop left of one
+        self.pass_()
+        back()
+        self.pass_()
+        self.ask_all("GET /drain?id=" + x["id"])
+        x["state"] = "idle"
+        self.deliver_as(x, "drop-taken")
+        self.op_send_plain(x, y)
+        mid = self.newest()
+        x["state"] = "asking"
+        self.policy()
+        with self.closed("postal/mail/%s/cur" % x["id"], self.rng.choice([0, 0o555])):
+            self.ask_all(("/restore", {"id": x["id"], "mids": [mid, mids[0]]}))
+        x["state"] = "idle"
+        self.policy(deliver={})
+        self.pass_()
+        self.ask_all("GET /inbox?id=" + x["id"], "GET /sent?id=" + y["id"])
+
+    def s_one_fault(self):
+        """One message, one box or one sender that cannot be dealt with, among others that can."""
+        x, y, z = self.people("idle", "asking", "asking")
+        cur = "postal/mail/%s/cur/" % x["id"]
+        for modes in (("take",), ("no",)):
+            mids = [self.plant(x, y, "cur row exec doubt", i) for i in range(3)]
+            self.doubt(x, mids)
+            odd = self.rng.choice(mids)
+            with self.closed(cur + odd, 0):
+                self.deliver_as(x, *modes)
+                self.pass_()
+                self.op_send_plain(x, y)            # newer mail does not wait for the one that cannot be read
+                self.deliver_as(x, "take")
+                self.pass_()
+                self.pass_()
+            self.pass_()
+        gone = [{"id": self.uuid(), "name": "old-%d" % i} for i in range(3)]
+        for i, who in enumerate(gone):              # mail in doubt of three that have ended, from two senders
+            self.doubt(who, [self.plant(who, (y, z, y)[i], "cur row exec doubt", i)])
+        bad = {"id": self.uuid(), "name": "bad"}
+        for i, who in enumerate((bad, gone[1])):    # and mail that nobody read, in two boxes
+            self.write("postal/mail/%s/new/%s" % (who["id"], self.foreign_id(5 + i)), "From: %s\nFrom-Id: %s\n\nto one that has ended %d\n" % (y["name"], y["id"], i), mtime=self.now - 5000)
+        x["state"] = "asking"
+        self.policy()
+        with self.closed("postal/mail/" + bad["id"], 0), self.closed("postal/mail/%s/tmp" % z["id"], 0o555):
+            for after in (5, self.orphan, 5, 5):
+                self.monitor("monitor pass %d s later" % after, after)
+        self.later(5)
+        self.later(5)
+        self.ask_all("GET /inbox?id=" + y["id"], "GET /inbox?id=" + z["id"], "GET /sent?id=" + z["id"])
+
+    def s_room_again(self):
+        """A record that could not be written, for mail that went nowhere, and then everything can be written again: the session waits at a
+        question, the bus is stopped long after, and nothing is lost."""
+        x, y = self.people("asking", "asking")
+        new, held, doubt = "postal/mail/%s/new" % x["id"], "postal/mail-held", "postal/mail-in-doubt"
+        for _ in range(2):
+            self.op_send_plain(x, y)
+        x["state"] = "idle"
+        self.deliver_as(x, "no", "take")
+        with self.closed(doubt, 0o555):
+            self.during("/deliver", self.shut(new, held))
+            self.pass_()
+            x["state"] = "asking"
+            self.policy(deliver={})
+            for _ in range(2):
+                self.pass_()                        # still no room, and said once
+        self.mend(new, held)
+        self.pass_()                                # nobody asks about it, but now a file names it
+        self.op_send_plain(x, y)
+        if self.rng.random() < 0.5:
+            self.op_monitor()
+        self.op_restart()
+        x["state"] = "idle"
+        self.policy(deliver={})
+        self.pass_()
+        self.pass_()
+        self.ask_all("GET /sent?id=" + y["id"], "GET /inbox?id=" + x["id"])
+
+    def s_unclaimed(self):
+        """Mail that cannot be claimed: one message among others, then all of an inbox. It stays unread, holds up nothing, and is said once."""
+        x, y = self.people("asking", "asking")
+        turn = lambda after: self.play("retry pass", lambda w: w.cmd("retry"), "grouped", after=after)       # noqa: E731
+        for _ in range(3):
+            self.op_send_plain(x, y)
+        back = self.in_the_way(x["id"] + "/cur", "<id%d>" % (len(self.a.names) - self.rng.randrange(3)))
+        self.ask_all(self.rng.choice(["GET /drain?id=", "GET /inbox?id="]) + x["id"], "GET /sent?id=" + y["id"])
+        self.quiet()
+        x["state"] = "idle"
+        self.policy()
+        for _ in range(8):                          # more than the loop guard lets through, had they brought anything
+            turn(3)
+        self.op_send_plain(x, y)
+        self.ask_all("GET /drain?id=" + x["id"], "GET /inbox?peek=1&id=" + x["id"])
+        back()
+        self.pass_()
+        self.quiet()
+        for mode in (0o555, 0o555, 0):
+            for _ in range(2):
+                x["state"] = "asking"
+                self.policy()
+                self.op_send_plain(x, y)
+            with self.closed("postal/mail/%s/cur" % x["id"], mode):
+                self.ask_all("GET /inbox?id=" + x["id"], "GET /drain?id=" + x["id"], "GET /inbox?peek=1&id=" + x["id"])
+                x["state"] = "idle"
+                self.policy()
+                turn(3)
+                turn(3)
+            self.pass_()
+            self.quiet()
+        # and the minute of patience beside one that cannot be read in cur/
+        mids = [self.plant(x, y, "cur row exec doubt", i) for i in range(2)]
+        self.doubt(x, mids)
+        with self.closed("postal/mail/%s/cur/%s" % (x["id"], mids[0]), 0):
+            self.deliver_as(x, (500, "{}"))
+            turn(5)
+            self.ask_all(("/restore", {"id": x["id"], "mids": [mids[1]]}))
+            self.deliver_as(x, "take")
+            turn(31)
+            turn(700)
+            self.deliver_as(x, "drop-taken")
+            self.op_send_plain(x, y)
+            self.deliver_as(x, (500, "{}"))
+            turn(5)
+            turn(59)
+            turn(1)
+        self.policy(deliver={})
+        self.pass_()
+        self.ask_all("GET /inbox?id=" + x["id"])
+
+    def s_untold(self):
+        """Senders who cannot be told that their mail did not arrive, beside others who can, and a bounce that cannot be brought to its end."""
+        x, y, z = self.people("asking", "asking", "asking")
+        sweep = lambda after=5: self.monitor("monitor pass %d s later" % after, after)       # noqa: E731
+        gone = {"id": self.uuid(), "name": "old-9"}
+        for i, frm in enumerate((y, z, y)):
+            self.write("postal/mail/%s/new/%s" % (gone["id"], self.foreign_id(i)), "From: %s\nFrom-Id: %s\n\nnever read %d\n" % (frm["name"], frm["id"], i), mtime=self.now - 5000)
+        self.doubt(gone, [self.plant(gone, frm, "cur row exec doubt", 4 + i) for i, frm in enumerate((y, z, y, z))])
+        with self.closed("postal/mail/%s/tmp" % y["id"], 0o555):
+            for after in (5, self.orphan, 5, 5):
+                sweep(after)
+        self.ask_all("GET /inbox?id=" + z["id"])
+        with self.closed("postal/mail/%s/new" % gone["id"], 0o555):       # told, and on record, but there it stays
+            for _ in range(3):
+                sweep()
+            self.ask_all("GET /inbox?id=" + y["id"])
+            if self.rng.random() < 0.3:
+                self.op_restart()                   # which forgets who was told
+                sweep()
+        sweep()
+        sweep(self.orphan)
+        self.ask_all("GET /inbox?id=" + y["id"], "GET /inbox?id=" + z["id"], "GET /sent?id=" + y["id"], "GET /sent?id=" + z["id"])
+
     SCRIPTS = ("log_closed cut_claims inbox_closed mail_unreadable refused_long claims_closed lost_while_asked doubt_record gone_in_doubt recall_by same_marker flags_unknown "
-               "held damaged_record too_large orphans in_hand stuck not_listed switch_closed cut_row receipts listing_file wake recall_cut no_record wire").split()
+               "held damaged_record too_large orphans in_hand stuck not_listed switch_closed cut_row receipts listing_file wake recall_cut no_record wire no_room notes one_fault room_again unclaimed untold").split()
 
     # -- the whole ------------------------------------------------------------------------------------------------------------
     MIX = {

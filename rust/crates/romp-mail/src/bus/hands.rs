@@ -62,18 +62,24 @@ impl<'a> Hand<'a> {
         }
     }
 
-    /// None of it was handed over: unread again, all of it.
+    /// None of it was handed over: unread again, all of it. What cannot be stays in doubt.
     pub fn give_back(mut self, mail: &[Value]) {
         let held = self.bus.lock();
-        self.bus.give_back(&held, &self.sid, mail);
-        let ids = self.ids.clone();
-        self.settle_under(&held, &ids);
+        let stuck = self.bus.give_back(&held, &self.sid, mail);
+        self.settle_under_but(&held, &stuck);
+    }
+
+    pub fn settle_under_but(&mut self, held: &Drains, doubt: &[String]) {
+        let done: Vec<String> = self.ids.iter().filter(|id| !doubt.contains(id)).cloned().collect();
+        self.settle_under(held, &done);
     }
 
     /// All of it, but for what is to stay in doubt.
     pub fn settle_but(mut self, doubt: &[String]) {
-        let done: Vec<String> = self.ids.iter().filter(|id| !doubt.contains(id)).cloned().collect();
-        self.settle(&done);
+        if !self.ids.is_empty() {
+            let held = self.bus.lock();
+            self.settle_under_but(&held, doubt);
+        }
     }
 
     /// One of its messages as a reader gets it. Missing: it is in new/, still or again, or is gone, or another took it from there since.
@@ -156,6 +162,9 @@ impl Bus {
     /// The ids on a session's record, oldest first. None when it cannot be read: then nothing new is recorded and nothing asked about,
     /// and mail goes back as it did before there was a record.
     fn doubt_read(&self, sid: &str) -> Option<Vec<String>> {
+        if let Some(ids) = self.memory().doubt_unsaved.get(sid) {
+            return Some(ids.clone());
+        }
         let text = match py::read_text_anyhow(&self.doubt_file(sid)) {
             Ok(text) => text,
             Err(e) if e.kind() == ErrorKind::NotFound => {
@@ -176,6 +185,8 @@ impl Bus {
         Some(ids.into_iter().filter(|id| seen.insert(*id)).map(String::from).collect())
     }
 
+    /// While the file cannot be written this process remembers what it should say, and goes by that; every retry pass tries again, and so
+    /// does a hand-over (save_doubts).
     fn doubt_write(&self, sid: &str, ids: &[String]) -> bool {
         let path = self.doubt_file(sid);
         let dir = self.postal.join("mail-in-doubt");
@@ -185,16 +196,36 @@ impl Bus {
             let text: String = ids.iter().map(|m| format!("{m}\n")).collect();
             fs::create_dir_all(&dir).and_then(|()| replace(&dir.join(format!(".{sid}.tmp")), &path, &text))
         };
+        let mut mem = self.memory();
         match &done {
-            Ok(()) if ids.is_empty() => {}
-            Ok(()) => self.memory().doubt_unwritten = false,
+            Ok(()) => {
+                mem.doubt_unsaved.remove(sid);
+                if !ids.is_empty() && mem.doubt_unsaved.is_empty() {
+                    mem.doubt_unwritten = false;
+                }
+            }
             Err(e) => {
-                if !std::mem::replace(&mut self.memory().doubt_unwritten, true) {
+                mem.doubt_unsaved.insert(sid.into(), ids.to_vec());
+                if !std::mem::replace(&mut mem.doubt_unwritten, true) {
                     say(&fill(texts::DOUBT_UNWRITTEN, &[sid, kind(e)]));
                 }
             }
         }
         done.is_ok()
+    }
+
+    /// Write down what only this process knows of the records, where that works now: a stop would lose it. False: some mail is still named
+    /// nowhere else.
+    pub fn save_doubts(&self) -> bool {
+        let sids: Vec<String> = self.memory().doubt_unsaved.keys().cloned().collect();
+        for sid in sids {
+            let _held = self.lock();
+            let ids = self.memory().doubt_unsaved.get(&sid).cloned(); // by itself: an `if let` would hold the memory into doubt_write
+            if let Some(ids) = ids {
+                self.doubt_write(&sid, &ids);
+            }
+        }
+        self.memory().doubt_unsaved.values().all(Vec::is_empty)
     }
 
     /// Whether the record now names them all.
@@ -205,7 +236,17 @@ impl Bus {
         let Some(mut have) = self.doubt_read(sid) else { return false };
         let known: HashSet<String> = have.iter().cloned().collect();
         have.extend(ids.iter().filter(|id| !known.contains(*id)).cloned());
-        have.len() == known.len() || self.doubt_write(sid, &have)
+        have.len() == known.len() && self.is_saved(sid) || self.doubt_write(sid, &have)
+    }
+
+    /// Whether the file of a session's record says what the record is.
+    fn is_saved(&self, sid: &str) -> bool {
+        !self.memory().doubt_unsaved.contains_key(sid)
+    }
+
+    /// Whether the file names this one, in nobody's hands: the retry pass sees to it. None when it is not in doubt, or in a hand.
+    pub fn is_open_and_saved(&self, held: &Drains, sid: &str, id: &str) -> Option<bool> {
+        self.doubt_open(held, sid).iter().any(|m| m == id).then(|| self.is_saved(sid))
     }
 
     /// These are settled. One that somebody has in hand was taken again since, and is his to settle.
@@ -229,7 +270,10 @@ impl Bus {
     pub fn doubt_sids(&self) -> Vec<String> {
         let dir = self.postal.join("mail-in-doubt");
         let mut sids = names(&dir).unwrap_or_default();
-        sids.retain(|sid| is_safe_id(sid) && dir.join(sid).is_file() && !self.doubt_open(&self.lock(), sid).is_empty());
+        sids.retain(|sid| is_safe_id(sid) && dir.join(sid).is_file());
+        let unsaved: Vec<String> = self.memory().doubt_unsaved.keys().filter(|sid| !sids.contains(sid)).cloned().collect();
+        sids.extend(unsaved);
+        sids.retain(|sid| !self.doubt_open(&self.lock(), sid).is_empty());
         sids
     }
 }

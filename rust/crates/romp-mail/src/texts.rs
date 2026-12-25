@@ -1,7 +1,7 @@
 //! The mail service's texts, copied out of postal/postal_service.py. Written by scripts/mail_texts.py: change them there, then run it.
 
 /// The file these are from (handoff::fingerprint): the one whose work this program does.
-pub const FINGERPRINT: &str = "428322 ae1b1572d147e7a2";
+pub const FINGERPRINT: &str = "436650 3c971aa81d3dbe5a";
 pub const HOST: &str = "127.0.0.1";
 pub const REPLY_HINT: &str = "To reply (only if you have something substantive to add, not just to acknowledge): romp mail send --kind delegate|coordinate|question <name> \"<text>\" — put the whole point in your first sentence.";
 pub const NOT_RECORDED_TEXT: &str = "the send was not recorded (the message log could not be written), so it was not delivered — nothing is lost; retry";
@@ -77,6 +77,8 @@ pub const MARKER_LEFT: &str = "mail-pending marker for %s left as it stands: its
 
 // _read_box
 pub const INBOX_UNLISTED: &str = "inbox of %s cannot be listed (%s: %s)";
+pub const INBOX_UNCLAIMED: &str = "inbox of %s cannot be claimed (%s)";
+pub const MAIL_UNCLAIMED: &str = "inbox %s: %s cannot be claimed (%s); what cannot stays unread and holds up no other";
 
 // format_inbox
 pub const INBOX_HEAD: &str = "📬 New message(s) from your romp peers:";
@@ -246,6 +248,7 @@ pub const RESTORE_FAILED: &str = "restore of %s for %s: the move back to new/ fa
 pub const RESTORE_NEEDS: &str = "id and a list of message ids required";
 pub const RESTORED_STRANDED: &str = "restore for %s: %d message(s) the kernel fed and lost (a connection rebuild stranded the turn) put back in new/ under their own ids for re-delivery: %s";
 pub const RESTORE_HELD: &str = "restore for %s: %d message(s) could not be answered for (cur/ unreadable); held (mail-held/), neither put back nor re-fed, the retry loop puts them back once cur/ reads: %s";
+pub const RESTORE_UNNAMED: &str = "%d message(s) could be neither put back nor noted; keep them";
 
 // resolve_recipient
 pub const TO_YOURSELF: &str = "'%s' is THIS session's own name. A message there lands in your OWN inbox looking exactly like a reply from someone else, so nothing was sent. Run list_agents: your own row is the one marked '(you)'. If you meant a peer that happens to share your name, address it as host:name.";
@@ -264,10 +267,17 @@ pub const SENTINELS_LAST: &str = "the last known answer stands (push %s) until t
 pub const SENTINELS_NONE: &str = "no answer known yet, so the push is off until they read";
 
 // _sweep_orphans
+pub const SWEEP_FAILED: &str = "the orphan sweep could not finish with %s: %s";
+
+// _sweep_gone_doubts
+pub const GIVE_UP_FAILED: &str = "mail in doubt for %s, which is gone, could not be given up: %s";
+
+// _sweep_box
 pub const UNDELIVERED: &str = "↩ UNDELIVERED — your message to '%s' was never read; that session has exited. Resend or route elsewhere.\nOriginal: %s";
 pub const ORPHAN_SITE: &str = "orphan sweep";
 pub const ORPHAN_NOTE: &str = "the bounce note for %s";
-pub const ORPHAN_FAILED: &str = "bounce to %s failed: %s";
+pub const ORPHAN_FAILED: &str = "bounce to %s failed: %s; the mail stays for the next sweep";
+pub const NOT_REMOVED: &str = "bounced mail %s for %s could not be removed: %s";
 pub const ORPHAN_WHY: &str = "recipient exited; unread mail destroyed by the orphan sweep";
 
 // _tell_cut_and_gone
@@ -315,6 +325,7 @@ pub const DOUBT_UNWRITTEN: &str = "mail in doubt for %s: its record could not be
 pub const DOUBT_ANSWERED: &str = "push to %s: %d message(s) in doubt answered as taken%s";
 pub const DOUBT_NOT_TAKEN: &str = "; %d not taken, restored for the drain backstop%s";
 pub const DOUBT_HELD: &str = "; %d held for the retry loop (cur/ unreadable)";
+pub const DOUBT_PASSED: &str = "mail in doubt for %s: %s cannot be read in cur/; it is passed over until it can";
 
 // _push
 pub const NO_KERNEL: &str = "kernel unreachable";
@@ -366,7 +377,7 @@ pub const SOURCE_CHANGED: &str = "source changed on disk — re-exec'ing into th
 // _hold_claim
 pub const CLAIM_UNRECORDED: &str = "held claim %s for %s: the marker could not be written (%s); the claim stands in cur/ unrecorded";
 
-// _retry_held_claims
+// _retry_held
 pub const CLAIM_BACK: &str = "held claim %s for %s put back in new/ (cur/ reads again)";
 pub const CLAIMS_UNWRITTEN: &str = "held claims marker for %s could not be rewritten (%s)";
 
