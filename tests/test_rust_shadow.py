@@ -1110,6 +1110,7 @@ class TimelineLanes(MessagesNotYetOnDisk):
 
     def session(self, r, sid):
         recs, prev, t, k = [], "a1", T0 + 60, 0
+        broken = "<!--\n" + "romp-msg" + "-id: no -->"          # a line break inside a mark, which a tool's result is searched without
         for i in range(r.randrange(1, 9)):
             u = "p%d" % i; text = r.choice(self.SAY); text = text % ("m%d" % i, "é%d" % i) if "%s" in text else text
             recs.append(fm.uline(t, r.choice((text, [{"type": "text", "text": text}, {"type": "text", "text": "more"}])), u, prev)); prev = u
@@ -1121,7 +1122,7 @@ class TimelineLanes(MessagesNotYetOnDisk):
                     c = r.choice(([{"type": "text", "text": "Done with it."}], [{"type": "tool_use", "id": "k%d" % k, "name": "Bash", "input": {"command": "ls"}}]))
                     recs.append(dict(fm.aline(t, "", u, prev, r.choice(("end_turn", "tool_use"))))); recs[-1]["message"]["content"] = c
                 else:
-                    inner = r.choice(("plain", "got <!-- romp-msg-id: r%d -->" % k, [{"type": "text", "text": "a\n<!-- romp-msg-id: q%d -->\n<!--\nromp-msg-id: no -->" % k}, {"romp-msg-id": "<!-- romp-msg-id: d%d-->" % k}]))
+                    inner = r.choice(("plain", "got <!-- romp-msg-id: r%d -->" % k, [{"type": "text", "text": "a\n<!-- romp-msg-id: q%d -->\n%s" % (k, broken)}, {"<!-- romp-msg-id: y%d -->" % k: "<!-- romp-msg-id: d%d-->" % k}]))
                     recs.append(fm.uline(t, [{"type": "tool_result", "tool_use_id": "k%d" % (k - 1), "content": inner}], u, prev)); recs[-1].pop("promptSource")
                 prev = u
             if r.random() < .3:                              # mail taken in the middle of a turn: the CLI writes it as an attachment
