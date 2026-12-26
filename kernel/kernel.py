@@ -59,6 +59,7 @@ lg = load_source("romp_logins", HERE / "logins.py")  # stored Claude logins (T34
 rsh = load_source("romp_rust_shadow", HERE / "rust_shadow.py")   # the Rust read side's shadow (STATE/rust-shadow, off by default)
 rtr = load_source("romp_rust_tree", HERE / "rust_tree.py")   # the parsed transcript from there, compared (STATE/rust-tree, off by default)
 gcf = load_source("romp_gc_freeze", HERE / "gc_freeze.py")  # Road B for #1735: freeze the loaded decoded heap out of the collector's walk
+hhs = load_source("romp_heap_holders", HERE / "heap_holders.py")  # who holds the memory, counted in a copy of the process (GET /perf/holders)
 cpr = load_source("romp_cli_prices", HERE / "cli_prices.py")  # Claude Code's own per-call prices: the one table that prices tokens
 # the progress-note store (2026-11-06): the SDK backend files the marks, the chat build reads them; one module object
 # (sys.modules first, so a backend that loaded it earlier keeps its memo)
@@ -432,6 +433,15 @@ def _heap_stats():
             "builtAtoms": _heap_read("builtAtoms", lambda: em.built_atoms_estimate()),
             "restoredIndexes": _heap_read("restoredIndexes", lambda: em.restored_index_estimate()),
             "assemblyEstimate": _heap_read("assemblyEstimate", lambda: em.asm_entries_estimate())}
+
+
+def _own_modules():
+    """The kernel's own modules as (name, module), each once: this one, and every other whose file is in this checkout."""
+    root, out, met = str(HERE.parent) + os.sep, [("kernel", sys.modules.get(__name__))], {id(sys.modules.get(__name__))}
+    for name, m in list(sys.modules.items()):
+        if id(m) not in met and str(getattr(m, "__file__", None) or "").startswith(root):
+            met.add(id(m)); out.append((name[5:] if name.startswith("romp_") else name, m))
+    return [x for x in out if x[1] is not None]
 
 
 def _perf_walks(snap):
@@ -51051,10 +51061,18 @@ def build_session(sid, now, live_map=None, path_override=None, tail_cap_t=None, 
         # a subagent's transcript carries none of the parent's side-store notes (see the docstring)
         recoveries, gaveups, efforts, gestures, orphans, _cuts = [], [], [], [], [], []
     _turn_texts = {}                          # turn index → that turn's disk texts (built on demand, see the fold)
+    _own = None                               # a page's copies of the turns it renders (set where it loads them)
     def _texts_of_turn(_i):
         if _i not in _turn_texts:
             _disk_texts = set()               # this turn's share; the build unions the turns it needs below
-            for _a in session["turns"][_i]["atoms"]:
+            _atoms = session["turns"][_i]["atoms"]
+            if page is not None:              # a page reads no body into the tree: its own copies, or for a neighbor copies made here
+                if _own is not None and _fk <= _i < _hi_ext:
+                    _atoms = _own[_i - _fk]["atoms"]
+                else:
+                    _atoms = [dict(_a) for _a in _atoms if _a.get("type") == "assistant"]
+                    em.hydrate(_atoms, keep=False)
+            for _a in _atoms:
                 if _a.get("type") == "assistant" and not _a.get("isApiError"):
                     _tx = _atom_md(_a).strip()
                     if _tx:
@@ -51333,10 +51351,15 @@ def build_session(sid, now, live_map=None, path_override=None, tail_cap_t=None, 
                             "why": _fold_why or ""}
     # per-turn seg maps for the turns this build reshapes (the prefix's came with the entry)
     _seg_by_turn = {}                         # turn index → its (uuid2seg, seg_anchors, seg_trig, seg_work) items
-    em.hydrate([a for _t in _turns[_fk:_hi_ext] for a in _t["atoms"]])   # the turns this build renders (T323 stage 4a): the
+    # A PAGE renders from copies of its turns' atoms, whose bodies go with them: its events are what the page cache keeps, and a
+    # body filled into the tree's own atom, or put in the hydrate memo, stayed for hours for a page read once (2026-12-26: the warm
+    # of the cards' pages had filled the memo to its 256 MB cap overnight, and no reader had asked for one of them).
+    _own = [dict(_t, atoms=[dict(a) for a in _t["atoms"]]) for _t in _turns[_fk:_hi_ext]] if page is not None else None
+    em.hydrate([a for _t in (_own if _own is not None else _turns[_fk:_hi_ext]) for a in _t["atoms"]], keep=_own is None)
+    #                                                                the turns this build renders (T323 stage 4a): the
     #                                                                fold's tail in the steady state, every turn on a demote
     for _ti in range(_fk, _hi_ext):
-        turn = _turns[_ti]
+        turn = _turns[_ti] if _own is None else _own[_ti - _fk]
         _u2s, _sa, _st, _sw = {}, {}, {}, {}
         for seg in _segs_seam(turn, _bs_store):
             w, r = _seg_anchors(seg["atoms"])
@@ -51388,7 +51411,7 @@ def build_session(sid, now, live_map=None, path_override=None, tail_cap_t=None, 
     _tstart = {}                              # turn index → len(events) at its start (raw, pre-hydration)
     _n_page = None                            # a page: len(events) where its fill turns begin
     for _ti in range(_fk, _hi_ext):
-        turn = _turns[_ti]
+        turn = _turns[_ti] if _own is None else _own[_ti - _fk]
         if _ti == _hi:
             _n_page = len(events)
         _tsnap[_ti] = ((_ri, _gi, _ei, _oi, _cgi), last_t, last_model)
@@ -91088,6 +91111,10 @@ class Handler(BaseHTTPRequestHandler):
                                       "application/json", cache="no-cache")
                 code, body = _session_by_fsid(fsid)
                 return self._send(code, json.dumps(body), "application/json", cache="no-cache")
+            if p == "/perf/holders":                          # what holds the memory, object by object (`romp perf holders`): counted in a
+                #                                               copy of this process, so only this thread waits (heap_holders.py)
+                return self._send(200, json.dumps(hhs.run(_own_modules(), resident=(_process_stats()["rss_kb"] or 0) * 1024,
+                                                               available=_mem_available_bytes())), "application/json", cache="no-cache")
             if p == "/perf":                                  # the kernel's performance counters (`romp perf`); shape: _PerfStats
                 snap = _PERF_STATS.snapshot(ring_all=(q.get("ring") or [""])[0] == "all")   # ?ring=all: the whole stage ring (T397)
                 if (q.get("stacks") or [""])[0] == "1":

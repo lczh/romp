@@ -11622,12 +11622,13 @@ def hydrate_text_reader_registered(fn):
     return fn.__code__ in _HYDRATE_TEXT_READERS
 
 
-def hydrate(atoms, rompuuid=None, by=None):
+def hydrate(atoms, rompuuid=None, by=None, keep=True):
     """Fill the bodies of the lazy atoms among `atoms` (a list, a turn's atoms, a whole session's turns) from their
     records on disk, one open per file and one seek-read per atom, through a byte-capped memo; returns how many
     atoms were filled. Every consumer that reads a pre-cut atom's message, toolUseResult or skillMd calls this first
     (a read without it raises LazyBodyRead). `rompuuid` names the session when the atoms carry none. The bytes read
-    are counted per caller (`by`, else the calling function's name) under asmCheckpoint.hydratedBy."""
+    are counted per caller (`by`, else the calling function's name) under asmCheckpoint.hydratedBy. `keep` False: a body
+    read here is not put in the memo (the caller renders it once, from atoms of its own); one the memo holds is served."""
     if isinstance(atoms, dict):
         atoms = [a for t in atoms.get("turns", []) for a in t["atoms"]]
     lazy = [a for a in atoms if isinstance(a, dict) and a.get("lazy") is not None]
@@ -11727,7 +11728,7 @@ def hydrate(atoms, rompuuid=None, by=None):
                 if rec.get("uuid") != a.get("uuid"):
                     raise LazyBodyRead("atom %s: the record at its offset is %s" % (a.get("uuid"), rec.get("uuid")))
                 body = _hydrate_fields(rec, lz)           # the memo's entry and this fill's source alike: a hit then fills
-                w = _decoded_size(body) + _HYDRATED_ENTRY_BYTES if u else 0   # exactly as a miss does. Weighed outside the
+                w = _decoded_size(body) + _HYDRATED_ENTRY_BYTES if u and keep else 0   # exactly as a miss does. Weighed outside the
                 #                                           memo's lock but inside the file's read stripe, where the put must
                 #                                           land for a waiting thread to find it: the walk costs from a tenth
                 #                                           of the decode (a long file text) to several times it (many small
@@ -11743,7 +11744,7 @@ def hydrate(atoms, rompuuid=None, by=None):
                     hbs = _ASM_CKPT_STATS.setdefault("hydratedByStage", {})   # T401: the same bytes under the calling thread's stage
                     hk = "%s:%s" % (_read_stage() or "none", by)
                     hbs[hk] = hbs.get(hk, 0) + ln
-                    if a.get("uuid"):
+                    if keep and a.get("uuid"):
                         _old = _HYDRATED.pop(a["uuid"], None)     # a peer that missed it too put it first: its weight leaves
                         if _old is not None:                      #  with it, and the entry goes to the young end
                             _HYDRATED_BYTES[0] -= _old[1]

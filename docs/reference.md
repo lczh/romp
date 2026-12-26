@@ -34,6 +34,7 @@ These are for scripting and for agents rather than daily use:
 | `romp url` | Print only the tokened dashboard URL, for piping |
 | `romp sessions [--json]` | The fleet with each session's state, identity colours, directory and backend |
 | `romp perf [--interval <s>] [--json [--walk] [--paths]]`, `romp perf log on\|off` | The kernel's performance counters as rates over two snapshots (below); `--json` prints one raw snapshot, `--walk` fills its two heap-wide gauges, and `--paths` adds the whole per-file read table without them; `log on\|off` turns the `romp-perf` stderr log on or off without a restart |
+| `romp perf holders [--json]` | What holds the kernel's memory, counted object by object in a copy of the process while the kernel goes on (below) |
 | `romp perf client [--minutes <n>] [--json]` | What the open dashboards' browsers spent on the frames they received (below): handler milliseconds per minute by frame type with window p50/p90/p99 and max, the worst minute's main-thread-free p90, long animation frames and their attributed callbacks, the worst minute, heap and DOM, the slowest frames, per dashboard and pane over the last `<n>` minutes (default 10) |
 | `romp api-health` | The API-health signal as JSON (see [The API-health signal](#the-api-health-signal)): per-credential, per-model-family retry and give-up rates over rolling windows, with a derived state |
 | `romp restart-metrics [--json] [--window day\|week] [--anchor D] [--since D] [--until D] [--tz Z] [--no-live]` | What kernel restarts do to the sessions (see [Restart metrics](#restart-metrics)): turns cut per restart and per window, outage and reconcile times, quiet-window waits, orphans and reaps, crash heals, redo cost, turn latency, per-session and kernel memory and CPU; a text summary per window, or the whole document as JSON |
@@ -3190,6 +3191,24 @@ table; `romp perf --json --paths` prints it with the whole table alone, so a
 sampler that diffs the table pays only its copy. If the kernel restarted between the two snapshots the counters have
 started over, so the command says so and exits non-zero instead of printing
 negative rates; a refused token is reported as such, not as a dead kernel.
+
+The snapshot's `heap` block weighs a few named caches by estimate.
+`romp perf holders` (`GET /perf/holders`) counts the objects themselves. The
+kernel forks a copy of its process, which takes about ten milliseconds, and the
+count runs there while the kernel goes on; the command waits for it, about a
+minute for ten million objects and two and a half at most. Meanwhile the
+machine needs about twice the kernel's size and more on top: where the free
+memory is known and short of that, the count is refused. One count runs at a
+time.
+
+Each object counts once, at the first holder that reaches it: `globals` are the
+kernel's modules' variables by name (for the largest, `alone` is what no other
+name holds, though a running session or task may), `code` what its classes and
+functions hold, and `elsewhere` what no name reaches; `garbage` is what nothing
+alive refers to. Functions, classes, an instance's own attribute
+table and what C libraries allocate are not counted, so the total is some
+percent under the heap's. The answer is names, dictionary keys that a thousand
+dictionaries share, counts and sizes, never a value.
 
 The snapshot's fields, all plain numbers (`ms` is milliseconds of wall time):
 

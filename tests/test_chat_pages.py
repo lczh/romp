@@ -294,6 +294,45 @@ class PagesEqualTheWhole(Harness):
         self.assertGreater(len(page), 0)
         self.assertLess(floor, len(em.parse_session(self.leaf, rompuuid=SID, candidate_files=[self.leaf], states=None, postal_log=[], now=NOW)["turns"]))
 
+    def test_a_page_leaves_no_body_behind(self):
+        # the warm rendered pages nobody asked for, and each body it read stayed in the tree's atom and in the hydrate memo: on a
+        # live kernel the memo stood at its 256 MB cap for them (2026-12-26). The page cache keeps the events; the bodies go
+        self.write(transcript(NOW - 86400, turns=120, compact_every=25))
+        self.document(); self.restored()
+        turns = km._parse(self.leaf, SID, NOW)["turns"]
+        pre = [i for i, t in enumerate(turns) if t["atoms"] and any(a.get("lazy") is not None for a in t["atoms"])]
+        self.assertGreater(len(pre), 8, "turns whose bodies are on disk")
+        lo, hi = pre[0], pre[7] + 1
+        kept = dict(em._HYDRATED)
+        first = km.build_session(SID, NOW, {}, page=(lo, hi))
+        self.assertEqual(dict(em._HYDRATED), kept, "nothing was put in the memo")
+        self.assertTrue(all(a.get("lazy") is not None for i in pre[:8] for a in turns[i]["atoms"] if a.get("type") in ("user", "assistant")),
+                        "and the tree's atoms are as they were")
+        n = em.asm_checkpoint_stats()["hydratedAtoms"]
+        self.assertGreater(n, 0)
+        em.hydrate([a for i in pre[:8] for a in turns[i]["atoms"]])       # bodies the tree holds already are served, and stay
+        held = len(em._HYDRATED)
+        self.assertGreater(held, len(kept))
+        read = em.asm_checkpoint_stats()["hydratedAtoms"]
+        again = km.build_session(SID, NOW, {}, page=(lo, hi))
+        self.assertEqual((again["events"], len(em._HYDRATED)), (first["events"], held))
+        self.assertLessEqual(em.asm_checkpoint_stats()["hydratedAtoms"], read + km._PAGE_FILL_TURNS * 4, "read from the disk again only past the page's own turns")
+
+    def test_nor_does_a_page_whose_notes_are_compared_with_the_replies_around_them(self):
+        self._with_notes()
+        whole = self.whole(); self.document(); self.restored()
+        turns = km._parse(self.leaf, SID, NOW)["turns"]
+        pre = [i for i, t in enumerate(turns) if any(a.get("lazy") is not None for a in t["atoms"])]
+        kept, out = dict(em._HYDRATED), []
+        unread = [a for i in pre for a in turns[i]["atoms"] if a.get("lazy") is not None]
+        for lo in range(0, pre[-1] + 1, 16):
+            out += _strip(km.build_session(SID, NOW, {}, page=(lo, min(lo + 16, pre[-1] + 1)))["events"])
+        self.assertEqual(dict(em._HYDRATED), kept, "nothing was put in the memo")
+        self.assertGreater(len(unread), 40)
+        self.assertEqual([a["uuid"] for a in unread if a.get("lazy") is None], [], "and the tree's atoms are as they were")
+        self.assertGreater(sum(e.get("kind") not in ("user", "assistant", "tool") for e in out), 0, "the notes are among them")
+        self.assertEqual([e["uuid"] for e in out], [e["uuid"] for e in whole[:len(out)]])
+
     def test_every_golden_compaction_scenario_pages_equal_its_whole(self):
         for name in sorted(G.SINGLE_FILE):                                 # every single-file scenario made to compact (stage 4a)
             with self.subTest(scenario=name):
