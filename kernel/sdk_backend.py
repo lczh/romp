@@ -7185,6 +7185,8 @@ class SdkSession:
         self._ctx_refreshing = False             # one get_context_usage control request in flight at a time
         self._ctx_refresh_again = False          # a refresh asked for WHILE one was in flight → run once more
         self._usage_refreshing = False           # one get_usage control request in flight at a time
+        self._usage_heard_at = 0.0               # when this CLI last heard from the API: how old its remembered usage is
+        self._usage_miss_at = 0.0                # when its last usage answer was no use (refresh_usage asks it last)
         self.retrying = False                        # an api_retry storm (API rate-limit/overload) is stalling the turn → 'retrying', not 'working'
         self.retry_count = 0                          # api_retry backoff attempts in the CURRENT storm; → the live 'attempt N' + the 'Recovered after N retries' note, reset each turn
         self.retry_info = None                        # the CURRENT storm's latest api_retry detail (attempt/max, error status+message, next-attempt epoch) → the chat retrying element's extra context (the user 2026-07-10); lives and dies with `retrying`
@@ -11198,8 +11200,9 @@ class SdkSession:
             self.backend._log("usage refresh (%s) failed: %s: %s" % (self.name, type(e).__name__, e))
         finally:
             self._usage_refreshing = False
-        if isinstance(r, dict):
-            self.backend._record_usage_snapshot(r)
+        used = isinstance(r, dict) and self.backend._record_usage_snapshot(
+            r, heard_at=getattr(self, "_usage_heard_at", 0.0)) is not False
+        self._usage_miss_at = 0.0 if used else time.time()
 
     def refresh_usage(self):
         """Thread-safe trigger for _do_refresh_usage (the kernel's /usage click path). Returns whether the
@@ -13204,6 +13207,9 @@ class SdkSession:
         if isinstance(msg, CommandLifecycle):
             self._on_command_lifecycle(msg)
             return
+        if getattr(msg, "rate_limit_info", None) is not None \
+                or (isinstance(msg, AssistantMessage) and getattr(msg, "model", "") != "<synthetic>"):
+            self._usage_heard_at = time.time()   # an API reply, whose usage numbers the CLI remembers (_record_usage_snapshot)
         if isinstance(msg, SystemMessage) and getattr(msg, "subtype", None) == "init":
             self._learn_lifecycle(msg.data if isinstance(getattr(msg, "data", None), dict) else {})   # before the hold is read
         if getattr(self, "inflight", None) == 0 and getattr(self, "_lock", None) is not None \
@@ -18908,7 +18914,9 @@ class SdkBackend:
         with self._lock:
             sessions = list(self.sessions.values())
         connected = [s for s in sessions if s.client and s.loop and not s.ended]
-        live = [s for s in connected if not s.api_key_auth]
+        # a session whose last answer was no use (a timeout, or numbers it remembered from before the reading on file)
+        # goes behind the others: the first session was asked every time, whatever it had answered
+        live = sorted((s for s in connected if not s.api_key_auth), key=lambda s: getattr(s, "_usage_miss_at", 0.0))
         if not live:
             # Every live session bills an API key (distinct from "no live sessions at all", which the
             # per-turn refreshes make unremarkable): nobody can poll the subscription windows, and the
@@ -19219,7 +19227,7 @@ class SdkBackend:
                   "this session bills an API key: its usage polls and rate-limit events are ignored"
                   if keyed else "subscription auth: this session's usage polls resume"))
 
-    def _record_usage_snapshot(self, r) -> None:
+    def _record_usage_snapshot(self, r, heard_at=None):
         """Fold a get_usage control-request snapshot into usage.json — EXACT utilization for every window,
         the /usage screen's own data (2026-07-02). rate_limits.limits[] maps: kind session → five_hour,
         weekly_all → seven_day, weekly_scoped whose scope.model.display_name says Fable → fable (the
@@ -19243,10 +19251,21 @@ class SdkBackend:
         utilization, currency; amounts in the currency's minor units), as answered. The answer carries no reset
         date, so the file is also rewritten when an answer lands in a later calendar month than the reading it
         holds (the browser dates the reset as Claude Code's own /usage screen does, the first of the next month): an
-        unchanged answer leaves the reading in the month it was taken, and a new month's needs its own stamp."""
+        unchanged answer leaves the reading in the month it was taken, and a new month's needs its own stamp.
+
+        AN ANSWER FROM THE CLI'S OWN MEMORY (the user 2026-12-25, whose weekly bar read 57% after a reset, against a
+        real 24%). When the CLI cannot reach the usage endpoint it answers with the windows its last API reply named:
+        five_hour, seven_day and model_scoped alone, none of the server body's other fields. Such an answer is as old as
+        that reply. One session, idle since before the reset, repeated its old number for hours, and each time it
+        replaced the reading a working session had just brought. `heard_at` is when the asked session last heard from
+        the API: numbers from memory older than the reading on file are dropped, newer ones are recorded as of that
+        moment. The numbers themselves cannot tell which is right: a reset granted inside a window keeps its reset time,
+        so the true reading may be the lower one. Returns False when the answer was no use, so the next refresh asks
+        another session first."""
         rl = r.get("rate_limits") if isinstance(r, dict) else None
         if not isinstance(rl, dict):
-            return
+            return False
+        from_memory = heard_at is not None and "limits" not in rl and "extra_usage" not in rl
         lims = rl.get("limits") if isinstance(rl.get("limits"), list) else []
 
         def _epoch(v):
@@ -19283,7 +19302,7 @@ class SdkBackend:
         none = (not out and not lims and "five_hour" in rl and "seven_day" in rl
                 and rl["five_hour"] is None and rl["seven_day"] is None)
         if not out and not none:
-            return
+            return False
         eu = rl.get("extra_usage") if none else None
         monthly = ({k: eu.get(k) for k in ("is_enabled", "monthly_limit", "used_credits", "utilization", "currency")}
                    if isinstance(eu, dict) else None)
@@ -19295,6 +19314,11 @@ class SdkBackend:
             except Exception:
                 cur = {}
             now = int(time.time())
+            ct = cur.get("t") if isinstance(cur.get("t"), (int, float)) else 0
+            if from_memory:
+                if heard_at < ct:
+                    return False
+                now = int(heard_at) or now
             data = {"t": now,
                     "acct": acct_digest(),   # whose reading this is — the kernel drops the bars the moment that login is gone
                     "five_hour": None if none else out.get("five_hour", cur.get("five_hour")),
@@ -19304,7 +19328,6 @@ class SdkBackend:
                 data["noWindows"] = True
             if monthly:
                 data["monthly"] = monthly
-            ct = cur.get("t") if isinstance(cur.get("t"), (int, float)) else 0
             same_month = time.strftime("%Y-%m", time.localtime(ct)) == time.strftime("%Y-%m", time.localtime(now))
             if all(data.get(k) == cur.get(k) for k in ("five_hour", "seven_day", "fable", "noWindows", "monthly")) \
                     and (not none or (data["acct"] == cur.get("acct") and (not monthly or same_month))):

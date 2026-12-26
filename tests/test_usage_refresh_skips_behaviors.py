@@ -23,6 +23,7 @@ import json
 import os
 import sys
 import tempfile
+import types
 import unittest
 from pathlib import Path
 
@@ -86,6 +87,117 @@ class UsageRefreshAsksOnlyForRateLimits(unittest.TestCase):
         usage = json.loads((Path(self.d) / "usage.json").read_text())
         self.assertEqual(((usage.get("five_hour") or {}).get("pct"), (usage.get("seven_day") or {}).get("pct")), (37, 12),
                          "the snapshot came from rate_limits alone: %r" % usage)
+
+
+def _remembered(week, fable=None):
+    """The answer of a CLI that could not reach the usage endpoint: the windows its last API reply named, nothing else."""
+    rl = {"seven_day": {"utilization": week, "resets_at": "2027-03-08T03:00:00.000Z"}}
+    if fable is not None:
+        rl["model_scoped"] = [{"display_name": "Fable", "utilization": fable, "resets_at": "2027-03-08T03:00:00.000Z"}]
+    return {"rate_limits": rl, "behaviors": None}
+
+
+def _served(week, fable=0):
+    """The usage endpoint's own body (a shortened one): limits[] and the documented fields."""
+    at = "2027-03-08T03:00:00+00:00"
+    return {"rate_limits": {
+        "five_hour": None, "seven_day": {"utilization": week, "resets_at": at}, "extra_usage": None,
+        "limits": [{"kind": "weekly_all", "percent": week, "resets_at": at, "scope": None},
+                   {"kind": "weekly_scoped", "percent": fable, "resets_at": at,
+                    "scope": {"model": {"display_name": "Fable"}}}]}, "behaviors": None}
+
+
+class NumbersFromMemory(unittest.TestCase):
+    """The weekly bar after a reset (the user 2026-12-25): it read 57% against a real 24%. A CLI that cannot reach the
+    usage endpoint answers with the numbers of its last API reply, and a session idle since before the reset gave its old
+    number again and again. A remembered answer is as old as the reply it came with, and counts as that old."""
+
+    def setUp(self):
+        self.d = tempfile.mkdtemp()
+        (Path(self.d) / "session-hosts").write_text("off\n")
+        self.be = sb.SdkBackend(self.d, "/bin/true", lambda *a, **k: None, log=lambda *a, **k: None)
+        self.idle, self.busy = self._session("idle"), self._session("busy")
+        self.clock = 1_800_000_000.0
+        self._time = sb.time.time
+        sb.time.time = lambda: self.clock
+        self.addCleanup(setattr, sb.time, "time", self._time)
+
+    def _session(self, name):
+        s = sb.SdkSession(self.be, {"sid": name, "name": name, "cwd": self.d})
+        s.api_key_auth = False
+        return s
+
+    def _reply(self, s, model="claude-opus-4-8"):
+        s._on_message(_Reply(model), _Reply, _Never, _Never)
+
+    def _answer(self, s, answer, after=60):
+        self.clock += after
+        s.client = _Client(_Query(answer))
+        asyncio.run(s._do_refresh_usage())
+        u = json.loads((Path(self.d) / "usage.json").read_text())
+        return (u.get("seven_day") or {}).get("pct"), (u.get("fable") or {}).get("pct")
+
+    def test_an_idle_session_does_not_bring_back_the_number_from_before_a_reset(self):
+        self._reply(self.idle)
+        self.assertEqual(self._answer(self.idle, _remembered(57)), (57, None), "its own reply is the newest word so far")
+        self.assertEqual(self._answer(self.busy, _served(2, 1)), (2, 1), "the reset: a lower number, the same reset time")
+        for _ in range(3):
+            self.assertEqual(self._answer(self.idle, _remembered(57)), (2, 1), "57 is from before the reading on file")
+        self._reply(self.busy)
+        self.assertEqual(self._answer(self.busy, _remembered(3, 2), after=1), (3, 2), "a working session's are current")
+        self.assertEqual(self._answer(self.idle, _remembered(57)), (3, 2))
+        self.assertEqual(self._answer(self.idle, _served(4, 2)), (4, 2), "what the endpoint says counts, whoever asked")
+
+    def test_a_remembered_limit_does_not_come_back_either(self):
+        self._reply(self.idle)
+        self._answer(self.idle, _remembered(100))
+        self._answer(self.busy, _served(0))
+        self.assertEqual(self._answer(self.idle, _remembered(100))[0], 0, "at 100 romp pauses every retry and judge")
+
+    def test_of_two_remembered_answers_the_later_reply_wins(self):
+        self._reply(self.idle)
+        self.clock += 600
+        self._reply(self.busy)
+        self.assertEqual(self._answer(self.busy, _remembered(20)), (20, None))
+        self.assertEqual(self._answer(self.idle, _remembered(12)), (20, None), "its reply came ten minutes earlier")
+        self._reply(self.idle)
+        self.assertEqual(self._answer(self.idle, _remembered(21)), (21, None), "it has heard from the API since")
+
+    def test_only_an_api_reply_dates_the_numbers(self):
+        self._reply(self.busy, model="<synthetic>")
+        self.assertEqual(self.busy._usage_heard_at, 0.0, "the CLI's own error line carries no usage")
+        self._reply(self.busy)
+        self.assertEqual(self.busy._usage_heard_at, self.clock)
+        self.clock += 5
+        self.busy._on_message(types.SimpleNamespace(rate_limit_info=types.SimpleNamespace(
+            rate_limit_type="seven_day", status="allowed", utilization=None, resets_at=None)), _Never, _Never, _Never)
+        self.assertEqual(self.busy._usage_heard_at, self.clock)
+
+    def test_a_session_whose_answer_was_no_use_is_asked_last(self):
+        asked = []
+        for s in (self.idle, self.busy):
+            s.client, s.loop, s.ended = object(), object(), False
+            s.refresh_usage = lambda s=s: asked.append(s.name) or True
+        self.be.sessions = {"idle": self.idle, "busy": self.busy}
+        self.be.refresh_usage()
+        self._answer(self.busy, _served(2))
+        self._answer(self.idle, _remembered(57))
+        self.be.refresh_usage()
+        self._answer(self.busy, {"rate_limits": None})
+        self.be.refresh_usage()
+        self._answer(self.idle, _served(3))
+        self.be.refresh_usage()
+        self.assertEqual(asked, ["idle", "busy", "idle", "idle"], "both missed: the one that missed longer ago first")
+
+
+class _Never:
+    pass
+
+
+class _Reply:
+    def __init__(self, model):
+        self.model, self.content = model, []
+
 
 
 if __name__ == "__main__":
