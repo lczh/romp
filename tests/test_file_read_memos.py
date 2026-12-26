@@ -13,11 +13,18 @@ running stage incomplete); a malformed line is skipped; the memos are bounded; t
 fresh object; the switched callers; a rebound root forgets; the counters; two fills at the cap on two
 threads neither raise nor overflow it.
 
+Since 2026-12-25 (what an idle judge pass redid with nothing changed): the three caption answers are kept beside the
+parsed rows (CaptionAnswers), a states log's resume rows are read once per version of the log (LineageMemo), and the
+small files read on every call, auto-nudge.json and the registry rows, are decoded only when their bytes differ
+(DecodedOnce). Each is held against the computation it replaces, kept here, over many made-up histories.
+
 Synthetic ids under a private synthetic sid; a temp state root."""
 import json
 import os
+import random
 import tempfile
 import threading
+import time
 import unittest
 from romp_load import load_source
 from pathlib import Path
@@ -55,6 +62,7 @@ class _Memo(unittest.TestCase):
         for d in (jd._CAPTIONS_STATS, jd._GOALARCH_STATS):
             for k in d:
                 d[k] = 0
+        jd._LINEAGE_MEMO.clear(); jd._DECODED_MEMO.clear()
 
     def append(self, *rows, mtime=None):
         with self.cap.open("a") as f:
@@ -169,6 +177,374 @@ class CaptionsMemo(_Memo):
             self.assertNotIn("11111111-2222-3333-4444-666666666610", jd._CAPTIONS_MEMO)
         finally:
             jd._FILE_MEMO_MAX = saved
+
+
+def _put(path, text, how, mtime_ns=None):
+    """Write `text` at `path` in place ("in place") or by a renamed temp ("rename"), then put the modification time at
+    `mtime_ns` when given."""
+    if how == "rename":
+        tmp = path.with_name(path.name + ".tmp")
+        tmp.write_text(text)
+        if mtime_ns is not None:
+            os.utime(tmp, ns=(mtime_ns, mtime_ns))
+        os.replace(tmp, path)
+    else:
+        with open(path, "r+" if path.exists() else "w") as f:
+            f.write(text); f.truncate()
+        if mtime_ns is not None:
+            os.utime(path, ns=(mtime_ns, mtime_ns))
+
+
+class CaptionAnswers(_Memo):
+    """The three answers beside the parsed rows (2026-12-25)."""
+
+    def _three(self):
+        return jd.captioned_ids(SID), jd._live_natoms(SID), jd.session_turn_captions(SID)
+
+    def test_the_answers_equal_the_walks_over_random_growing_files(self):
+        for seed in range(25):
+            rng = random.Random(seed)
+            if self.cap.exists():
+                self.cap.unlink()
+            self.append()
+            for step in range(30):
+                op = rng.random()
+                if op < 0.8:
+                    row = {"id": "%s:s%d" % (SID, rng.randint(0, 12)), "grain": rng.choice(("turn", "segment", "prompt")), "t": T0 + rng.randint(0, 50),
+                           "caption": rng.choice(("", "wired the banner", "checked the cap %d" % step))}
+                    if rng.random() < 0.3:
+                        row.update(live=True, natoms=rng.randint(1, 40))
+                    if rng.random() < 0.1:
+                        row.pop(rng.choice(("id", "t", "grain")))
+                    self.append(row if rng.random() < 0.9 else rng.choice(("{not json", "")))
+                elif op < 0.9:                              # cut back to a shorter file, as a restored copy would be
+                    data = self.cap.read_bytes()
+                    os.truncate(self.cap, len(data) - rng.randint(0, len(data) // 2))
+                    if self.cap.stat().st_size and not self.cap.read_bytes().endswith(b"\n"):
+                        self.append("")                     # the torn last line stays, ended
+                else:                                       # another file of the same length and time takes its place
+                    a, b = ("banner", "ledger") if "banner" in self.cap.read_text() else ("ledger", "banner")
+                    _put(self.cap, self.cap.read_text().replace(a, b), "rename", self.cap.stat().st_mtime_ns)
+                for _ in range(2):
+                    self.assertEqual(self._three(), self.direct(), (seed, step))
+
+    def test_each_answer_is_worked_out_once_per_version_of_the_file(self):
+        self.append(*CaptionsMemo.ROWS)
+        ids, live = jd.captioned_ids(SID), jd._live_natoms(SID)
+        turns = jd._captions_rows(SID).turns
+        self.assertIsNone(turns, "nobody asked for the turn captions yet")
+        jd.session_turn_captions(SID)
+        turns = jd._captions_rows(SID).turns
+        self.assertIs(jd.captioned_ids(SID), ids)
+        self.assertIs(jd._live_natoms(SID), live)
+        jd.session_turn_captions(SID)
+        self.assertIs(jd._captions_rows(SID).turns, turns)
+        self.append({"id": SID + ":s9", "grain": "turn", "t": T0 + 60, "caption": "a later turn"})
+        self.assertIn(SID + ":s9", jd.captioned_ids(SID))
+        self.assertNotIn(SID + ":s9", ids, "the earlier version's answer is that version's")
+
+    def test_a_caller_cannot_change_what_the_next_one_gets(self):
+        self.append(*CaptionsMemo.ROWS)
+        expected = self.direct()
+        ids, live, turns = self._three()
+        with self.assertRaises(AttributeError):
+            ids.add("x")
+        with self.assertRaises(TypeError):
+            live["x"] = 1
+        turns.append("x"); turns.sort(reverse=True)
+        self.assertEqual(self._three(), expected)
+        self.assertEqual((jd.captioned_ids("no-such"), jd._live_natoms("no-such"), jd.session_turn_captions("no-such")), (set(), {}, []))
+
+    def test_readers_on_many_threads_beside_a_writer_see_whole_versions(self):
+        self.append({"id": "u0", "grain": "turn", "t": 0, "caption": "c0"})
+        stop, bad = threading.Event(), []
+
+        def read():
+            low = 0
+            while not stop.is_set():
+                ids, turns = jd.captioned_ids(SID), jd.session_turn_captions(SID)
+                n = len(ids)
+                if n < low or ids != {"u%d" % i for i in range(n)} or turns != ["c%d" % i for i in range(len(turns))] or len(turns) < n:
+                    bad.append((low, n, len(turns)))
+                low = n
+        threads = [threading.Thread(target=read) for _ in range(4)]
+        for t in threads:
+            t.start()
+        try:
+            for i in range(1, 80):
+                jd.append_caption(SID, "u%d" % i, "turn", i, "c%d" % i)
+        finally:
+            stop.set()
+            for t in threads:
+                t.join(20)
+        self.assertEqual(bad, [])
+        self.assertEqual(len(jd.captioned_ids(SID)), 80)
+
+
+class LineageMemo(_Memo):
+    """resume_lineage reads a states log once per version of it (2026-12-25)."""
+
+    def setUp(self):
+        super().setUp()
+        jd.STATESDIR.mkdir(parents=True, exist_ok=True)
+        self.log = jd.STATESDIR / (SID + ".jsonl")
+
+    @staticmethod
+    def _walk(log):
+        """The rows as every call read them until 2026-12-25."""
+        out = []
+        try:
+            lines = log.read_text().splitlines()
+        except OSError:
+            return []
+        for line in lines:
+            try:
+                r = json.loads(line)
+            except Exception:
+                continue
+            rf = r.get("resumeFork")
+            if isinstance(rf, dict) and rf.get("from") and rf.get("to"):
+                out.append({"from": str(rf["from"]), "to": str(rf["to"]), "t": r.get("t")})
+        return out
+
+    @staticmethod
+    def _fork(a, b, t=T0):
+        return json.dumps({"t": t, "resumeFork": {"from": a, "to": b}}) + "\n"
+
+    def _past_the_clock(self, act):
+        """Run `act` until the file's change time has moved: a file system may stamp from a clock of a few milliseconds, and
+        no stat can tell two versions of equal size within one tick of it. The log's own writers append."""
+        c0 = os.stat(self.log).st_ctime_ns
+        act()
+        while os.stat(self.log).st_ctime_ns == c0:
+            time.sleep(0.002)
+            act()
+
+    def test_the_rows_equal_the_walk_over_random_histories(self):
+        for seed in range(25):
+            rng = random.Random(seed)
+            for step in range(25):
+                op = rng.random()
+                text = self.log.read_text() if self.log.exists() else ""
+                if op < 0.7 or not text:
+                    with self.log.open("a") as f:
+                        f.write(rng.choice((json.dumps({"t": T0 + step, "state": "idle"}) + "\n", self._fork("a%d" % step, "b%d" % rng.randint(0, 9), T0 + step),
+                                            json.dumps({"resumeFork": {"from": "a"}}) + "\n", "{torn\n", json.dumps({"resumeFork": "x"}) + "\n")))
+                elif op < 0.8:
+                    os.truncate(self.log, rng.randint(0, len(text)))
+                elif op < 0.95:                             # the same length and modification time, other rows
+                    how, mt = rng.choice(("in place", "rename")), self.log.stat().st_mtime_ns
+                    self._past_the_clock(lambda: _put(self.log, text.replace('"b', '"c') if '"b' in text else text.replace('"c', '"b'), how, mt))
+                else:
+                    self.log.unlink()
+                want = self._walk(self.log)
+                self.assertEqual((jd.resume_lineage(SID), jd.resume_lineage(SID)), (want, want), (seed, step))
+
+    def test_a_log_is_read_once_until_it_moves(self):
+        self.log.write_text(self._fork("a", "b") * 3)
+        reads, real = [], Path.read_text
+        with patch.object(Path, "read_text", lambda p, *a, **k: (reads.append(p.name), real(p, *a, **k))[1]):
+            for _ in range(5):
+                self.assertEqual(len(jd.resume_lineage(SID)), 3)
+            self.assertEqual(reads, [SID + ".jsonl"])
+            with self.log.open("a") as f:
+                f.write(self._fork("b", "c"))
+            self.assertEqual([r["to"] for r in jd.resume_lineage(SID)], ["b", "b", "b", "c"], "the new row is seen at once")
+            self.assertEqual(len(reads), 2)
+
+    def test_a_same_size_rewrite_that_puts_the_time_back_is_met_in_place_and_by_rename(self):
+        for how in ("in place", "rename"):
+            with self.subTest(how=how):
+                _put(self.log, self._fork("a", "b"), "rename")
+                st = os.stat(self.log)
+                self.assertEqual(jd.resume_lineage(SID)[0]["to"], "b")
+                self._past_the_clock(lambda: _put(self.log, self._fork("a", "c"), how, st.st_mtime_ns))
+                now = os.stat(self.log)
+                self.assertEqual((now.st_mtime_ns, now.st_size), (st.st_mtime_ns, st.st_size), "premise")
+                self.assertEqual(jd.resume_lineage(SID)[0]["to"], "c")
+
+    def test_a_row_landing_during_the_read_is_met_by_the_next_call(self):
+        self.log.write_text(self._fork("a", "b"))
+        real, landed = Path.read_text, []
+
+        def read_then_append(p, *a, **k):
+            data = real(p, *a, **k)
+            if not landed:
+                landed.append(1)
+                with p.open("a") as f:
+                    f.write(self._fork("b", "c"))
+            return data
+        with patch.object(Path, "read_text", read_then_append):
+            self.assertEqual([r["to"] for r in jd.resume_lineage(SID)], ["b"], "what the read saw")
+        self.assertEqual([r["to"] for r in jd.resume_lineage(SID)], ["b", "c"])
+
+    def test_the_rows_are_the_callers_own(self):
+        self.log.write_text(self._fork("a", "b"))
+        for _ in range(2):                                  # what the first read hands out, then what the memo hands out
+            got = jd.resume_lineage(SID)
+            got[0]["to"] = "z"; got.append("x")
+        self.assertEqual(jd.resume_lineage(SID), self._walk(self.log))
+
+    def test_an_absent_or_unreadable_log_is_empty_and_never_kept(self):
+        self.assertEqual(jd.resume_lineage(SID), [])
+        self.log.write_text(self._fork("a", "b"))
+        self.assertEqual(len(jd.resume_lineage(SID)), 1)
+        self.log.unlink()
+        self.assertEqual((jd.resume_lineage(SID), jd._LINEAGE_MEMO), ([], {}), "gone: its rows go too, before a new file can take its inode")
+        self.log.write_text(self._fork("a", "b"))
+
+        def refuse(p, *a, **k):
+            raise PermissionError(13, "synthetic")
+        with patch.object(Path, "read_text", refuse):
+            self.assertEqual(jd.resume_lineage(SID), [])
+        self.assertEqual(jd._LINEAGE_MEMO, {})
+        self.assertEqual(len(jd.resume_lineage(SID)), 1, "readable again under the same stat: read")
+
+    def test_the_memo_is_bounded_and_a_rebound_root_forgets_it(self):
+        with patch.object(jd, "_FILE_MEMO_MAX", 3):
+            for i in range(5):
+                (jd.STATESDIR / ("s%d.jsonl" % i)).write_text(self._fork("a", "b"))
+                jd.resume_lineage("s%d" % i)
+            self.assertEqual(len(jd._LINEAGE_MEMO), 3)
+        jd._DECODED_MEMO["x"] = (b"1", 1)
+        jd._rebind_state(Path(self.td.name))
+        self.assertEqual((jd._LINEAGE_MEMO, jd._DECODED_MEMO), ({}, {}))
+
+
+class DecodedOnce(_Memo):
+    """auto-nudge.json and the registry rows: read on every call, decoded when their bytes differ (2026-12-25)."""
+
+    def setUp(self):
+        super().setUp()
+        self.nudge = jd.STATE / "auto-nudge.json"
+        self.reg = jd.STATE / "sdk" / (SID + ".json")
+        self.reg.parent.mkdir(parents=True, exist_ok=True)
+        jd._judge_ctx.stage_incomplete = False
+
+    @staticmethod
+    def _nudge_doc(n, why="waiting on the closer"):
+        return json.dumps({"enabled": True, "nudged": {"x": 1}, "deferred": {
+            "%s:g%d" % (SID, i): {"why": why, "at": T0 + i} for i in range(n)}})
+
+    def _old(self):
+        """The three answers as each call worked them out until 2026-12-25: spawnedAt, the epoch, the stall slice."""
+        def doc(p):
+            return json.loads(p.read_text())
+        try:
+            v = doc(self.reg).get("spawnedAt")
+            spawned = v if isinstance(v, (int, float)) else None
+        except FileNotFoundError:
+            spawned = None
+        except (ValueError, AttributeError):
+            spawned = "raises"
+        try:
+            v = doc(self.reg).get("spawnedAt")
+            sp = v if isinstance(v, (int, float)) else None
+        except Exception:
+            sp = None
+        try:
+            d = doc(self.nudge)
+            rows = ((d.get("deferred") if isinstance(d, dict) else None) or {}).items()
+            stall = tuple(sorted((g, r["why"], r["at"]) for g, r in rows if g.startswith(SID + ":") and r["why"] not in jd.WHY_IN_FLIGHT))
+        except FileNotFoundError:
+            stall = ()
+        except ValueError:
+            stall = "raises"
+        return spawned, sp, stall
+
+    def _now(self):
+        def ask(fn):
+            try:
+                return fn(SID)
+            except OSError:
+                return "raises"
+        return ask(jd._reg_spawned_at), jd._cli_epoch(SID), ask(jd._stall_slice)
+
+    def test_the_answers_equal_the_old_reads_over_random_rewrites(self):
+        for seed in range(25):
+            rng = random.Random(seed)
+            for step in range(25):
+                p = rng.choice((self.nudge, self.reg))
+                if rng.random() < 0.1:
+                    p.unlink(missing_ok=True)
+                elif p is self.reg:
+                    text = rng.choice((json.dumps({"spawnedAt": T0 + rng.randint(0, 9), "cwd": "/x"}), json.dumps({"cwd": "/xyz"}),
+                                       json.dumps({"spawnedAt": "soon"}), "[1]", "{torn", ""))
+                    _put(p, text, rng.choice(("in place", "rename")), rng.choice((None, T0 * 10**9)))
+                else:
+                    text = rng.choice((self._nudge_doc(rng.randint(0, 3), rng.choice(("why-a", "why-b", jd.WHY_JUDGING))), "[]", "{torn"))
+                    _put(p, text, rng.choice(("in place", "rename")), rng.choice((None, T0 * 10**9)))
+                want = self._old()
+                self.assertEqual((self._now(), self._now()), (want, want), (seed, step))
+
+    def test_a_rewrite_no_stat_shows_is_met(self):
+        # the fixture that made a stat-keyed memo wrong (2026-09-07): the same length, the same modification time, written in place
+        for how in ("in place", "rename"):
+            for p, a, b, ask in ((self.reg, json.dumps({"spawnedAt": 111}), json.dumps({"spawnedAt": 222}), jd._reg_spawned_at),
+                                 (self.nudge, self._nudge_doc(1, "why-a"), self._nudge_doc(1, "why-b"), jd._stall_slice)):
+                with self.subTest(how=how, file=p.name[-10:]):
+                    _put(p, a, "rename", T0 * 10**9)
+                    first = ask(SID)
+                    st = os.stat(p)
+                    _put(p, b, how, T0 * 10**9)
+                    self.assertEqual((os.stat(p).st_mtime_ns, os.stat(p).st_size), (st.st_mtime_ns, st.st_size), "premise")
+                    self.assertNotEqual(ask(SID), first)
+                    self.assertEqual(self._now(), self._old())
+
+    def test_ten_sessions_asking_three_times_decode_the_file_once(self):
+        self.nudge.write_text(self._nudge_doc(2))
+        self.reg.write_text(json.dumps({"spawnedAt": T0}))
+        real, decoded = json.loads, []
+        with patch.object(json, "loads", lambda s, *a, **k: (decoded.append(s), real(s, *a, **k))[1]):
+            for i in range(10):
+                for _ in range(3):
+                    jd._stall_slice(SID if i == 0 else "other-%d" % i)
+            for _ in range(3):
+                jd._reg_spawned_at(SID); jd._cli_epoch(SID)
+        self.assertEqual(len(decoded), 2, "each file once, read every time")
+
+    def test_what_a_caller_does_to_its_answer_stays_with_it(self):
+        self.nudge.write_text(self._nudge_doc(2))
+        want = jd.stalled_facts(SID)
+        got = jd.stalled_facts(SID)
+        got[SID + ":g0"]["why"] = "x"; got.clear()
+        self.assertEqual(jd.stalled_facts(SID), want)
+        self.assertEqual(json.loads(self.nudge.read_text()), jd._loads_once(str(self.nudge), self.nudge.read_bytes()))
+
+    def test_bytes_that_do_not_decode_raise_every_time_and_are_not_kept(self):
+        for p, ask, err in ((self.reg, jd._reg_spawned_at, "reg-unreadable"), (self.nudge, jd._stall_slice, "stall-unreadable")):
+            for bad in (b"{torn", b'{"spawnedAt": "\xff"}'):
+                p.write_bytes(bad)
+                for _ in range(2):
+                    jd._judge_ctx.stage_incomplete = False
+                    self.assertRaises(OSError, ask, SID)
+                    self.assertTrue(jd._judge_ctx.stage_incomplete, "the running stage is marked incomplete")
+                self.assertNotIn(str(p), jd._DECODED_MEMO)
+            rows = [json.loads(l) for l in jd.ERRORS.read_text().splitlines()]
+            self.assertEqual(sum(r["err"] == err for r in rows), 1, "one row for the episode")
+
+    def test_readers_on_many_threads_beside_a_writer_get_one_version_or_the_other(self):
+        docs = [json.dumps({"spawnedAt": T0 + i, "cwd": "/x" * i}) for i in range(4)]
+        self.reg.write_text(docs[0])
+        stop, bad = threading.Event(), []
+
+        def read():
+            while not stop.is_set():
+                v = jd._reg_spawned_at(SID)
+                if v not in range(T0, T0 + 4):
+                    bad.append(v)
+        threads = [threading.Thread(target=read) for _ in range(4)]
+        for t in threads:
+            t.start()
+        try:
+            for i in range(300):
+                _put(self.reg, docs[i % 4], "rename")
+        finally:
+            stop.set()
+            for t in threads:
+                t.join(20)
+        self.assertEqual(bad, [])
+        self.assertEqual(jd._reg_spawned_at(SID), T0 + 299 % 4)
 
 
 class GoalArchiveMemo(_Memo):

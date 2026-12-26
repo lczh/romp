@@ -90,8 +90,8 @@ plus NOT_CONSUMED among the readers, so a feed helper that starts calling an OFF
 
 A registry RECEIVER is one of these shapes, and no other (the rule is pinned on a synthetic module, shape by
 shape): a call to _thread_reg or _thread_reg_read (and `[1]` of the latter's pair); a call whose callee's last name
-is read_reg (`sbm.read_reg`, `read_reg`); a json.load or json.loads, or a def nested in the function that calls
-one, whose argument is the registry path (the "sdk" path segment, SDKDIR, or a name bound, transitively, from an
+is read_reg (`sbm.read_reg`, `read_reg`); a json.load, a json.loads or the judge's _loads_once (the decode kept
+while the bytes stand, 2026-12-25), or a def nested in the function that calls one, whose argument is the registry path (the "sdk" path segment, SDKDIR, or a name bound, transitively, from an
 expression naming them: the path, its text, a scandir or glob over the directory, an open's handle); a parameter
 named `reg`; a parameter some function in the census passes a receiver to, under any name, whether a top-level
 function or a def nested in the caller (to a fixpoint); a dict() or .copy() copy of a receiver, a dict display
@@ -270,7 +270,7 @@ FULL_ROW = {"state": "working", "since": 1781100000, "model": "opus", "effort": 
 # ── the SDK registry's field census (the module docstring's REGISTRY CENSUS, 2026-09-18) ──────────────────
 REG_READERS = ("_thread_reg", "_thread_reg_read")        # the kernel's shared readers of the registry record
 REG_BACKEND_READER = "read_reg"                           # the backend module's reader, matched as a callee's LAST name (sbm.read_reg)
-REG_DECODERS = ("json.load", "json.loads")                # a decode is a receiver when its argument is the registry path
+REG_DECODERS = ("json.load", "json.loads", "_loads_once")   # a decode is a receiver when its argument is the registry path
 FEED_CUT = ("_sdk_locked", "_codex")                      # the backend constructors: reached by the feed walk, never expanded (their
 #                                                           edges hand the kernel's callbacks to the backend; none is a derivation call)
 # the readers a feed derivation reaches, reader -> the fields it names; their union IS _FEED_REG_FIELDS
@@ -573,7 +573,7 @@ def _sdk_path_names(fn):
 
 
 def _decoders(fn):
-    """json.load and json.loads, plus every def nested in the body that calls one (a local `_load(p)`)."""
+    """The REG_DECODERS, plus every def nested in the body that calls one (a local `_load(p)`)."""
     names = set(REG_DECODERS)
     for n in ast.walk(fn):
         if isinstance(n, ast.FunctionDef) and n is not fn and any(
@@ -1102,7 +1102,7 @@ class RegAllowList(unittest.TestCase):
         """The rule on a synthetic module, shape by shape, so a regression to a narrower reader fails here rather
         than passing a read unclassified: a call's method, a bool-op over a call, the pair's unpack (get, `in`,
         item), the pair's `[1]`, a with-as handle of an open on the registry path, a text read from the path then
-        decoded, a dict() copy, a nested decoder over a glob of the directory, a comprehension of records and a
+        decoded (by json.loads and by _loads_once), a dict() copy, a nested decoder over a glob of the directory, a comprehension of records and a
         comprehension over it, a .copy(), the backend module's read_reg under an alias and bare, a receiver handed
         to a nested def's parameter, a `{**reg}` merge, a walrus's own get and the name it bound, an attribute
         target (`self.reg`) in the same method, a record handed on to a top-level function by position and by
@@ -1124,6 +1124,7 @@ class RegAllowList(unittest.TestCase):
                 raw = p.read_text()
                 rec = json.loads(raw)
                 h = rec.get("h")
+                m0 = _loads_once(str(p), raw).get("m0")
                 copy = dict(reg)
                 k = copy.get("k")
                 def _load(q):
@@ -1149,7 +1150,7 @@ class RegAllowList(unittest.TestCase):
                 memo = _thread_reg_memo.get("no5")
                 two(sid, reg)
                 three(sid, record=reg)
-                return a, b, c, d, e, f, g, h, k, j, m1, m2, m3, m4, m5, m6, m7, m8, led, nested, other, row, memo
+                return a, b, c, d, e, f, g, h, k, j, m0, m1, m2, m3, m4, m5, m6, m7, m8, led, nested, other, row, memo
 
             def two(sid, rec=None):
                 return (rec if rec is not None else _thread_reg(sid) or {}).get("i")
@@ -1168,7 +1169,7 @@ class RegAllowList(unittest.TestCase):
         census = _registry_census(_census_functions([("", src)]))
         self.assertEqual(set(census), {"one", "two", "three", "four", "Holder.load"})
         self.assertEqual(set(census["one"]), {"a", "b", "c", "d", "e", "f", "g", "h", "k", "j", "led",
-                                              "m1", "m2", "m3", "m4", "m5", "m6", "m7", "m8"})
+                                              "m0", "m1", "m2", "m3", "m4", "m5", "m6", "m7", "m8"})
         self.assertEqual((census["one"]["d"], census["one"]["e"], census["one"]["a"]),
                          (frozenset({"in"}), frozenset({"item"}), frozenset({"get"})))
         self.assertEqual((set(census["two"]), set(census["three"]), set(census["four"]), set(census["Holder.load"])),

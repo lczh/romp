@@ -4890,7 +4890,15 @@ The snapshot's fields, all plain numbers (`ms` is milliseconds of wall time):
   and `settled`, the hits answered without reading the file because an earlier
   read matched once the filesystem clock had passed the file's change stamp,
   with `entries`, `bytes` and `off`); `chain` is the write-moment chain memo
-  (`hit`, `miss`, `populate`, `bypass`); `convergeDeclined` counts the main
+  (`hit`, `miss`, `populate`, `bypass`); `leafRewind` is the rewind check's
+  reading of a session's current transcript, taken from the chain verdicts it
+  has just computed when that transcript is the session's only file and no
+  resume is on record: `used` counts the answers taken that way, `checked` the
+  ones for which the file was walked as well and the two compared (a session's
+  first and every sixteenth after it), `differed` the checks that disagreed,
+  `moved` the ones that disagreed because the file grew in between, and `off`
+  is 1 once a check has disagreed, after which every file is walked until the
+  kernel restarts; `convergeDeclined` counts the main
   converges that asked no restart because this kernel was already leaving (the
   exit path held the lock: before the pull, the row's `phase` is before-pull
   with the target it did not pull, and the next kernel converges on its own;

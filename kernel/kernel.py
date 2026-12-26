@@ -600,7 +600,9 @@ class _PerfStats:
                                    (_goals_memo_report: hit, miss, fail, evict, punch, skip, entries,
                                    bytes, unowned), the pusher's shared read-only store cache
                                    (judge.shared_store_stats) and the write-moment chain memo
-                                   (judge.chain_memo_stats); intrMarks / statesOverlay: the
+                                   (judge.chain_memo_stats); leafRewind: the rewind check's leaf
+                                   answered from those verdicts, its checks and differences
+                                   (judge.leaf_rewind_stats); intrMarks / statesOverlay: the
                                    interrupt-marks memo (_intr_marks_memo_report: hit, miss, evict,
                                    entries) and the awaiting overlay's states-log fold
                                    (_states_overlay_report: hit, append, refold, fail, evict,
@@ -1463,7 +1465,8 @@ class _PerfStats:
         # interrupt-marks memo and the awaiting overlay's states-log fold, each with its counters and occupancy.
         memos = {}
         for key, read in (("pass", _goals_memo_report), ("shared", jd.shared_store_stats),
-                          ("chain", jd.chain_memo_stats), ("courierSkip", jd.courier_skip_stats),
+                          ("chain", jd.chain_memo_stats), ("leafRewind", jd.leaf_rewind_stats),   # the rewind check's leaf answered from the chain's verdicts (2026-12-25)
+                          ("courierSkip", jd.courier_skip_stats),
                           ("backref", jd.backref_memo_stats), ("captions", jd.captions_memo_stats),
                           ("goalArchive", jd.goal_archive_memo_stats), ("plannerSkip", jd.planner_skip_stats),
                           ("liftGate", _lift_gate_report), ("bgTops", _bg_tops_report),

@@ -15,7 +15,7 @@ CLI:
 """
 import collections
 import shlex
-import contextlib, copy, hashlib, json, os, pickle, re, secrets, shutil, signal, stat, sys, time, subprocess, threading, traceback, importlib.util
+import contextlib, copy, hashlib, json, os, pickle, re, secrets, shutil, signal, stat, sys, time, subprocess, threading, traceback, types, importlib.util
 
 SESSION_FILE_WRITES = {"all": 0, "by": {}}   # this module's writes of a session's keyed files since load: a count per session id
 #                                               (the goal store, its override journal and archive, the episode log) and one for the
@@ -220,10 +220,14 @@ def _rebind_state(path):
     #                                                                                          the next pass, and a forced persist
     #                                                                                          before that writes nothing (T401 (5c) round three)
     _BACKREF_MEMO["slot"] = None   # ...and so does the sender-board walk's map
-    _CAPTIONS_MEMO.clear(); _GOALARCH_MEMO.clear()   # ...and the per-file read memos
+    _CAPTIONS_MEMO.clear(); _GOALARCH_MEMO.clear(); _LINEAGE_MEMO.clear(); _DECODED_MEMO.clear()   # ...and the per-file read memos
     _episode_memo.clear()   # ...and so are the episode-log reads
     _head_memo.clear()      # transcript heads are immutable per path, but a rebind swaps the whole world of paths
     _RESUME_LINKS_MEMO.clear()   # the candidates' lineage read: keyed by sid on the old root's states logs
+    with _LEAF_REWIND_LOCK:
+        _LEAF_USES.clear()      # the leaf shortcut's checks and its off switch start over with the new root's transcripts
+        for _k in _LEAF_REWIND:
+            _LEAF_REWIND[_k] = 0
     _namefp_memo.clear()    # names-entry content is memoized per SID against same-second mtimes — across a
     #                         rebind that collides and serves the OLD root's project dir (found 2026-07-27:
     #                         the second test in a run discovered nothing, its fleet resolved into an rm'd tmpdir)
@@ -1178,7 +1182,8 @@ def _log_judge_error(judge, fsid, err, note=None, goal=None, seg=None):
              "unroll-heal" (a top left the rolled-up state with settle rows and no done in its diary; a romp
              reopen row ended that settled episode so the node can be judged again — _heal_settle_without_done),
              "gate-stamp" (the evidence gate could not write a tier's stamp after a complete run; the run
-             counts bypassed and the session stays due: _gated), "clears-log" (a clears-log write refused under a
+             counts bypassed and the session stays due: _gated), "leaf-rewind-differs" (the rewind check's two readings of
+             one transcript disagreed, once per process; counts only: _leaf_check), "clears-log" (a clears-log write refused under a
              gesture, the mute or the episode boundary: one row per refusal, kernel.py _clears_log_fault_note),
              "owed-note" (the note of owed cards beside the log could not be written or read: one row per gesture,
              one per episode on the feed's once-per-life read; kernel.py _owed_fault_note), "states-unreadable", "cleared-unreadable",
@@ -1432,7 +1437,8 @@ def _reg_spawned_at(fsid):
     components rely on, but a rewrite in place of equal size within one mtime tick keeps all three, and a
     memo keyed on them served the previous content (the kernel publishes the reg by os.replace, so it
     never does that; a test fixture writing in place did, 2026-09-07). The reg is small; one read per
-    session per tier is the whole cost. None when the reg is absent or carries no number (the value
+    session per tier is the whole cost, and its bytes are decoded only when they are not the ones the last
+    read met (_loads_once, 2026-12-25). None when the reg is absent or carries no number (the value
     _cli_epoch derives too). STRICT, like _stall_slice (2026-09-14, the planner memo tidy's round two): a
     reg that exists and cannot be read or parsed raises OSError, so the gate runs the stage without a
     stamp (_gate_check's bypass) instead of matching a stamp taken while the reg was readable, one
@@ -1442,7 +1448,7 @@ def _reg_spawned_at(fsid):
     computed."""
     p = STATE / "sdk" / (fsid + ".json")
     try:
-        raw = p.read_text()
+        raw = p.read_bytes()
     except FileNotFoundError:
         _read_ok(str(p))
         return None
@@ -1450,7 +1456,7 @@ def _reg_spawned_at(fsid):
         _read_failed(str(p), "reg-unreadable", fsid, e)
         raise OSError("sdk reg unreadable: %r" % (e,))
     try:
-        v = json.loads(raw).get("spawnedAt")
+        v = _loads_once(str(p), raw).get("spawnedAt")
     except (ValueError, AttributeError) as e:
         _read_failed(str(p), "reg-unreadable", fsid, e)
         raise OSError("sdk reg unparseable: %r" % (e,))
@@ -4488,7 +4494,8 @@ def tasks_for(fsid, leaf, files, now, done=None):
 # rebound state root clears both. The captions memo serves the three readers from one parse; the archive
 # memo serves READERS only (load_goal_archive_shared): every archiver keeps load_goal_archive, a fresh
 # private object it mutates and saves.
-_CAPTIONS_MEMO = {}        # fsid -> (file key taken before the read, the parsed rows)
+_CAPTIONS_MEMO = {}        # fsid -> (file key taken before the read, the parsed rows: a _CaptionRows, which holds the
+#                            three readers' answers beside them)
 _SAID_ONCE = set()
 
 
@@ -4507,8 +4514,10 @@ _CAPTIONS_STATS = {"served": 0, "parsed": 0, "unstatable": 0}   # unstatable: pa
 #                                                                  captions file exists but will not stat (T358 arm low 3)
 _GOALARCH_MEMO = {}        # fsid -> (file key taken before the read, the guarded archive store: read-only)
 _GOALARCH_STATS = {"served": 0, "loaded": 0}
+_LINEAGE_MEMO = {}         # states-log path -> (its stat taken before the read, its resumeFork rows): resume_lineage
+_DECODED_MEMO = {}         # path -> (the bytes last read, what they decode to): _loads_once
 _FILE_MEMO_MAX = 256
-_FILE_MEMO_LOCK = threading.Lock()   # the two memos are filled from the index tier, the planner workers and
+_FILE_MEMO_LOCK = threading.Lock()   # the memos above are filled from the index tier, the planner workers and
 #                                      every load_goals caller (a journaled restore row): the eviction's
 #                                      iterate-and-pop and the insert of a new key run under it. Reads do not:
 #                                      a served entry is one dict read of a whole tuple, and a stale or missing
@@ -4541,19 +4550,48 @@ def _memo_put(memo, fsid, key, val):
         memo[fsid] = (key, val)
 
 
+def _loads_once(path_s, raw):
+    """What `raw`, the bytes just read from the small JSON file at `path_s`, decodes to, decoded again only when they are
+    not the bytes the last call met (2026-12-25). For the files a reader opens on every call because a stat can miss a
+    change (_reg_spawned_at says when one did): an idle judge pass read auto-nudge.json 30 times and decoded the same 27 KB
+    30 times. Equal bytes decode to equal values, so this trusts no stat and is exact. The value is the memo's own object,
+    shared by every reader: read it, never write to it. Bytes that do not decode raise ValueError, as they did, and are not
+    kept. Safe from any thread: a served entry is one dict read of a whole tuple, and the insert is _memo_put's."""
+    ent = _DECODED_MEMO.get(path_s)
+    if ent is not None and ent[0] == raw:
+        return ent[1]
+    val = json.loads(raw.decode("utf-8"))
+    _memo_put(_DECODED_MEMO, path_s, raw, val)
+    return val
+
+
+class _CaptionRows(list):
+    """The parsed rows of one version of a captions file, with the answers captioned_ids, _live_natoms and
+    session_turn_captions draw from them kept beside (2026-12-25; every index pass walked every row three times, 12,433 rows
+    over ten sessions, for files that had not moved). They belong to this object: a file version that moved gets new rows and so
+    new answers, with no key of their own to be wrong. None: nobody asked yet. The rows never change once _captions_rows
+    has returned them, so two threads that ask first together work out equal answers and either one may stay; a reader sees
+    None or a finished answer, never a part of one."""
+    __slots__ = ("done", "live", "turns")
+
+    def __init__(self):
+        super().__init__()
+        self.done = self.live = self.turns = None
+
+
 def _captions_rows(fsid):
     """The parsed rows of captions/<fsid>.jsonl (dict rows only; a malformed or non-object line is skipped, as
     the readers skipped it), once per file state and served while the file stands. The key is the file's stat
-    taken before the read; an absent or unreadable file is [] and never cached."""
+    taken before the read; an absent or unreadable file is empty and never cached. A _CaptionRows: read it, never write to it."""
     p = CAPDIR / (fsid + ".jsonl")
     key = _file_key(str(p))
     if key is None:
-        return []
+        return _CaptionRows()
     ent = _CAPTIONS_MEMO.get(fsid)
     if ent is not None and isinstance(key, tuple) and ent[0] == key:
         _CAPTIONS_STATS["served"] += 1
         return ent[1]
-    rows = []
+    rows = _CaptionRows()
     try:
         for line in p.read_text(errors="replace").splitlines():
             try:
@@ -4563,7 +4601,7 @@ def _captions_rows(fsid):
             if isinstance(o, dict):
                 rows.append(o)
     except OSError:
-        return []
+        return _CaptionRows()
     _CAPTIONS_STATS["parsed"] += 1
     if isinstance(key, tuple):
         _memo_put(_CAPTIONS_MEMO, fsid, key, rows)
@@ -4575,8 +4613,12 @@ def captioned_ids(fsid):
     in-progress captions (the open segment's provisional work caption, the user 2026-06-21 via link_audit)
     are SKIPPED: they're not 'done', so run_index keeps re-captioning the open segment until it closes and
     writes the final non-live record — which then dedups normally and supersedes (the reader is last-wins).
-    Derived from the one parse _captions_rows holds per file state (2026-09-09)."""
-    return {o["id"] for o in _captions_rows(fsid) if o.get("id") and not o.get("live")}
+    Derived once from the one parse _captions_rows holds per file state (2026-09-09, 2026-12-25). A frozenset, since every
+    caller gets the same one."""
+    rows = _captions_rows(fsid)
+    if rows.done is None:
+        rows.done = frozenset(o["id"] for o in rows if o.get("id") and not o.get("live"))
+    return rows.done
 
 
 LIVE_CAPTION_ATOM_CHUNK = 8   # re-caption an OPEN segment's live work caption only every ~8 NEW atoms (a
@@ -4587,13 +4629,17 @@ LIVE_CAPTION_ATOM_CHUNK = 8   # re-caption an OPEN segment's live work caption o
 def _live_natoms(fsid):
     """{id: natoms} for the LIVE in-progress captions — the atom count each was built from. run_index
     re-captions an open segment only once its atoms grow by a full LIVE_CAPTION_ATOM_CHUNK past this (event-
-    based cadence, no timer), so a busy segment re-captions once per chunk of work, not per atom. Derived
-    from the one parse _captions_rows holds per file state (2026-09-09)."""
-    out = {}
-    for o in _captions_rows(fsid):
-        if o.get("live") and o.get("id"):
-            out[o["id"]] = o.get("natoms", 0)             # last-wins: the latest live caption's size
-    return out
+    based cadence, no timer), so a busy segment re-captions once per chunk of work, not per atom. Derived once
+    from the one parse _captions_rows holds per file state (2026-09-09, 2026-12-25). A read-only view, since every caller
+    gets the same one."""
+    rows = _captions_rows(fsid)
+    if rows.live is None:
+        out = {}
+        for o in rows:
+            if o.get("live") and o.get("id"):
+                out[o["id"]] = o.get("natoms", 0)         # last-wins: the latest live caption's size
+        rows.live = types.MappingProxyType(out)
+    return rows.live
 
 
 def append_caption(fsid, uid, grain, t, caption, live=False, natoms=None):
@@ -4729,11 +4775,14 @@ def archive_llm(session_log):
 
 
 def session_turn_captions(fsid):
-    """The session's TURN captions, oldest first — the archiver's input. Derived from the one parse
-    _captions_rows holds per file state (2026-09-09)."""
-    caps = [(o.get("t", 0), o["caption"]) for o in _captions_rows(fsid) if o.get("grain") == "turn" and o.get("caption")]
-    caps.sort()
-    return [c for _, c in caps]
+    """The session's TURN captions, oldest first — the archiver's input. Derived once from the one parse
+    _captions_rows holds per file state (2026-09-09, 2026-12-25). The caller's own list."""
+    rows = _captions_rows(fsid)
+    if rows.turns is None:
+        caps = [(o.get("t", 0), o["caption"]) for o in rows if o.get("grain") == "turn" and o.get("caption")]
+        caps.sort()
+        rows.turns = tuple(c for _, c in caps)
+    return list(rows.turns)
 
 
 def load_archive(fsid):
@@ -7618,7 +7667,74 @@ _RECON_MEMO = {}   # fsid -> (fileset key, rewound frozenset, kept frozenset, go
 #                    store — the write IS the new information, or the orphan is never re-caught)
 
 
-def _per_file_rewound(fsid, files):
+# ── the leaf's own walk, answered from the chain verdicts (2026-12-25) ──
+# reconcile_rewound_goals takes the chain's verdicts for a session and then asks _per_file_rewound for each file's own. When the
+# session's parse reads one file and no resume is on record, the leaf's own walk goes over the same records by the same rules, and
+# it was the largest cost of a pass whose transcript had grown (26 of the reconcile's 31 ms at 76 MB). _leaf_from_chain then answers
+# with the verdicts already in hand. They are part of what the reconcile sweeps in any case, so a wrong answer here could only miss a
+# rewind and keep goals that are gone, never archive one that lives; the answer is
+# checked as it is used: a session's first use and every _LEAF_CHECK_EVERY-th after it make the walk too and compare the two sets.
+# When they differ over a leaf that did not move meanwhile, the walk's set is used, one leaf-rewind-differs row says how many
+# (never which), and every later leaf is walked until the process ends. The counters are /perf's memos.leafRewind: `used` (the
+# verdicts' answer, no walk made), `checked` (both), `differed`, `moved` (they differed, but the leaf had moved between the two reads,
+# so they were not over the same records: the walk's set is used and nothing is concluded), `off`.
+_LEAF_REWIND = {"used": 0, "checked": 0, "differed": 0, "moved": 0, "off": 0}
+_LEAF_USES = {}                    # fsid -> how often the verdicts answered for its leaf: counted per session, so sessions that
+#                                    move in a steady order cannot leave one of them unchecked. An int per session, as _RECON_MEMO
+_LEAF_CHECK_EVERY = 16
+_LEAF_REWIND_LOCK = threading.Lock()   # the tier thread's reconcile and the kernel's boot migration can both be here
+
+
+def leaf_rewind_stats():
+    """A copy of the counters above for /perf (memos.leafRewind)."""
+    with _LEAF_REWIND_LOCK:
+        return dict(_LEAF_REWIND)
+
+
+def _leaf_from_chain(fsid, files, chain):
+    """What the leaf's own walk would call rewound, from `chain` (the leaf's _file_key taken before the chain walk, that walk's
+    verdicts), or None when only the walk can say: no verdicts in hand, the shortcut off, more candidates than the leaf (their
+    graph is not one file's), a resume on record or a states log that cannot be read, or not one verdict (an empty leaf, or one
+    that did not read, which the walk raises for and the caller counts). Asked after the chain walk: a candidate or a
+    resume row that joined the session before that walk is still there now."""
+    if chain is None or _LEAF_REWIND["off"] or len(files) != 1 or not any(chain[1].values()):
+        return None
+    if _judge_candidates(fsid, files) != list(files) or _resume_links(fsid) != {}:
+        return None
+    return chain[1]["rewind"]
+
+
+def _leaf_check_due(fsid):
+    """Count one answer _leaf_from_chain gave for `fsid`; True when the walk is to be made as well."""
+    with _LEAF_REWIND_LOCK:
+        n = _LEAF_USES[fsid] = _LEAF_USES.get(fsid, 0) + 1
+        due = n % _LEAF_CHECK_EVERY == 1
+        _LEAF_REWIND["checked" if due else "used"] += 1
+    return due
+
+
+def _leaf_check(fsid, leaf, key0, held, walk):
+    """Compare the verdicts' answer `held` with the set the walk of `leaf` just gave; `key0`: the leaf's _file_key before the
+    chain walk. A difference over an unmoved leaf turns the shortcut off and drops the reconcile's baselines, some of which may
+    rest on an answer like this one: every session is then judged again from its own walk, over the transcript as it is by then (a
+    rewind missed long ago whose records count as cleared since keeps its goals)."""
+    if walk == held:
+        return
+    moved = _file_key(str(leaf)) != key0
+    with _LEAF_REWIND_LOCK:
+        first = not moved and not _LEAF_REWIND["off"]
+        _LEAF_REWIND["moved" if moved else "differed"] += 1
+        if first:
+            _LEAF_REWIND["off"] = 1
+    if first:
+        _RECON_MEMO.clear()
+        _log_judge_error("romp", fsid, "leaf-rewind-differs",
+                         note="the leaf's own walk found %d rewound records and the chain verdicts %d (%d in the walk alone, %d in the "
+                              "verdicts alone): the walk is used, here and for every session until the kernel restarts"
+                              % (len(walk), len(held), len(walk - held), len(held - walk)))
+
+
+def _per_file_rewound(fsid, files, chain=None):
     """Uuids provably rewound away inside ONE transcript file's OWN walk — the incident scan's
     per-file discriminator. A rewind that happened before a /clear lives entirely in a dead
     episode's file: the CURRENT graph classifies that whole file "clear" (or unknown, when the file
@@ -7639,7 +7755,10 @@ def _per_file_rewound(fsid, files):
     /clear's leaf no longer parses with it (_judge_candidates), and for a session first observed after
     its first /clear no episode row names it, so a rewind inside the pre-clear file was caught only
     because the anchor rode the candidates. `lineage` is taken from the files handed in BEFORE the
-    anchor joins the scan list: an anchor no parse reads is a frozen file like a dead episode's."""
+    anchor joins the scan list: an anchor no parse reads is a frozen file like a dead episode's.
+
+    `chain`: (the leaf's _file_key, the chain walk's verdicts) from a caller that has just taken them, so the leaf's walk need
+    not be made again (_leaf_from_chain, 2026-12-25); None walks."""
     out, seen, fails = set(), set(), 0
     leaf = Path(files[0])
     cands = [Path(f) for f in files]
@@ -7676,7 +7795,15 @@ def _per_file_rewound(fsid, files):
                 #                                           file whole: the largest live transcript (282 MB) decoded once at every
                 #                                           boot's first judge pass (checkpoints.refolds.rewoundUuids, wholeReads
                 #                                           upgrade<-_per_file_rewound); the sidecar's list is the one-file answer
-                out |= em.file_rewound(fp, rompuuid=fsid, sdk_human=_sdk_owned(fsid))
+                held = _leaf_from_chain(fsid, files, chain)
+                if held is None:
+                    out |= em.file_rewound(fp, rompuuid=fsid, sdk_human=_sdk_owned(fsid))
+                elif _leaf_check_due(fsid):
+                    walk = em.file_rewound(fp, rompuuid=fsid, sdk_human=_sdk_owned(fsid))
+                    _leaf_check(fsid, fp, chain[0], held, walk)
+                    out |= walk
+                else:
+                    out |= held
             elif em.asm_document_seeds(fp) and _sdk_owned(fp.stem) and _sdk_last_sid(fp.stem) is None:
                 # ANOTHER live SDK session's CURRENT leaf, named by this session's episode rows (a fork's episode log names its
                 # parent's leaf), whose own one-file document stands (2026-09-15): the seeded walk under that document with that
@@ -7767,9 +7894,10 @@ def reconcile_rewound_goals(fsid, path, now):
     if key is not None and memo and memo[0] == key:
         sig, kept = memo[1], memo[2]   # store-only event → reuse the memoized abandoned set, no walk
     else:
+        leaf_key = _file_key(files[0])            # before the chain walk reads: _leaf_check compares over an unmoved leaf
         mem = _chain_membership(fsid, path, "")   # the on-disk graph, shared with _rewound_away's memo
         kept = mem["kept"]                        # already a frozenset
-        pf, pf_fails = _per_file_rewound(fsid, files)
+        pf, pf_fails = _per_file_rewound(fsid, files, chain=(leaf_key, mem))
         sig = frozenset(mem["rewind"] | (pf - kept))
     n = 0
     if sig:
@@ -10120,10 +10248,28 @@ def resume_lineage(sid):
     that a resume of a machine-cut turn FORKED the transcript (fresh head) rather than continuing the
     chain. The episode-boundary check reads this to keep such a fork from being processed as a /clear
     (which settled the session's open cards mid-turn, 2026-08-14); the parser consumes the same rows
-    through parse_session's states plumbing (em.resume_fork_links / FileAdapter._stitch_resume_forks)."""
+    through parse_session's states plumbing (em.resume_fork_links / FileAdapter._stitch_resume_forks).
+
+    Read once per version of the log (2026-12-25): the producer asks for every session before every pass, and each
+    ask decoded every row of a log that only grows. The key is the file's stat, taken before the read, so a row landing
+    during the read is met by the next call; its writers append, and the change time is in the key beside the inode, the
+    modification time and the size, so a rewrite in place that puts the modification time back is met too. A log that is absent
+    or cannot be read is [] and never kept. Safe from any thread: a served entry is one dict read of a whole tuple, the
+    insert is _memo_put's, and the rows handed out are the caller's own copies."""
+    path_s = str(STATESDIR / (sid + ".jsonl"))
+    try:
+        st = os.stat(path_s)
+    except OSError:
+        with _FILE_MEMO_LOCK:
+            _LINEAGE_MEMO.pop(path_s, None)            # a new log at this path may be given the old one's inode
+        return []
+    key = (st.st_ino, st.st_mtime_ns, st.st_size, st.st_ctime_ns)
+    ent = _LINEAGE_MEMO.get(path_s)
+    if ent is not None and ent[0] == key:
+        return [dict(r) for r in ent[1]]
     out = []
     try:
-        lines = (STATESDIR / (sid + ".jsonl")).read_text().splitlines()
+        lines = Path(path_s).read_text().splitlines()
     except OSError:
         return []
     for line in lines:
@@ -10134,7 +10280,8 @@ def resume_lineage(sid):
         rf = r.get("resumeFork")
         if isinstance(rf, dict) and rf.get("from") and rf.get("to"):
             out.append({"from": str(rf["from"]), "to": str(rf["to"]), "t": r.get("t")})
-    return out
+    _memo_put(_LINEAGE_MEMO, path_s, key, out)
+    return [dict(r) for r in out]
 
 
 def append_episode(sid, head, fsid, t):
@@ -10882,8 +11029,8 @@ def _cli_epoch(sid):
     second death. (The kernel's copy delegates here.)"""
     sp = None
     try:
-        with open(STATE / "sdk" / (sid + ".json")) as f:
-            v = json.load(f).get("spawnedAt")
+        p = STATE / "sdk" / (sid + ".json")
+        v = _loads_once(str(p), p.read_bytes()).get("spawnedAt")   # read every time, as _reg_spawned_at reads it
         sp = v if isinstance(v, (int, float)) else None
     except Exception:
         sp = None
@@ -18741,7 +18888,7 @@ def stalled_facts(fsid, strict=False):
     out = {}
     path_s = str(STATE / "auto-nudge.json")
     try:
-        d = json.loads(Path(path_s).read_text())
+        d = _loads_once(path_s, Path(path_s).read_bytes())   # read every time, decoded when its bytes differ (2026-12-25)
     except FileNotFoundError:
         _read_ok(path_s)                               # absent is a real state, and ends a failure episode
         return out
@@ -20986,7 +21133,14 @@ def run_propagate(now=None, sessions_cap=PLAN_SESSIONS, concurrency=None, verbos
     _absent_store_flags, memoized across passes on file identity. The per-session catches stand around the
     shared read: a store that raises files its `pass-crash` row where it is reached (the recipient scan, a
     ref's sender read, the sender loop) and is not kept, so the next touch retries the read; _ref_goal's
-    recipient read goes through the store-fault boundary (_or_fault) as before."""
+    recipient read goes through the store-fault boundary (_or_fault) as before.
+
+    The pass reads the shared view and loads a private store only to write one (2026-12-25). A private load of
+    every session's store was the largest part of a pass that had nothing to do. `loaded` now holds load_goals_shared's
+    view of a store until a verdict is about to land there; _own then puts a private load_goals in its place. A
+    gesture or another tier's publish can land between those two reads, so what was decided on the view is decided
+    again on the private store (_link_due, _reports_due) before a row is written, and nothing is ever written
+    on the strength of the view alone."""
     if now is None:
         now = int(time.time())
     n = 0
@@ -20995,12 +21149,23 @@ def run_propagate(now=None, sessions_cap=PLAN_SESSIONS, concurrency=None, verbos
     loaded, idents, archives = {}, {}, {}   # sid -> store / its pre-read identity (absent sids only) / archive
 
     def _get(sid):
-        """This pass's one load_goals of `sid`."""
+        """This pass's one read of `sid`: the shared read-only view, or the private store once _own took one."""
         st = loaded.get(sid)
         if st is None:
             if sid not in seen:
                 idents[sid] = _store_identity(sid)      # an absent store read here can fill the predicate
-            st = loaded[sid] = load_goals(sid)          # memo below: its identity is taken BEFORE the read
+            st = loaded[sid] = load_goals_shared(sid)   # memo below: its identity is taken BEFORE the read
+        return st
+
+    def _own(sid):
+        """`sid`'s store to write to: the private one this pass holds, else one loaded now in the view's place. The
+        caller decides again on what this returns, which can be newer than the view it decided on first."""
+        st = loaded.get(sid)
+        if st is None or isinstance(st, FrozenStore):
+            loaded.pop(sid, None)                       # before the identity: the old view under a newer identity would fill
+            if sid not in seen:                         #  the predicate memo wrongly if the load below raised
+                idents[sid] = _store_identity(sid)
+            st = loaded[sid] = load_goals(sid)
         return st
 
     def _arch(sid):
@@ -21033,6 +21198,38 @@ def run_propagate(now=None, sessions_cap=PLAN_SESSIONS, concurrency=None, verbos
         if first is not None:
             raise first
 
+    def _link_due(a_store, a_gid, nd):
+        """(the sender's tracking node `a_gid`, the evidence time of its done) when the recipient's completed goal `nd`
+        is still to be linked back there, else None."""
+        a_node = a_store.get("nodes", {}).get(a_gid)
+        if not a_node or a_node.get("nodeComplete"):
+            return None                                 # sender's tracking node gone or already done → idempotent
+        # Each completion of the recipient's goal is linked back ONCE (2026-10-23). The done
+        # used to carry this pass's clock and was filed again on every pass that found the
+        # tracker open: a user who replied on the completed card saw it snap back to Completed
+        # on the next pass with nothing new from the recipient, and the planner's reopen for
+        # the reply folded under the fresh done, so the reply landed on another card. A
+        # courier done at or past the completion's horizon (_completion_horizon: the closer's
+        # audited turn end) means this completion was filed already, and whatever the tracker
+        # says since then stands; a newer completion of the recipient's goal links back again,
+        # and the tracker's own closer, no longer standing down (_linked_back), rules on any
+        # follow-up work. The done's evidence time is that horizon, raised to the reply floor
+        # over the tracker (_floor_of; for a done, equality lands, as with _reassert_blocks'
+        # clamp): a reply made before this pass saw the completion, while the recipient worked
+        # or just after, must not hold the tracker open, because the closer stands down on a
+        # tracker until its delegation has been linked back, so a done refused under that
+        # reply would leave the card in Working. The fold is asked first, so a block or clear
+        # filed on the tracker after that time stands and no row is written.
+        comp = _completion_horizon(nd)
+        if any(e.get("src") == "courier" and e.get("kind") == "done" and (e.get("ev_t") or 0) >= comp
+               for e in (a_node.get("log") or [])):
+            return None
+        ev = max(comp, _floor_of(a_store, a_node) or 0)
+        trial = {"ev_t": ev, "src": "courier", "kind": "done", "at": int(time.time())}
+        if _fold_node({"log": list(a_node.get("log") or []) + [trial]})["state"] != "done":
+            return None
+        return a_node, ev
+
     closed = {}                                         # sender sid -> _presumed_closed, once per pass
     dirty = {}                                          # sender sids with verdicts to publish, in order
     applying = None                                     # the sender whose object a ref's verdict is landing on
@@ -21050,6 +21247,8 @@ def run_propagate(now=None, sessions_cap=PLAN_SESSIONS, concurrency=None, verbos
                 _log_judge_error("propagate", fsid, "pass-crash", note="store: %r" % e)
                 continue
             for nid, nd in list(rnodes.items()):
+                if fsid in dirty:                           # a verdict landed on this very store (a goal handed to the session
+                    nd = loaded[fsid]["nodes"].get(nid) or nd   # itself): read its nodes from the private store that took it
                 if not nd.get("nodeComplete"):
                     continue                                # B hasn't finished it yet
                 o = nd.get("origin")
@@ -21058,14 +21257,20 @@ def run_propagate(now=None, sessions_cap=PLAN_SESSIONS, concurrency=None, verbos
                          if isinstance(l, dict) and l.get("peer") and l.get("goalId")]
                 for ref in refs:
                     a_sid, a_gid = ref["peer"], ref["goalId"]
-                    try:
-                        a_store = _get(a_sid)               # the shared read: no load when this pass has it
-                    except Exception as e:                 # the sender's store faulted: its tracker waits for the next pass
-                        _log_judge_error("propagate", fsid, "pass-crash", note="sender %s store: %r" % (a_sid[:8], e))
+                    due = None
+                    for read in (_get, _own):               # decided on the shared view, then again on the private store the
+                        try:                                #  verdict lands on; the common ref is already done and stops at the view
+                            a_store = read(a_sid)
+                        except Exception as e:             # the sender's store faulted: its tracker waits for the next pass
+                            _log_judge_error("propagate", fsid, "pass-crash", note="sender %s store: %r" % (a_sid[:8], e))
+                            due = None
+                            break
+                        due = _link_due(a_store, a_gid, nd)
+                        if due is None:
+                            break
+                    if due is None:
                         continue
-                    a_node = a_store.get("nodes", {}).get(a_gid)
-                    if not a_node or a_node.get("nodeComplete"):
-                        continue                            # sender's tracking node gone or already done → idempotent
+                    a_node, ev = due
                     # Carry the RECIPIENT'S OWN RESOLUTION across (the user 2026-08-25, the re-asking
                     # umbrella): the bare "completed by <peer>" why gave the sender-side closer nothing
                     # to rule a delegated ask done WITH — the steps-finished nomination saw an ask whose
@@ -21078,30 +21283,6 @@ def run_propagate(now=None, sessions_cap=PLAN_SESSIONS, concurrency=None, verbos
                         or (str(nd.get("summary") or "").strip().splitlines() or [""])[0]
                     if sub:
                         why += ": " + sub[:220]
-                    # Each completion of the recipient's goal is linked back ONCE (2026-10-23). The done
-                    # used to carry this pass's clock and was filed again on every pass that found the
-                    # tracker open: a user who replied on the completed card saw it snap back to Completed
-                    # on the next pass with nothing new from the recipient, and the planner's reopen for
-                    # the reply folded under the fresh done, so the reply landed on another card. A
-                    # courier done at or past the completion's horizon (_completion_horizon: the closer's
-                    # audited turn end) means this completion was filed already, and whatever the tracker
-                    # says since then stands; a newer completion of the recipient's goal links back again,
-                    # and the tracker's own closer, no longer standing down (_linked_back), rules on any
-                    # follow-up work. The done's evidence time is that horizon, raised to the reply floor
-                    # over the tracker (_floor_of; for a done, equality lands, as with _reassert_blocks'
-                    # clamp): a reply made before this pass saw the completion, while the recipient worked
-                    # or just after, must not hold the tracker open, because the closer stands down on a
-                    # tracker until its delegation has been linked back, so a done refused under that
-                    # reply would leave the card in Working. The fold is asked first, so a block or clear
-                    # filed on the tracker after that time stands and no row is written.
-                    comp = _completion_horizon(nd)
-                    if any(e.get("src") == "courier" and e.get("kind") == "done" and (e.get("ev_t") or 0) >= comp
-                           for e in (a_node.get("log") or [])):
-                        continue
-                    ev = max(comp, _floor_of(a_store, a_node) or 0)
-                    trial = {"ev_t": ev, "src": "courier", "kind": "done", "at": int(time.time())}
-                    if _fold_node({"log": list(a_node.get("log") or []) + [trial]})["state"] != "done":
-                        continue
                     applying = a_sid                    # half-applied from here until dirty: see the except
                     if not record_verdict(a_store, a_node, "courier", "done", ev, why=why):
                         applying = None
@@ -21178,31 +21359,9 @@ def run_propagate(now=None, sessions_cap=PLAN_SESSIONS, concurrency=None, verbos
                 return rd
         return None
 
-    # SENDER COVERAGE (the user 2026-08-28, the dead-session round): this arm used to walk only
-    # DISCOVERED sessions as senders, so a dead session's — or an ext: mailer's, or a remote
-    # kernel's local mirror store's — quiet trackers were never swept again and sat Working
-    # forever (the audited board: 18 of 23 stale cards, all on exactly these sids). The recipient's
-    # reply is the event and this sweep is its only writer for such stores, so absent stores that
-    # still hold open trackers join the walk (the T110 straggler-drain shape; self-retiring — a
-    # closed tracker leaves the predicate). The predicate is answered by _absent_store_flags: an
-    # unchanged absent store costs three stats, not a parse, and a store it does read stays in
-    # `loaded` for the loop below.
-    _sw_senders = [f for f, _p, _a, _n in sessions]
-    _sw_files = sorted(GOALDIR.glob("*.json"))
-    _absent_flags_evict({str(f) for f in _sw_files})
-    for _f in _sw_files:
-        if _f.stem in seen:
-            continue
-        _flags = _absent_store_flags(_f.stem, loaded, idents)
-        if _flags is not None and _flags[0]:
-            _sw_senders.append(_f.stem)
-    for fsid in _sw_senders:
-        try:
-            store = _get(fsid)
-        except Exception as e:
-            _log_judge_error("propagate", fsid, "pass-crash", note="store: %r" % e)
-            continue
-        changed = False
+    def _reports_due(fsid, store):
+        """(node id, node, reply time, why) for each open tracker of `store` whose recipient has reported back and whose
+        done would land. A generator, so the caller files one done before the next tracker is looked at."""
         for nid, nd in list(store.get("nodes", {}).items()):
             h = nd.get("handoff")
             if not (isinstance(h, dict) and h.get("peer") and not nd.get("nodeComplete")):
@@ -21273,10 +21432,46 @@ def run_propagate(now=None, sessions_cap=PLAN_SESSIONS, concurrency=None, verbos
                 trial = {"ev_t": reply, "src": "courier", "kind": "done", "at": int(time.time())}
                 if _fold_node({"log": list(nd.get("log") or []) + [trial]})["state"] != "done":
                     continue
-                if record_verdict(store, nd, "courier", "done", reply, why=why):
-                    _mark_node_done(store, nid, why, reply, src="courier")
-                    changed = True
-                    n += 1
+                yield nid, nd, reply, why
+
+    # SENDER COVERAGE (the user 2026-08-28, the dead-session round): this arm used to walk only
+    # DISCOVERED sessions as senders, so a dead session's — or an ext: mailer's, or a remote
+    # kernel's local mirror store's — quiet trackers were never swept again and sat Working
+    # forever (the audited board: 18 of 23 stale cards, all on exactly these sids). The recipient's
+    # reply is the event and this sweep is its only writer for such stores, so absent stores that
+    # still hold open trackers join the walk (the T110 straggler-drain shape; self-retiring — a
+    # closed tracker leaves the predicate). The predicate is answered by _absent_store_flags: an
+    # unchanged absent store costs three stats, not a parse, and a store it does read stays in
+    # `loaded` for the loop below.
+    _sw_senders = [f for f, _p, _a, _n in sessions]
+    _sw_files = sorted(GOALDIR.glob("*.json"))
+    _absent_flags_evict({str(f) for f in _sw_files})
+    for _f in _sw_files:
+        if _f.stem in seen:
+            continue
+        _flags = _absent_store_flags(_f.stem, loaded, idents)
+        if _flags is not None and _flags[0]:
+            _sw_senders.append(_f.stem)
+    for fsid in _sw_senders:
+        store = None
+        for read in (_get, _own):                       # looked for on the shared view, then again on the private store the
+            try:                                        #  dones land on; the common store has none due and stops at the view
+                store = read(fsid)
+            except Exception as e:
+                _log_judge_error("propagate", fsid, "pass-crash", note="store: %r" % e)
+                store = None
+                break
+            if next(_reports_due(fsid, store), None) is None:
+                store = None
+                break
+        if store is None:
+            continue
+        changed = False
+        for nid, nd, reply, why in _reports_due(fsid, store):
+            if record_verdict(store, nd, "courier", "done", reply, why=why):
+                _mark_node_done(store, nid, why, reply, src="courier")
+                changed = True
+                n += 1
         if changed:
             rollup_status(store, fsid not in seen and _presumed_closed(fsid, now))
             _publish(fsid)

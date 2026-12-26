@@ -6,8 +6,10 @@ done (it was, for every live ref), loaded every sender a third time in the sende
 sweeps parsed every ABSENT store to evaluate one predicate each — about 168 of 455 loads per pass on the
 kernel where this was measured. Pinned here:
 
-- one load_goals per distinct sid per pass across the recipient scan, the per-ref done check,
-  _ref_goal and the sender loop; the same object serves the recipient scan and the sender loop;
+- one read per distinct sid per pass across the recipient scan, the per-ref done check, _ref_goal and
+  the sender loop, and that read is the shared read-only view (2026-12-25): a private load_goals is
+  taken only for a store a verdict lands on, whose decision is made again on that private store, and
+  every later read of the pass gets it (SharedReadPrivateWrite holds the pass against the one before);
 - one publish per dirty sender (rev advances by exactly one for two refs) carrying the rollup over
   every verdict it holds, the CAS discipline intact under a kernel-side write between two refs, a
   failed publish leaving the file untouched for the retry, and an absent sender's publish settled (or
@@ -31,12 +33,14 @@ import errno
 import io
 import json
 import os
+import random
 import shutil
 import tempfile
 import unittest
 from collections import Counter
 from romp_load import load_source
 from pathlib import Path
+from unittest.mock import patch
 
 HERE = os.path.dirname(os.path.realpath(__file__))
 BIN = os.path.join(os.path.dirname(HERE), "bin")
@@ -157,19 +161,32 @@ class World(unittest.TestCase):
                                 "kind": "coordinate", "body": "done; nothing else owed"}) + "\n")
 
     def _counting(self, fn):
-        """Run fn with load_goals counted per sid and every returned object kept; restore after."""
-        counts, objs, orig = Counter(), {}, jd.load_goals
+        """Run fn with every store read counted per sid, a shared view (load_goals_shared) or a private store
+        (load_goals); `self.private` counts the private ones alone and the returned map keeps those objects. The
+        load_goals a shared read makes for an absent file is part of that read. Restore after."""
+        counts, objs, orig, orig_shared, inside = Counter(), {}, jd.load_goals, jd.load_goals_shared, []
+        self.private = Counter()
 
         def spy(fsid):
-            counts[fsid] += 1
             st = orig(fsid)
-            objs.setdefault(fsid, []).append(st)
+            if not inside:
+                counts[fsid] += 1
+                self.private[fsid] += 1
+                objs.setdefault(fsid, []).append(st)
             return st
-        jd.load_goals = spy
+
+        def spy_shared(fsid):
+            counts[fsid] += 1
+            inside.append(fsid)
+            try:
+                return orig_shared(fsid)
+            finally:
+                inside.pop()
+        jd.load_goals, jd.load_goals_shared = spy, spy_shared
         try:
             out = fn()
         finally:
-            jd.load_goals = orig
+            jd.load_goals, jd.load_goals_shared = orig, orig_shared
         return out, counts, objs
 
     def _io(self):
@@ -195,11 +212,12 @@ class LoadOncePerPass(World):
             n, counts, _o = self._counting(lambda: jd.run_propagate(now=T + 900))
             self.assertEqual(n, 0, "already done: idempotent")
             self.assertEqual(dict(counts), {SENDER: 1, RECIP: 1},
-                             "one load per sid, discover order %r: the per-ref check took no load" % (order,))
+                             "one read per sid, discover order %r: the per-ref check took no read" % (order,))
+            self.assertEqual(dict(self.private), {}, "nothing to write: no private store loaded")
 
-    def test_the_same_object_serves_the_recipient_scan_and_the_sender_loop(self):
+    def test_one_view_serves_the_recipient_scan_and_the_sender_loop_and_one_private_store_the_write(self):
         # SENDER is scanned as a recipient (it is discovered) and then walked as a sender whose quiet
-        # tracker has a reply: one load, and the object the sender loop mutates IS the scan's object.
+        # tracker has a reply: one private load, and the object the sender loop mutates is that one.
         self._publish(SENDER, {t["id"]: t for t in [_tracker(SENDER, 1, RECIP, MID, quiet=True)]})
         self._publish(RECIP, {})
         self._reply(RECIP, SENDER, T + 500)
@@ -214,9 +232,10 @@ class LoadOncePerPass(World):
         finally:
             jd.rollup_status = orig_roll
         self.assertEqual(n, 1)
-        self.assertEqual(counts[SENDER], 1, "scan + sender loop: one load")
+        self.assertEqual((counts[SENDER], self.private[SENDER]), (2, 1),
+                         "one view for the scan and the sender loop's look, one private store for its write")
         self.assertEqual(len(rolled), 1)
-        self.assertIs(rolled[0], objs[SENDER][0], "the sender loop rolled up the scan's own object")
+        self.assertIs(rolled[0], objs[SENDER][0], "the sender loop rolled up the private store")
         self.assertTrue(jd.load_goals(SENDER)["nodes"][SENDER + ":t1"]["nodeComplete"])
 
     def test_two_dirty_refs_to_one_sender_publish_once(self):
@@ -228,10 +247,10 @@ class LoadOncePerPass(World):
         r0, (_h, _m, w0) = _rev(SENDER), self._io()
         n, counts, _o = self._counting(lambda: jd.run_propagate(now=T + 900))
         self.assertEqual(n, 2)
-        # one load per FILE VERSION: the recipient loop's publish made a new one, and the sender loop
-        # (SENDER is discovered) must read it fresh for its own CAS base — a saved object is never
-        # kept. Only a pass that completed something pays this; an idle pass loads each sid once.
-        self.assertEqual(counts[SENDER], 2)
+        # one read per FILE VERSION and use: the scan's view, the private store both verdicts land on, and
+        # after its publish the sender loop's view of the new version — a saved object is never kept.
+        # Only a pass that completed something pays this; an idle pass reads each sid once.
+        self.assertEqual((counts[SENDER], self.private[SENDER]), (3, 1))
         self.assertEqual(_rev(SENDER), r0 + 1, "two verdicts, one publish")
         self.assertEqual(self._io()[2], w0 + 1, "exactly one write")
         got = jd.load_goals(SENDER)
@@ -382,7 +401,8 @@ class LoadOncePerPass(World):
         self.assertEqual(self._io()[:2], (h0 + 1, m0), "and it is a hit: the file never changed")
         n, counts, objs = self._counting(lambda: jd.run_propagate(now=T + 900))
         self.assertEqual(n, 1)
-        self.assertEqual(counts[DEAD], 1, "the sender loop's fresh load; the sweep answered from the memo")
+        self.assertEqual((counts[DEAD], self.private[DEAD]), (2, 1),
+                         "the sender loop's look and its private store; the sweep answered from the memo")
         self.assertEqual(_rev(DEAD), r0 + 1)
         self.assertTrue(jd.load_goals(DEAD)["nodes"][DEAD + ":t1"]["nodeComplete"])
         n, counts, _o = self._counting(lambda: jd.run_propagate(now=T + 901))
@@ -439,7 +459,8 @@ class LoadOncePerPass(World):
         self.assertEqual(n, 1)
         self.assertTrue(jd.load_goals(SENDER)["nodes"][SENDER + ":t1"]["nodeComplete"],
                         "the dismissed recipient's reply ended the tracker")
-        self.assertEqual(dict(counts), {SENDER: 1, RECIP: 1}, "the lookup reused the recipient scan's store read")
+        self.assertEqual(dict(counts), {SENDER: 2, RECIP: 1}, "the lookup reused the recipient scan's store read")
+        self.assertEqual(dict(self.private), {SENDER: 1}, "the one private store is the tracker's")
         self.assertEqual(dict(arch), {SENDER: 1, RECIP: 1}, "...and its archive read")
 
     def test_a_recipient_node_the_sender_loop_completes_still_reads_as_dismissed_to_a_later_sender(self):
@@ -543,7 +564,8 @@ class AbsentStoreMemo(World):
         self.assertEqual(self.visits, [DEAD3])
         _r, counts, _o = self._pass(T + 901)
         self.assertEqual({s: counts[s] for s in (DEAD, DEAD2, DEAD3)}, {DEAD: 0, DEAD2: 1, DEAD3: 0},
-                         "unchanged: no parse but the open tracker's sender-loop walk")
+                         "unchanged: no read but the open tracker's sender-loop look")
+        self.assertEqual(dict(self.private), {}, "...and that one is the shared view")
         self.assertEqual(self._io()[:2], (h0 + 9, m0 + 3), "six hits, no miss")
         self.assertEqual(self.visits, [DEAD3, DEAD3], "the drain still finds the owed store, from the memo")
 
@@ -622,22 +644,22 @@ class AbsentStoreMemo(World):
         g5 = _complete(RECIP, 5, origin={"peer": DEAD, "goalId": DEAD + ":t1", "msgId": MID})
         self._publish(RECIP, {g5["id"]: g5})
         p, k0 = str(jd.GOALDIR / (DEAD + ".json")), jd._store_identity(DEAD)
-        orig, fired = jd.load_goals, []
+        orig, fired = jd.load_goals_shared, []
 
         def publish_under_the_read(fsid):
             st = orig(fsid)                             # the pre-publish content
             if fsid == DEAD and not fired:
                 fired.append(1)
-                new = orig(DEAD)
+                new = jd.load_goals(DEAD)
                 new["nodes"][DEAD + ":t2"] = _tracker(DEAD, 2, RECIP, MID2, quiet=True)
                 jd.rollup_status(new, False)
                 jd.save_goals(DEAD, new)                # the identity moves while the read is in flight
             return st
-        jd.load_goals = publish_under_the_read
+        jd.load_goals_shared = publish_under_the_read
         try:
             self.assertEqual(jd.run_propagate(now=T + 900), 0, "the ref's tracker was already done")
         finally:
-            jd.load_goals = orig
+            jd.load_goals_shared = orig
         self.assertEqual(fired, [1], "_get, not the sweep, performed the read")
         k1 = jd._store_identity(DEAD)
         self.assertNotEqual(k1, k0)
@@ -933,6 +955,288 @@ class AbsentStoreMemo(World):
         self.assertTrue(jd._ABSENT_FLAGS)
         jd._rebind_state(Path(self.td.name))
         self.assertEqual(jd._ABSENT_FLAGS, {})
+
+
+class SharedReadPrivateWrite(World):
+    """The pass reads through the shared read-only view and loads a private store only to write one (2026-12-25).
+    The pass before it is the same function with every read private, one object per store for the whole pass
+    (_as_before); every world here must end in the same stores, byte for byte, with the shared cache still on: a
+    write to the frozen view would raise and switch it off for the process."""
+    REMOTE = "TESTHOST:api"
+
+    @contextlib.contextmanager
+    def _as_before(self):
+        with patch.object(jd, "load_goals_shared", jd.load_goals):
+            yield
+
+    def _stores(self):
+        return {p.name: p.read_text() for p in sorted(jd.GOALDIR.glob("*.json"))}
+
+    def _run(self, build, before, passes=3):
+        """`passes` passes over the world `build` makes in a root of its own: what each linked back, the stores after
+        each, the absent-store memo's flags, and the shared cache's off switch and poison count."""
+        root = tempfile.mkdtemp(dir=self.td.name)
+        jd._rebind_state(Path(root))
+        jd.MESSAGES.parent.mkdir(parents=True, exist_ok=True)
+        jd.MESSAGES.write_text("")
+        poisoned = jd.shared_store_stats()["poisoned"]
+        with patch.object(jd.time, "time", return_value=float(T + 900)):       # the arrival stamps, equal in both runs
+            build()
+            linked, after = [], []
+            with self._as_before() if before else contextlib.nullcontext():
+                for i in range(passes):
+                    linked.append(jd.run_propagate(now=T + 900 + i))
+                    after.append(self._stores())
+                    for path_s, (ident, flags) in list(jd._ABSENT_FLAGS.items()):      # the memo says what its files say
+                        sid = os.path.basename(path_s)[:-5]
+                        if jd._store_identity(sid) == ident:
+                            st = jd.load_goals(sid)
+                            self.assertEqual(flags, (jd._open_handoff_flag(st), jd._owed_distill_flag(st)))
+        st = jd.shared_store_stats()
+        self.assertEqual((st["off"], st["poisoned"] - poisoned), (0, 0), "nothing wrote to a shared view")
+        return linked, after
+
+    def _same(self, build, expect=None):
+        was, now = self._run(build, True), self._run(build, False)
+        self.assertEqual(now[0], was[0], "the same completions linked, pass by pass")
+        self.assertEqual(now[1], was[1], "the same stores after every pass")
+        if expect is not None:
+            self.assertEqual(now[0], expect)
+        return now[1][-1]
+
+    def _done(self, stores, sid, nid):
+        return bool(json.loads(stores[sid + ".json"])["nodes"][nid]["nodeComplete"])
+
+    # ── the shapes, one at a time ──
+    def test_a_finished_delegation(self):
+        def build():
+            self._publish(SENDER, {t["id"]: t for t in (_tracker(SENDER, 1, RECIP, MID), _node(SENDER + ":g9", "open work"))})
+            g5 = _complete(RECIP, 5, origin={"peer": SENDER, "goalId": SENDER + ":t1", "msgId": MID})
+            self._publish(RECIP, {g5["id"]: g5})
+        out = self._same(build, [1, 0, 0])
+        self.assertTrue(self._done(out, SENDER, SENDER + ":t1"))
+        self.assertFalse(self._done(out, SENDER, SENDER + ":g9"))
+
+    def test_a_reply_from_another_host(self):
+        def build():
+            self._publish(SENDER, {t["id"]: t for t in [_tracker(SENDER, 1, self.REMOTE, MID)]})
+            self._publish(RECIP, {})
+            self._reply("peer:" + self.REMOTE, SENDER, T + 500)
+        self.assertTrue(self._done(self._same(build, [1, 0, 0]), SENDER, SENDER + ":t1"))
+
+    def test_an_absent_sender_by_either_road(self):
+        def linked():
+            self._publish(DEAD, {t["id"]: t for t in [_tracker(DEAD, 1, RECIP, MID)]})
+            g5 = _complete(RECIP, 5, origin={"peer": DEAD, "goalId": DEAD + ":t1", "msgId": MID})
+            self._publish(RECIP, {g5["id"]: g5})
+        self.assertTrue(self._done(self._same(linked, [1, 0, 0]), DEAD, DEAD + ":t1"))
+
+        def replied():
+            self._publish(DEAD, {t["id"]: t for t in [_tracker(DEAD, 1, RECIP, MID, quiet=True)]})
+            self._reply(RECIP, DEAD, T + 500)
+        self.assertTrue(self._done(self._same(replied, [1, 0, 0]), DEAD, DEAD + ":t1"))
+
+    def test_two_trackers_of_one_store_in_one_pass(self):
+        def build():                                   # t1 and t2 through the back-link, t3 and t4 through replies
+            self._publish(SENDER, {t["id"]: t for t in (
+                _tracker(SENDER, 1, RECIP, MID), _tracker(SENDER, 2, RECIP, MID2),
+                _tracker(SENDER, 3, RECIP, "msg-propagate-0003", quiet=True),
+                _tracker(SENDER, 4, self.REMOTE, "msg-propagate-0004"))})
+            g5 = _complete(RECIP, 5, origin={"peer": SENDER, "goalId": SENDER + ":t1", "msgId": MID})
+            g6 = _complete(RECIP, 6, links=[{"peer": SENDER, "goalId": SENDER + ":t2", "msgId": MID2}])
+            self._publish(RECIP, {g5["id"]: g5, g6["id"]: g6})
+            self._reply(RECIP, SENDER, T + 500)
+            self._reply("peer:" + self.REMOTE, SENDER, T + 501, mid="r2")
+        out = self._same(build, [4, 0, 0])
+        self.assertTrue(all(self._done(out, SENDER, SENDER + ":t%d" % k) for k in (1, 2, 3, 4)))
+        self.assertEqual(json.loads(out[SENDER + ".json"])["rev"], 3, "one publish for the two back-links, one for the two replies")
+
+    def test_a_pass_where_nothing_is_linked_loads_no_private_store_and_writes_none(self):
+        def build():
+            self._publish(SENDER, {t["id"]: t for t in (_tracker(SENDER, 1, RECIP, MID), _tracker(SENDER, 2, RECIP, MID2, done=True))})
+            self._publish(DEAD, {t["id"]: t for t in [_tracker(DEAD, 1, self.REMOTE, MID, quiet=True)]})
+            g5 = _complete(RECIP, 5, origin={"peer": SENDER, "goalId": SENDER + ":t2", "msgId": MID2})
+            self._publish(RECIP, {g5["id"]: g5, RECIP + ":g6": _node(RECIP + ":g6", "still at it", origin={
+                "peer": SENDER, "goalId": SENDER + ":t1", "msgId": MID})})
+        self._same(build, [0, 0, 0])
+        before = self._stores()
+        n, counts, _o = self._counting(lambda: jd.run_propagate(now=T + 950))
+        self.assertEqual((n, self._stores()), (0, before))
+        self.assertEqual(dict(self.private), {}, "every store read through the shared view alone")
+        self.assertEqual(dict(counts), {SENDER: 1, RECIP: 1, DEAD: 1})
+
+    def test_a_later_read_of_the_pass_sees_the_private_store(self):
+        # tests' step is done, so api's tracker t1 closes; t1 is itself the goal web handed to api, so web's tracker closes
+        # when the same pass reaches api. And api handed a step to itself: t2, closed by its own g3 on the way, is the
+        # goal behind web's t2.
+        def build():
+            self.sessions = [(SENDER2, "/dev/null", None, "tests"), (RECIP, "/dev/null", None, "api"), (SENDER, "/dev/null", None, "web")]
+            g = _complete(SENDER2, 1, origin={"peer": RECIP, "goalId": RECIP + ":t1", "msgId": MID})
+            self._publish(SENDER2, {g["id"]: g})
+            t1, t2 = _tracker(RECIP, 1, SENDER2, MID), _tracker(RECIP, 2, RECIP, MID2)
+            t1["origin"] = {"peer": SENDER, "goalId": SENDER + ":t1", "msgId": "msg-propagate-0003"}
+            t2["origin"] = {"peer": SENDER, "goalId": SENDER + ":t2", "msgId": "msg-propagate-0004"}
+            g3 = _complete(RECIP, 3, origin={"peer": RECIP, "goalId": RECIP + ":t2", "msgId": MID2})
+            self._publish(RECIP, {x["id"]: x for x in (t1, g3, t2)})
+            self._publish(SENDER, {t["id"]: t for t in (_tracker(SENDER, 1, RECIP, "msg-propagate-0003"),
+                                                        _tracker(SENDER, 2, RECIP, "msg-propagate-0004"))})
+        self._same(build, [4, 0, 0])
+
+    # ── many made-up worlds ──
+    def _random_world(self, rng):
+        sids = [SENDER, RECIP, SENDER2, DEAD, DEAD2]
+        listed = [(SENDER, "web"), (RECIP, "api"), (SENDER2, "tests")]
+        rng.shuffle(listed)
+        self.sessions = [(s, "/dev/null", None, n) for s, n in listed]
+        mids = ["msg-propagate-%04d" % i for i in range(9)]
+        for sid in sids:
+            if rng.random() < 0.1:
+                continue                                # no store at all
+            nodes = {}
+            for k in range(1, rng.randint(1, 4) + 1):
+                kw = {}
+                if rng.random() < 0.6:
+                    kw["handoff"] = {"peer": rng.choice(sids + [self.REMOTE]), "msgId": rng.choice(mids),
+                                     **({"quiet": True} if rng.random() < 0.5 else {}), **({"tracked": True} if rng.random() < 0.5 else {})}
+                if rng.random() < 0.6:
+                    ref = {"peer": rng.choice(sids), "msgId": rng.choice(mids)}
+                    ref["goalId"] = "%s:t%d" % (ref["peer"], rng.randint(1, 4))
+                    kw.update(rng.choice(({"origin": ref}, {"links": [ref]})))
+                nid = "%s:t%d" % (sid, k)
+                nodes[nid] = _node(nid, "step %d" % k, parent=rng.choice([None, None] + list(nodes)), t=T + rng.randint(0, 400), **kw)
+            store = _store(sid, nodes)
+            for nid, nd in nodes.items():
+                for _ in range(rng.choice((0, 0, 1, 1, 2, 3))):
+                    src, kind = rng.choice((("closer", "done"), ("closer", "done"), ("closer", "block"), ("user", "reopen"), ("user", "clear"), ("courier", "done")))
+                    jd.record_verdict(store, nd, src, kind, T + rng.randint(0, 800), why="made up")
+            jd.rollup_status(store, False)
+            jd.save_goals(sid, store)
+            if rng.random() < 0.3:                      # a gesture whose save was lost: every load replays it
+                jd.append_override(sid, rng.choice(list(nodes)), rng.choice(("resolve", "followup")), T + rng.randint(0, 800))
+        for i in range(rng.randint(0, 6)):
+            frm = rng.choice(sids + ["peer:" + self.REMOTE])
+            self._reply(frm, rng.choice([s for s in sids if s != frm]), T + rng.randint(0, 800), mid="r%d" % i)
+
+    def test_made_up_worlds_end_in_the_same_stores(self):
+        linked = idle = 0
+        for seed in range(80):
+            with self.subTest(seed=seed):
+                build = lambda: self._random_world(random.Random(seed))
+                was, now = self._run(build, True), self._run(build, False)
+                self.assertEqual(now, was)
+                linked += now[0][0]
+                idle += not any(now[0])
+        self.assertGreater(linked, 40, "the worlds had work to link back")
+        self.assertGreater(idle, 5, "...and some had none")
+
+    # ── a gesture between the view and the private store ──
+    def _gesture(self, sid, act):
+        """Run one pass with `act` landing after the pass decided on the shared view and before its private load of `sid`."""
+        orig, orig_shared, order = jd.load_goals, jd.load_goals_shared, []
+
+        def look(fsid):
+            if fsid == sid:
+                order.append("view")
+            return orig_shared(fsid)
+
+        def between(fsid):
+            if fsid == sid and "private" not in order:
+                order.append("private")
+                act(orig)
+            return orig(fsid)
+        with patch.object(jd, "load_goals", between), patch.object(jd, "load_goals_shared", look):
+            n = jd.run_propagate(now=T + 900)
+        self.assertEqual(order[:2], ["view", "private"], "the pass had decided to write, on the view")
+        self.assertEqual(jd.shared_store_stats()["off"], 0)
+        return n
+
+    def _both_roads(self):
+        """(name, sid): web's tracker about to close by the back-link, then an absent sender's by a reply."""
+        self._publish(SENDER, {t["id"]: t for t in [_tracker(SENDER, 1, RECIP, MID)]})
+        g5 = _complete(RECIP, 5, origin={"peer": SENDER, "goalId": SENDER + ":t1", "msgId": MID})
+        self._publish(RECIP, {g5["id"]: g5})
+        yield "back-link", SENDER
+        jd.save_goals(RECIP, _store(RECIP, {}))
+        self._publish(DEAD, {t["id"]: t for t in [_tracker(DEAD, 1, RECIP, MID, quiet=True)]})
+        self._reply(RECIP, DEAD, T + 100)
+        self.assertEqual(jd._absent_store_flags(DEAD), (True, False))      # the sweep answers from its memo, so the pass's first
+        yield "reply", DEAD                                                #  private load of the store is the one before the write
+
+    def test_a_ruling_that_lands_in_between_stands_and_nothing_is_written(self):
+        acts = {"crossed off": lambda sid: jd.append_clear(sid, sid + ":t1", "user", "crossed off", T + 700),
+                "a newer block": lambda sid: jd.append_block(sid, sid + ":t1", "nudge", "owed a decision", T + 700),
+                "completed by hand": lambda sid: jd.append_override(sid, sid + ":t1", "resolve", T + 700)}
+        for act_name, act in acts.items():
+            jd._rebind_state(Path(tempfile.mkdtemp(dir=self.td.name)))
+            jd.MESSAGES.parent.mkdir(parents=True, exist_ok=True); jd.MESSAGES.write_text("")
+            for road, sid in self._both_roads():
+                with self.subTest(act=act_name, road=road):
+                    r0 = _rev(sid)
+                    self.assertEqual(self._gesture(sid, lambda load: act(sid)), 0, "decided again on what was loaded")
+                    self.assertEqual(_rev(sid), r0, "nothing published")
+                    log = jd.load_goals(sid)["nodes"][sid + ":t1"]["log"]
+                    self.assertEqual([e for e in log if e.get("src") == "courier"], [])
+                    ent = jd._ABSENT_FLAGS.get(str(jd.GOALDIR / (sid + ".json")))
+                    if ent is not None and ent[0] == jd._store_identity(sid):
+                        self.assertEqual(ent[1][0], jd._open_handoff_flag(jd.load_goals(sid)), "the memo describes the files as they are")
+
+    def test_another_writers_publish_in_between_is_kept_and_the_tracker_still_closes(self):
+        for road, sid in self._both_roads():
+            with self.subTest(road=road):
+                def act(load):
+                    st = load(sid)
+                    st["nodes"][sid + ":g7"] = _node(sid + ":g7", "asked for meanwhile")
+                    jd.rollup_status(st, False)
+                    jd.save_goals(sid, st)
+                r0 = _rev(sid)
+                self.assertEqual(self._gesture(sid, act), 1)
+                nodes = jd.load_goals(sid)["nodes"]
+                self.assertTrue(nodes[sid + ":t1"]["nodeComplete"])
+                self.assertIn(sid + ":g7", nodes)
+                self.assertEqual(_rev(sid), r0 + 2, "their publish and ours")
+
+    def test_a_private_load_that_fails_after_a_publish_leaves_the_absent_memo_true(self):
+        # The view of an absent sender says its tracker is open. Before the private load the user completes it, and that
+        # load then fails once. The sweep must not evaluate the old view under the new file's identity: the tracker would
+        # read as open until the store's next write.
+        self._publish(DEAD, {t["id"]: t for t in [_tracker(DEAD, 1, RECIP, MID)]})
+        g5 = _complete(RECIP, 5, origin={"peer": DEAD, "goalId": DEAD + ":t1", "msgId": MID})
+        self._publish(RECIP, {g5["id"]: g5})
+        orig, fired = jd.load_goals, []
+
+        def fails_once(fsid):
+            if fsid == DEAD and not fired:
+                fired.append(1)
+                st = orig(DEAD)
+                jd.record_verdict(st, st["nodes"][DEAD + ":t1"], "user", "done", T + 700, why="done by hand")
+                jd.rollup_status(st, False)
+                jd.save_goals(DEAD, st)
+                raise OSError(errno.EIO, "synthetic")
+            return orig(fsid)
+        with patch.object(jd, "load_goals", fails_once):
+            self.assertEqual(jd.run_propagate(now=T + 900), 0)
+        self.assertEqual(jd._ABSENT_FLAGS[str(jd.GOALDIR / (DEAD + ".json"))], (jd._store_identity(DEAD), (False, True)))
+        rows = [json.loads(l) for l in jd.ERRORS.read_text().splitlines()]
+        self.assertEqual([(r["err"], r["fsid"]) for r in rows], [("pass-crash", RECIP)])
+
+    def test_a_shared_read_that_fails_files_the_same_row_and_is_not_kept(self):
+        self._publish(SENDER, {t["id"]: t for t in [_tracker(SENDER, 1, RECIP, MID)]})
+        g5 = _complete(RECIP, 5, origin={"peer": SENDER, "goalId": SENDER + ":t1", "msgId": MID})
+        self._publish(RECIP, {g5["id"]: g5})
+        self.sessions = [(RECIP, "/dev/null", None, "api"), (SENDER, "/dev/null", None, "web")]
+        orig, fired = jd.load_goals_shared, []
+
+        def fails_once(fsid):
+            if fsid == SENDER and not fired:
+                fired.append(1)
+                raise OSError(errno.EIO, "synthetic")
+            return orig(fsid)
+        with patch.object(jd, "load_goals_shared", fails_once):
+            self.assertEqual(jd.run_propagate(now=T + 900), 0, "the sender's read failed at the ref")
+        rows = [json.loads(l) for l in jd.ERRORS.read_text().splitlines()]
+        self.assertEqual([(r["judge"], r["err"], r["fsid"]) for r in rows], [("propagate", "pass-crash", RECIP)])
+        self.assertIn(SENDER[:8], rows[0]["note"])
+        self.assertEqual(jd.run_propagate(now=T + 901), 1, "the next pass reads it and closes the tracker")
 
 
 if __name__ == "__main__":
