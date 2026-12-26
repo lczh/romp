@@ -51343,10 +51343,15 @@ def build_session(sid, now, live_map=None, path_override=None, tail_cap_t=None, 
                             "why": _fold_why or ""}
     # per-turn seg maps for the turns this build reshapes (the prefix's came with the entry)
     _seg_by_turn = {}                         # turn index → its (uuid2seg, seg_anchors, seg_trig, seg_work) items
-    em.hydrate([a for _t in _turns[_fk:_hi_ext] for a in _t["atoms"]])   # the turns this build renders (T323 stage 4a): the
+    # A PAGE renders from copies of its turns' atoms, whose bodies go with them: its events are what the page cache keeps, and a
+    # body filled into the tree's own atom, or put in the hydrate memo, stayed for hours for a page read once (2026-12-26: the warm
+    # of the cards' pages had filled the memo to its 256 MB cap overnight, and no reader had asked for one of them).
+    _own = [dict(_t, atoms=[dict(a) for a in _t["atoms"]]) for _t in _turns[_fk:_hi_ext]] if page is not None else None
+    em.hydrate([a for _t in (_own if _own is not None else _turns[_fk:_hi_ext]) for a in _t["atoms"]], keep=_own is None)
+    #                                                                the turns this build renders (T323 stage 4a): the
     #                                                                fold's tail in the steady state, every turn on a demote
     for _ti in range(_fk, _hi_ext):
-        turn = _turns[_ti]
+        turn = _turns[_ti] if _own is None else _own[_ti - _fk]
         _u2s, _sa, _st, _sw = {}, {}, {}, {}
         for seg in _segs_seam(turn, _bs_store):
             w, r = _seg_anchors(seg["atoms"])
@@ -51398,7 +51403,7 @@ def build_session(sid, now, live_map=None, path_override=None, tail_cap_t=None, 
     _tstart = {}                              # turn index → len(events) at its start (raw, pre-hydration)
     _n_page = None                            # a page: len(events) where its fill turns begin
     for _ti in range(_fk, _hi_ext):
-        turn = _turns[_ti]
+        turn = _turns[_ti] if _own is None else _own[_ti - _fk]
         if _ti == _hi:
             _n_page = len(events)
         _tsnap[_ti] = ((_ri, _gi, _ei, _oi, _cgi), last_t, last_model)
