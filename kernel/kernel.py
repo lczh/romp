@@ -91105,7 +91105,8 @@ class Handler(BaseHTTPRequestHandler):
                 return self._send(code, json.dumps(body), "application/json", cache="no-cache")
             if p == "/perf/holders":                          # what holds the memory, object by object (`romp perf holders`): counted in a
                 #                                               copy of this process, so only this thread waits (heap_holders.py)
-                return self._send(200, json.dumps(hhs.run(_own_modules())), "application/json", cache="no-cache")
+                return self._send(200, json.dumps(hhs.run(_own_modules(), resident=(_process_stats()["rss_kb"] or 0) * 1024,
+                                                               available=_mem_available_bytes())), "application/json", cache="no-cache")
             if p == "/perf":                                  # the kernel's performance counters (`romp perf`); shape: _PerfStats
                 snap = _PERF_STATS.snapshot(ring_all=(q.get("ring") or [""])[0] == "all")   # ?ring=all: the whole stage ring (T397)
                 if (q.get("stacks") or [""])[0] == "1":

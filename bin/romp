@@ -452,10 +452,10 @@ if os.environ["_JSON"] == "1":
     print(json.dumps(d, indent=1)); sys.exit()
 mb = lambda b: "%.1f MB" % (b / 1e6)
 g, c, e = d["globals"], d["code"], d["elsewhere"]
-print("%s in %d objects (counted in %.0f s; the copy took %.0f ms)" % (mb(g["bytes"] + c["bytes"] + e["bytes"]), g["objects"] + c["objects"] + e["objects"], d["seconds"], d["forkMs"]))
+print("%s of data in %d objects (counted in %.0f s; the copy took %.0f ms)" % (mb(g["bytes"] + c["bytes"] + e["bytes"]), g["objects"] + c["objects"] + e["objects"], d["seconds"], d["forkMs"]))
 print("%s held by name:" % mb(g["bytes"]))
 for r in g["top"]:
-    print("  %10s %9d  %s%s" % (mb(r["bytes"]), r["objects"], r["name"], "  (%s held by nothing else)" % mb(r["alone"]) if "alone" in r else ""))
+    print("  %10s %9d  %s%s" % (mb(r["bytes"]), r["objects"], r["name"], "  (%s held by no other name)" % mb(r["alone"]) if "alone" in r else ""))
 print("%s held by classes and functions%s" % (mb(c["bytes"]), ": " + ", ".join("%s %s" % (r["name"], mb(r["bytes"])) for r in c["top"][:4]) if c["top"] else ""))
 print("%s no name reaches, of it %s garbage in %d objects" % (mb(e["bytes"]), mb(e["garbage"]["bytes"]), e["garbage"]["objects"]))
 for t in e["types"][:6]:

@@ -310,8 +310,8 @@ json.dump(d, open(sys.argv[2], "w"))' "${!src}" "$TEST_DIR/old-$s.json"
     [ "$(grep -c "127.0.0.1:29855/perf/holders" "$CURL_LOG")" -eq 1 ]
     grep -q "X-Romp-Token: TESTTOKEN123" "$CURL_STDIN"
     grep -q -- "-m 170" "$CURL_LOG"                      # the count outlasts the other reads' ten seconds
-    echo "$output" | grep -q "^321.0 MB in 2001010 objects (counted in 41 s; the copy took 11 ms)$"
-    echo "$output" | grep -q "200.0 MB   1500000  kernel._memo  (50.0 MB held by nothing else)$"
+    echo "$output" | grep -q "^321.0 MB of data in 2001010 objects (counted in 41 s; the copy took 11 ms)$"
+    echo "$output" | grep -q "200.0 MB   1500000  kernel._memo  (50.0 MB held by no other name)$"
     echo "$output" | grep -q "100.0 MB    500000  event_model._CACHE$"
     echo "$output" | grep -q "^20.0 MB no name reaches, of it 5.0 MB garbage in 400 objects$"
     run "$ROMP_SCRIPT" perf holders --json

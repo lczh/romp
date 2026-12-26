@@ -3197,14 +3197,18 @@ The snapshot's `heap` block weighs a few named caches by estimate.
 kernel forks a copy of its process, which takes about ten milliseconds, and the
 count runs there while the kernel goes on; the command waits for it, about a
 minute for ten million objects and two and a half at most. Meanwhile the
-machine holds the count's own tables and a copy of every page either process
-writes, up to the kernel's size again. One count runs at a time.
+machine needs about twice the kernel's size and more on top: where the free
+memory is known and short of that, the count is refused. One count runs at a
+time.
 
 Each object counts once, at the first holder that reaches it: `globals` are the
-kernel's modules' variables by name (for the largest, `alone` is what nothing
-else holds), `code` what its classes and functions hold, and `elsewhere` what no
-name reaches, with the part nothing refers to any more as `garbage`. The answer
-is names, dictionary keys, counts and sizes, never a value.
+kernel's modules' variables by name (for the largest, `alone` is what no other
+name holds, though a running session or task may), `code` what its classes and
+functions hold, and `elsewhere` what no name reaches, with the part nothing
+alive refers to as `garbage`. Functions, classes, an instance's own attribute
+table and what C libraries allocate are not counted, so the total is some
+percent under the heap's. The answer is names, dictionary keys that a thousand
+dictionaries share, counts and sizes, never a value.
 
 The snapshot's fields, all plain numbers (`ms` is milliseconds of wall time):
 

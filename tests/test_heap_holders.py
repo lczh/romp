@@ -87,10 +87,88 @@ class Count(unittest.TestCase):
         self.assertIsNotNone(gone(), "counted, not collected")
         self.assertIs(live.me, live)
 
+    def _garbage(self, make):
+        """What `make` leaves behind counts for: (garbage, elsewhere) in MB, over what there was before."""
+        gc.collect(); gc.disable()
+        self.addCleanup(gc.enable)
+        cache = [{"n": i, "t": str(i)} for i in range(20000)]
+        mods = [_module("a", cache=cache)]
+        b = hh.census(mods)["elsewhere"]
+        make(cache)
+        a = hh.census(mods)["elsewhere"]
+        gc.enable(); gc.collect()
+        return (a["garbage"]["bytes"] - b["garbage"]["bytes"]) / MB, (a["bytes"] - b["bytes"]) / MB
+
+    def test_a_dead_object_that_points_at_a_live_cache_makes_none_of_it_garbage(self):
+        def make(cache):
+            dead = _Node(); dead.me, dead.records, dead.names = dead, cache, globals()
+        garbage, more = self._garbage(make)
+        self.assertLess(garbage, 0.1)
+        self.assertLess(more, 0.1)
+
+    def test_garbage_that_hangs_on_a_function_a_frame_or_a_class_is_garbage(self):
+        def closure(cache):
+            rows = [_text(1000) + str(i) for i in range(4000)]
+
+            def again(n):
+                return again(n - 1) if n else rows
+            again(1)
+
+        def caught(cache):
+            rows = [_text(1000) + str(i) for i in range(4000)]
+            try:
+                raise ValueError(len(rows))
+            except ValueError as e:
+                err = e                                    # exception, traceback, frame, exception
+            return err and None
+
+        def klass(cache):
+            class Dead:
+                rows = [_text(1000) + str(i) for i in range(4000)]
+            Dead.me = Dead
+        for make in (closure, caught, klass):
+            with self.subTest(make.__name__):
+                self.assertAlmostEqual(self._garbage(make)[0], 4.2, delta=0.3)
+
+    def test_no_code_of_an_object_it_meets_runs(self):
+        ran = []
+
+        class Nosy:
+            def __hash__(self):
+                ran.append("hash"); return 7
+
+            def __eq__(self, other):
+                ran.append("eq"); return self is other
+
+            def __sizeof__(self):
+                ran.append("sizeof"); return 5000
+
+            def __len__(self):
+                ran.append("len"); return 1
+
+            def __bool__(self):
+                ran.append("bool"); return True
+
+            def __getattr__(self, name):
+                ran.append(name); raise AttributeError(name)
+        rows = [{Nosy(): 1, Nosy(): 2} for _ in range(50)]
+        ran.clear()
+        d = hh.census([_module("a", rows=rows, one=Nosy())])
+        self.assertEqual(ran, [])
+        self.assertGreater(self._names(d)["a.rows"]["objects"], 150)
+
+    def test_an_object_that_makes_another_when_asked_does_not_keep_the_count_going(self):
+        m = unittest.mock.MagicMock()                      # its __sizeof__, its hash and every other method make mocks
+        d = hh.census([_module("a", m=m, rows=[{m: 1}, [m.child]])])
+        self.assertLess(d["globals"]["objects"], 5000)
+
     def test_the_keys_of_a_shape_many_share_are_named_and_a_rare_ones_are_not(self):
-        d = hh.census([_module("a", rows=[{"uuid": i, "turn": i} for i in range(20000)], one=[{"private_name": 1} for _ in range(90)])])
-        self.assertIn(["turn", "uuid"], [s["keys"] for s in d["shapes"]])
+        rows = [{"uuid": i, "turn": i} for i in range(20000)]
+        blocks = sys.getallocatedblocks()
+        d = hh.census([_module("a", rows=rows, one=[{"private_name": 1} for _ in range(90)])])
+        self.assertIn({"first": ["uuid", "turn"], "dicts": 20000}, d["shapes"], "counted, not sampled")
         self.assertNotIn("private_name", json.dumps(d))
+        self.assertLess(abs(d["blocks"] - blocks), 5000, "the heap's blocks, not this count's tables with them")
 
 
 class InACopy(unittest.TestCase):
@@ -129,6 +207,44 @@ class InACopy(unittest.TestCase):
         self.assertEqual(second, {"error": "a count is running already"})
         self.assertNotIn("error", got[0])
         self.assertGreater(beats[0] - n0, 20, "this process went on meanwhile")
+
+    def test_no_copy_is_made_where_the_free_memory_is_known_to_be_short(self):
+        mods = [_module("a", x=[1])]
+        with unittest.mock.patch.object(hh.os, "fork", side_effect=AssertionError("forked")):
+            d = hh.run(mods, resident=1700 * MB, available=3000 * MB)
+        self.assertIn("not enough free memory for a copy: 3000 MB free", d["error"])
+        self.assertNotIn("error", hh.run(mods, resident=MB, available=1 << 40))
+        self.assertNotIn("error", hh.run(mods, resident=1700 * MB, available=None), "not known: it goes ahead")
+
+    def test_a_copy_that_grows_past_its_bound_gives_up(self):
+        rows = [{"n": i} for i in range(300000)]
+        real = hh._copy
+        self.addCleanup(setattr, hh, "_copy", real)
+        hh._copy = lambda w, modules, most: real(w, modules, 1 << 20)
+        self.assertIn("MemoryError: the count passed 1 MB", hh.run([_module("a", rows=rows)])["error"])
+        self.assertIsNone(hh._BOUND[0], "the copy's alone")
+
+    def test_a_refused_copy_leaves_no_file_open_and_says_why(self):
+        def files():
+            return len(os.listdir("/dev/fd"))
+        n = files()
+        with unittest.mock.patch.object(hh.os, "fork", side_effect=OSError(35, "Resource temporarily unavailable")):
+            for _ in range(3):
+                self.assertIn("could not be copied", hh.run([])["error"])
+        self.assertEqual(files(), n)
+        self.assertFalse(hh._ONE.locked())
+
+    def test_a_process_with_many_files_open_gets_its_answer(self):
+        import resource
+        soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+        want = 1400 if hard == resource.RLIM_INFINITY else min(1400, hard)
+        if want < 1200:
+            self.skipTest("this account may not open enough files")
+        resource.setrlimit(resource.RLIMIT_NOFILE, (max(want, soft), hard))
+        self.addCleanup(resource.setrlimit, resource.RLIMIT_NOFILE, (soft, hard))
+        held = [os.open(os.devnull, os.O_RDONLY) for _ in range(1100)]
+        self.addCleanup(lambda: [os.close(f) for f in held])
+        self.assertNotIn("error", hh.run([_module("a", x=[1])]))
 
     def test_a_count_that_takes_too_long_is_stopped_and_one_that_fails_says_why(self):
         real = hh.census
