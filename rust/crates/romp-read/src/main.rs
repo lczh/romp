@@ -27,6 +27,7 @@ mod helpers;
 mod inputs;
 mod lane;
 mod light;
+mod row;
 mod typed;
 mod units;
 mod waits;
@@ -683,6 +684,44 @@ fn answer(msg: &Value, sessions: &mut HashMap<String, Session>, mail: &mut Mail,
             Err(e) => refuse(a, e),
         };
     }
+    if *get(msg, "row") != Value::Null {
+        let own_ = Own::of(get(msg, "own"));
+        let store = own_.store(cache, &sid);
+        let since = num(get(get(msg, "own"), "since"));
+        if since.is_some_and(|t| moved(&own_.store_files(&sid), t.as_f64())) {
+            a.entry = "raced";
+            return a;
+        }
+        let typed = own.typed.follow(&tree);
+        let world = World {
+            sid: &sid,
+            state: Path::new(text(get(get(msg, "mem"), "state")).unwrap_or("")).to_path_buf(),
+            waits: mail.waits.as_ref(),
+            tasks: RefCell::new(&mut own.tasks),
+            launches: RefCell::new(&mut own.launches),
+            typed: typed.as_ref().map(|t| *t).map_err(String::clone),
+            leaf: &leaf,
+            live: get(get(msg, "row"), "live"),
+            mem: get(msg, "mem"),
+            now: num(get(get(msg, "row"), "now")).map_or(0.0, |n| n.as_f64()),
+            tree: &tree,
+            shown: seen,
+            store: store.as_ref().ok(),
+            states,
+            files: &own.store,
+            states_path: text(get(msg, "states")).unwrap_or(""),
+            goal_path: String::new(),
+        };
+        let made = row::row(&world, get(msg, "row"));
+        a.ms[1] = t1.elapsed().as_secs_f64() * 1e3;
+        return match made {
+            Ok(v) => {
+                (a.part, a.entry) = (Some(dumps(&v)), "given");
+                a
+            }
+            Err(e) => refuse(a, e),
+        };
+    }
     let mut snap = get(get(msg, "case"), "snapshot").clone();
     let asked = *get(msg, "ask") == Value::Bool(true);
     let inline = get(&snap, "liveMap").clone(); // a question may bring its own
@@ -877,8 +916,7 @@ fn finished(ask: &Value, sid: &str, made: &Value, own: &mut typed::Typed, tree: 
 /// since the kernel read it.
 fn lane_text(msg: &Value, sid: &str, own: &mut Session, tree: &Rc<Tree>, seen: &Tree, cache: &mut Files) -> Result<Option<String>, String> {
     let (ask, o) = (get(msg, "lane"), get(msg, "own"));
-    let dir = |k: &str| text(get(o, k)).unwrap_or("");
-    let files = Own { goals: dir("goals"), overrides: dir("overrides"), captions: dir("captions"), names: dir("names"), flags: dir("flags") };
+    let files = Own::of(o);
     let (store, captions) = (files.store(cache, sid)?, files.captions(cache, sid)?);
     let state = Path::new(text(get(ask, "state")).unwrap_or(""));
     let mut on = vec![files.captions_file(sid), state.join("archive").join(format!("{sid}.json"))];

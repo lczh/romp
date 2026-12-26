@@ -4557,3 +4557,12 @@ A review ran another 1,568 boards through the real `build_feed`, odd shapes incl
 **Checks.** Random pages that change step by step, three browsers of three kinds before each: 60,000 frames, all Python's to the byte and at the same moment. 21 mistakes planted in the Python: 14 found at first, all once the pages had empty lanes, ids that look like numbers, a remainder in another key order and waits between half a minute and a minute.
 
 **What it is for.** Nothing calls it yet. With the frame and this, what is left of a page sent by Rust is the connection, handed over once the kernel has checked it, and the inputs of the kernel's memory.
+
+## M2.18: the timeline's session rows (2026-12-26)
+
+**The question.** M2.15 took each session's row as Python had made it. With the rows the timeline is a page Rust makes whole.
+
+**How.** `rust/crates/romp-read/src/row.rs`, over the world the feed's helpers read (`helpers.rs`): what runs, what a hook said, an interrupt, the API's refusals were there. New are the state itself (`_session_chip`), the rest of what a session waits for (a command of a blocked card, the judges' word, work in another session's hands), the stretches of a state, the /clears, the comments, the colors. The clicks not yet answered are noted before the row is made, since making it settles them. Twelve of its 39 fields come as they are: a name, a bell, a mute, a branch, what a backend alone knows, the names of peers on other hosts.
+
+**Checks.** 77 of 77 rows of a replayed night the same, 0.6 ms to hand over and 2 ms there. Random sessions with messages not yet on disk, about 5,000 rows, in all nine states: the same. Of 28 mistakes planted in the Python 20 were found at first; all but one are, with work handed on, a command on a blocked card and a compaction just over drawn on purpose and one case by hand; that one changes no answer.
+

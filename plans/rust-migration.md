@@ -12,7 +12,9 @@ The month-long port was not started. The staged path at the end of this doc was,
 | Session host | `session_host.py` after the CLI is up | runs since 2026-12-24 (`rust-host`) | H1 |
 | The feed's parts | the per-session derivation in `build_feed` | serve since 2026-12-26 (`rust-shadow`: `serve`) | M2.5, M2.6 |
 | The feed's whole frame | `build_feed` around the parts: fold, ages, bells, joins | compared on the live kernel | S4.7 |
-| The timeline's whole frame | `build_timeline` around the lanes: arrows, their ends, the judges' band | compared, not live yet | M2.15 |
+| The timeline's whole frame | `build_timeline` around the lanes: arrows, their ends, the judges' band | compared on the live kernel | M2.15 |
+| The timeline's session rows | the loop of `build_timeline`: `_session_chip`, `_session_awaiting` whole, `_state_intervals` | compared | M2.18 |
+| What crosses to a browser | `_send_slot`, `_delta_parts`: the page whole, or what changed | written, nothing calls it | M2.17 |
 | Timeline lanes, chat rows, judge units | parts of `build_timeline`, `build_session`, `judge.py` | compared on the live kernel | M2.7 to M2.13 |
 | The parsed transcript | about 3,500 lines of `event_model.py` | compared on the live kernel (`rust-tree`) | M3.1 |
 | Mail service | `postal_service.py`, but for mail between hosts | the commands and hooks run since 2026-12-25, a session's server since 2026-12-26 (`rust-mail`: `clients mcp`); the bus written, off | P1 |

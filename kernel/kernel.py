@@ -64284,11 +64284,14 @@ def build_timeline(now, live_map=None, with_bars=True, live_only=False):
         for _k in _kids:
             if _k["sid"] in id2name and _k.get("t"):
                 branch_of[_k["sid"]] = {"fromId": _psid, "t": _k["t"], "cut": _k.get("cut") or ""}
+    _rs = _rust_shadow() if with_bars else None      # the other side makes a row, and the whole frame, now and then (compared, never sent)
+    _noted = {"note": {}} if _rs is not None and not live_only and _rs.timeline_begin() else {}    # the frame first: a row asked about keeps it busy
     for s in alive:
         sid, name = s["sid"], s["name"]
         lane_t0 = time.time()                        # before the lane's first read (its goals): what changes after may be another version
         tm = live_map.get(sid)
         live = tm is not None
+        _rs_row = _rs.row_begin(sid) if _rs is not None else None
         hexcol = (tm and tm["color"]) or (_name_color(sid) or {}).get("bg", "#888888")
         goals, gfault = jd.load_goals_shared_or_fault(sid)   # read-only view (seams + judging marks); a FAULT (row
         if gfault is not None:                       # filed) → None: this lane renders without goal-derived data
@@ -64516,6 +64519,8 @@ def build_timeline(now, live_map=None, with_bars=True, live_only=False):
             "postalServiceOff": _postal_isolated(sid),  # lane mailbox → isolate from the Romp Postal Service (bin/romp-postal-service); EFFECTIVE, a thread's default included (T356)
             "notify": _notify_session_effective(sid),   # lane bell, EFFECTIVE (override, else the master default) → OS notification when this session's work blocks on you / completes (the user 2026-07-28)
             "notifyRaw": _session_flag_raw(sid, "notify")})   # the override alone, for a timeline on another kernel (bell-follow.ts)
+        if _rs_row is not None and session is not None:
+            _rs.row(_rs_row, sid, s["path"], session, tm, now, cmap, last_t, sessions[-1])
     if with_bars and not live_only:
         # the live-lane memo releases the lanes that left the timeline here: a full build's lane set (live sessions
         # plus the dead lanes inside the 12 h window, dismissed dead lanes dropped) is the set this build read. A
@@ -64523,8 +64528,6 @@ def build_timeline(now, live_map=None, with_bars=True, live_only=False):
         _lanes_forget(set(id2name))
         _judging_floors_forget(set(id2name))   # the captioner's marks and the sorted states logs, on the same rule
     if with_bars:
-        _rs = _rust_shadow() if not live_only else None    # the whole frame made by the other side too, now and then
-        _noted = {"note": {}} if _rs is not None and _rs.timeline_begin() else {}
         # Each with_bars-only stage is guarded ALONE (2026-08-18): the pusher sends the cheap lane
         # SKELETON before this heavy build, and its shared try used to abort the WHOLE bars frame on
         # one malformed store row — every cycle re-sent fresh skeletons while {type:"bars"} never
