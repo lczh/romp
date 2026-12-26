@@ -10,7 +10,7 @@
 //! It starts over when that is not enough to be sure: a file other than the leaf moved, the leaf was not merely appended to (the
 //! store's generation says so), a uuid was written twice, the file set or the session changed, or anything was refused.
 
-use crate::atoms::{Ask, Emit, Facts, Made, Th, kept_order, splice_key};
+use crate::atoms::{AllFacts, Ask, Emit, Facts, Made, Th, cover, kept_order, splice_key};
 use crate::author::Postal;
 use crate::graph::{Graph, Id, read_order, stem};
 use crate::rec::Rec;
@@ -65,7 +65,7 @@ pub struct Live {
     cut: Option<String>,
     pub(crate) g: Option<Graph>,
     /// By `Id`: the facts, the (file, record number) and the atom.
-    facts: Vec<Facts>,
+    facts: AllFacts,
     pub(crate) source: Vec<(u32, u32)>,
     made: Vec<Option<Made<Rc<Atom>>>>,
     /// By splice: its dedup key, and its atom under a postal version.
@@ -247,11 +247,11 @@ impl Live {
             }
             g.take(store, f, from, *leaf, &mut |g, u, r, (line, known)| {
                 again |= known;
-                facts.resize_with(g.names(), Facts::default);
-                source.resize(g.names(), (0, 0));
-                made.resize_with(g.names(), || None);
+                facts.cover(g.names());
+                cover(source, g.names());
+                cover(made, g.names());
                 match Facts::of(g, u, &r) {
-                    Ok(x) => facts[u as usize] = x,
+                    Ok(x) => facts.set(u, x),
                     Err(e) => bad = Some(e),
                 }
                 source[u as usize] = (k as u32, line as u32);
@@ -264,9 +264,9 @@ impl Live {
                 }
             })?;
         }
-        facts.resize_with(g.names(), Facts::default);
-        made.resize_with(g.names(), || None);
-        source.resize(g.names(), (0, 0));
+        facts.cover(g.names());
+        cover(made, g.names());
+        cover(source, g.names());
         match bad {
             Some(e) => Err(e),
             None => Ok(cold || !again || self.plant == Some(Plant::IgnoreRepeat)),

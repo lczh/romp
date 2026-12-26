@@ -57,7 +57,8 @@ record! {
 }
 
 record! {
-    /// One transcript record as the parser keeps it (or a synthesized one: an idle span, a live echo).
+    /// One transcript record as the parser keeps it (or a synthesized one: an idle span, a live echo). What few have is boxed: a
+    /// `serde_json::Value` is 72 bytes, and there are as many atoms as messages.
     pub struct Atom {
         kind: String = "type",
         uuid: Option<String> = "uuid",
@@ -66,24 +67,21 @@ record! {
         author: Option<Author> = "author",
         message: Option<Message> = "message",
         is_api_error: Option<bool> = "isApiError",
-        origin: serde_json::Value = "origin",
-        command: serde_json::Value = "command",
-        echo_text: serde_json::Value = "_echo_text",
+        origin: Box<serde_json::Value> = "origin",
+        command: Box<serde_json::Value> = "command",
+        echo_text: Box<serde_json::Value> = "_echo_text",
         /// A lazy atom's scalars (no body): refused by `validate` unless null.
-        lazy: serde_json::Value = "lazy",
-        text: serde_json::Value = "text",
-        parent_uuid: Option<String> = "parentUuid",
+        lazy: Box<serde_json::Value> = "lazy",
+        text: Box<serde_json::Value> = "text",
         session_id: Option<String> = "session_id",
-        fsid: Option<String> = "fsid",
-        prompt_source: Option<String> = "promptSource",
         subtype: Option<String> = "subtype",
-        romp_auto: serde_json::Value = "rompAuto",
+        romp_auto: Box<serde_json::Value> = "rompAuto",
         /// The mail its message carries (em.atom_mids), noted by a reader that keeps no tool's words (romp-events' live tree).
         mids: Vec<String> = "_mids",
         /// Its tool calls as the judges name them, from their inputs (romp-events' text::tool_labels); null for one not ported.
         tool_labels: Vec<Option<String>> = "_tools",
         /// Set on a message the kernel shows ahead of the transcript.
-        live: serde_json::Value = "_live",
+        live: Box<serde_json::Value> = "_live",
     }
     required: [kind, t]
 }

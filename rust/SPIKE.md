@@ -4548,6 +4548,16 @@ A review ran another 1,568 boards through the real `build_feed`, odd shapes incl
 
 **What did not help.** Asking the allocator for its free memory (`malloc_zone_pressure_relief`): on macOS 27 the call returns at once and changes nothing. And `heap` and `vmmap` counted 604 MB in use on the live process, which held 455: blocks of memory already given back are counted. The footprint is the number to go by.
 
+**Corrected the same evening.** On the live kernel it stood at 545 MB, not near 290. The copy measured above had left out the three Codex sessions, whose 180 MB of transcripts are many short messages; and the estimate that keeps the process under its 400 MB (`RECORD`, 1,800 bytes a record, taken from the same copy) let it hold 489. Measured since over the very files the live process has open, 11 transcripts of 576 MB, 190,000 records (what it holds with all of them read):
+
+| | in use | footprint |
+|---|---|---|
+| as shipped (#45) | 489 MB | 494 MB |
+| the converted atoms made smaller | 347 MB | 355 MB |
+| the parser's tables too | 312 MB | 328 MB |
+
+The converted atom was 1,032 bytes before any text: seven fields few have, each a 72-byte `serde_json::Value`, are boxed; a message's list of blocks had room for four and holds one; ids nobody asks for are no longer typed. The parser's tables have a slot for every name in a transcript, each tool call's among them: the facts of a record, blank for nineteen of twenty, are boxed, and a table grows by an eighth and not to twice its length. 33 answers over the 11 files (units, lanes, whole trees, 17 MB) are the same as before.
+
 ## M2.17: what crosses to a browser (2026-12-26)
 
 **The question.** The feed's and the timeline's frames are made in Rust (M2.14, M2.15). A browser is not sent the frame: it is sent it once, and then only the entries that changed, against what it holds. Can that be made there too?
