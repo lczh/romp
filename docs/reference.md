@@ -3731,6 +3731,12 @@ The snapshot's fields, all plain numbers (`ms` is milliseconds of wall time):
   bells, joins the handed-off work and writes the frame, which must be the
   kernel's to the byte. No page is sent it (`boardMs` is the time spent on
   them there).
+  `timeline` counts the same for the timeline's whole frame, as often: over
+  the bars the kernel drew, the process makes the arrows between sessions,
+  where each ends, the judges' band and the frame. It reads the postal log and
+  the judges' usage log itself, up to where the kernel had read them
+  (`timelineMs`); a frame one of whose stages raised, or whose log moved while
+  it was read, is `skipped`.
   `lane` counts the same for the timeline: the bars, compactions and judges'
   marks of a living session's lane, compared when the kernel derives them, one
   a second at most, and never served (`laneMs` is the time spent on them).

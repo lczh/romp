@@ -4523,3 +4523,13 @@ It made the parts itself, over a snapshot. `layer7::compose` makes the same fram
 `build_feed` hands a board over every ten seconds at most (a hundred while parts are served) and compares the text. Nothing is read on the Rust side, so a file that moves cannot make a difference. Replaying a night's records over eleven real sessions: 31 of 31 frames the same, 381 cards and 2.0 MB each, 3.7 ms to make and write there, 4.3 ms to hand over here.
 
 A review ran another 1,568 boards through the real `build_feed`, odd shapes included, without a difference, and found one way to a false one: a bell clicked during a build was read twice, before and after the click. A build reads each session's bell once now.
+
+## M2.15: the timeline's whole frame (2026-12-26)
+
+**The question.** M2.7 made a lane's bars. The frame around them is what several lanes make together: the arrows between sessions (`_postal_messages`), where each arrow ends (`_bind_message_execs`), the judges' band (`_run_judging`, `_compact_judging`), the sweep's colors and the frame itself.
+
+**How.** `rust/crates/romp-read/src/frame.rs`. The kernel hands over the bars it has just drawn, their whole prompts, the judges' marks, the mail's captions, the comment threads' places and the lanes' rows (about 2 MB, 7 ms, every ten seconds at most and every hundred while parts are served). The two logs behind the arrows and the band are not handed over: both only grow, so `romp-read` reads them itself, up to the record (`messages.jsonl`) or byte (`judge-usage.jsonl`) the kernel had read when it built. That is exact without a lock between the processes, and it is how the page server will read them.
+
+**What it showed.** A replay of a night's records over eleven real sessions: 13 of 13 frames of 1.2 MB the same, 8 ms each. Random frames over random logs (mail sent twice, taken back, recalled, bounced, relayed, to and from comment threads; calls with no times, late times, still running; lines cut or broken; logs written anew): 2,800 the same after one fix, a crash when a log came back shorter. 31 mistakes planted one by one in the Python functions: the random frames found 30, and all 31 once the running calls had a clock of their own in the test.
+
+**Found in Python on the way:** `_judge_usage_rows` had no lock, so two threads reading at once (the timeline and the usage page) added the log's new rows twice until the next read noticed. It has one now.

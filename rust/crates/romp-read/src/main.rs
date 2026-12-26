@@ -22,6 +22,7 @@
 mod awaiting;
 mod background;
 mod chat;
+mod frame;
 mod helpers;
 mod inputs;
 mod lane;
@@ -994,6 +995,7 @@ fn main() {
     let mut mail = Mail::default();
     let mut files = Files::default();
     let mut shared = Shared::none(String::new());
+    let mut logs = frame::Logs::default();
     let (stdin, mut out) = (std::io::stdin().lock(), std::io::stdout().lock());
     for (tick, line) in stdin.lines().enumerate() {
         let Ok(line) = line else { return };
@@ -1012,6 +1014,20 @@ fn main() {
                     Err(why) => Answer::refused(why),
                 };
                 (id, a)
+            }
+            Ok(msg) if *get(&msg, "timeline") != Value::Null => {
+                // the timeline's frame over the bars the kernel has just drawn
+                let t0 = Instant::now();
+                let got = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| frame::compose(&mut logs, get(&msg, "timeline")).map(|v| dumps(&v))));
+                let a = match got {
+                    Ok(Ok(part)) => Answer { part: Some(part), entry: "given", ms: [0.0, t0.elapsed().as_secs_f64() * 1e3], ..Answer::none() },
+                    Ok(Err(why)) => Answer::refused(why),
+                    Err(_) => {
+                        logs = frame::Logs::default();
+                        Answer::refused("a panic".into())
+                    }
+                };
+                (get(&msg, "id").clone(), a)
             }
             Ok(msg) => {
                 // a panic in one session's port ends that answer, not the process, and its session starts over
