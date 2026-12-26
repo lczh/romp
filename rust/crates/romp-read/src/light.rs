@@ -97,4 +97,32 @@ mod tests {
         assert!(put(format!("{first}{second}{}", said("u1", "\"u2\"")), false).1.is_none(), "a uuid written again: every atom is another now");
         std::fs::remove_dir_all(&dir).unwrap();
     }
+
+    /// An edit from outside that keeps a line's length, in a file that has grown since, is not seen at the file's end. A parse begun
+    /// anew decodes that line again: it is refused for as long as it is that file (the kernel holds the line as it was, and shows its own).
+    #[test]
+    fn a_parse_begun_anew_on_an_edited_file_is_refused() {
+        let dir = std::env::temp_dir().join(format!("romp-edited-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let leaf = dir.join("s.jsonl");
+        let said = |u: &str, p: &str, w: &str| format!("{{\"type\": \"user\", \"uuid\": \"{u}\", \"parentUuid\": {p}, \"timestamp\": \"2026-01-01T00:00:00Z\", \"message\": {{\"role\": \"user\", \"content\": \"{w}\"}}}}\n");
+        let text = |v: &Path| s(v.to_str().unwrap());
+        let none = text(&dir.join("none"));
+        let ask = obj(vec![("sid", s("s")), ("leaf", text(&leaf)), ("files", Value::Array(vec![text(&leaf)])), ("sdk", Value::Bool(false)), ("now", Value::Int(1)),
+                           ("states", none.clone()), ("postal", none), ("seen", Value::Array(vec![])), ("ask", Value::Bool(true)), ("tree", Value::Bool(true)), ("have", Value::Null)]);
+        let (mut sessions, mut mail, mut files, mut shared) = (HashMap::new(), Mail::default(), Files::default(), Shared::none(String::new()));
+        let mut put = |body: String| {
+            std::fs::write(&leaf, body).unwrap();
+            answer(&ask, &mut sessions, &mut mail, &mut files, &mut shared, 1)
+        };
+        let (one, edited, two) = (said("u1", "null", "a secret"), said("u1", "null", "a XXXXXX"), said("u2", "\"u1\"", "more"));
+        assert_eq!(one.len(), edited.len());
+        assert!(put(format!("{one}{two}")).light.is_some());
+        let again = format!("{edited}{two}{}", said("u2", "\"u1\"", "again")); // a uuid a second time: the parse begins anew
+        let a = put(again.clone());
+        assert_eq!((a.tree, a.why.as_str()), ("refused", "a file changed since its read"));
+        std::fs::remove_file(&leaf).unwrap();
+        assert!(put(again).light.is_some(), "written anew, it is another file");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 }

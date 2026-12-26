@@ -283,6 +283,12 @@ impl Store {
         (e.blocks, e.starts, e.gone) = (vec![tail], vec![at], at);
     }
 
+    /// Whether the file still has the bytes `path`'s entry was indexed from. Read through, nothing of it held.
+    pub fn intact(&mut self, path: &Path) -> bool {
+        let Some((file, end, crc)) = self.entries.get(path).map(|e| (e.file.try_clone(), e.offset, e.crc)) else { return true };
+        file.and_then(|f| self.held_crc(&f, end)).is_ok_and(|now| now == Some(crc))
+    }
+
     /// Hold every byte of `path`'s entry again. False: the file no longer has them.
     pub fn whole(&mut self, path: &Path) -> bool {
         let Some(e) = self.entries.get_mut(path) else { return true };

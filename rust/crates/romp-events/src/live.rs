@@ -171,9 +171,12 @@ impl Live {
         let links = resume_links(p.states)?;
         let own = [p.leaf.to_string()];
         let files = closure(p.leaf, p.files.unwrap_or(&own), &links)?;
+        let mut old = Vec::new(); // the files not indexed just now
         let now: Vec<Seen> = read_order(&files, p.leaf)
             .map(|(f, leaf)| {
-                store.read(Path::new(f));
+                if !store.read(Path::new(f)).reindexed() {
+                    old.push(f.to_string());
+                }
                 (f.to_string(), leaf, store.get(Path::new(f)).map(|e| (e.generation(), e.records())))
             })
             .collect();
@@ -182,6 +185,12 @@ impl Live {
             self.start_over();
         }
         self.whose = whose;
+        // A parse begun anew decodes lines indexed long ago: what is there now must be what was there then. An edit that keeps every
+        // line's length passes the store's look at the end of a file that has grown since, as it passes Python's.
+        let intact = |store: &mut Store| if old.iter().all(|f| store.intact(Path::new(f))) { Ok(()) } else { Err(Refused("a file changed since its read")) };
+        if self.g.is_none() {
+            intact(store)?;
+        }
         let mut fresh: FxMap<Id, Rec> = FxMap::default();
         let grew = self.g.is_none() || self.files != now;
         let cut = p.leaf_override.filter(|c| !c.is_empty());
@@ -190,6 +199,7 @@ impl Live {
                 self.start_over();
                 self.whose = Some((rompuuid.clone(), p.sdk_human));
                 fresh.clear();
+                intact(store)?;
                 self.take(store, &now, &mut fresh)?;
             }
             self.files = now;
@@ -271,11 +281,12 @@ impl Live {
         let mut e = Emit::new(g, &ask, &self.facts, None);
         e.prepass(&order);
         let (files, source) = (&self.files, &self.source);
-        let mut window = Window::default(); // the atoms are made about in the order of their records
+        // the atoms are made about in the order of their records, those of two files in turn where both were written at a time
+        let mut windows: Vec<Window> = files.iter().map(|_| Window::default()).collect();
         let mut reread = |u: Id| -> Result<Rec, Refused> {
             let (f, line) = source[u as usize];
             let e = store.get(Path::new(&files[f as usize].0)).ok_or(Refused("a file left the store"))?;
-            match window.record(e, line as usize) {
+            match windows[f as usize].record(e, line as usize) {
                 Ok(Value::Object(r)) => Ok(r),
                 _ => Err(Refused("a record no longer decodes")),
             }

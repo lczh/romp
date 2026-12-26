@@ -4544,4 +4544,6 @@ A review ran another 1,568 boards through the real `build_feed`, odd shapes incl
 
 **What it gave.** 277 MB in use in 1.2 million blocks, a footprint of 290 MB for 513, a peak of 328 for 558. The first read of all eleven takes 1.57 s for 1.14.
 
+**The review** (740 real transcripts, 2,400 steps of generated ones, 190 sessions put to both programs) found every answer as before, and two things beside: a parse begun anew on a file edited in place no longer compared its checksum, and two files written at the same time were read a megabyte again at every switch. The checksum is back, streamed; each file has its own window.
+
 **What did not help.** Asking the allocator for its free memory (`malloc_zone_pressure_relief`): on macOS 27 the call returns at once and changes nothing. And `heap` and `vmmap` counted 604 MB in use on the live process, which held 455: blocks of memory already given back are counted. The footprint is the number to go by.
