@@ -4556,7 +4556,9 @@ A review ran another 1,568 boards through the real `build_feed`, odd shapes incl
 | the converted atoms made smaller | 347 MB | 355 MB |
 | the parser's tables too | 312 MB | 328 MB |
 
-The converted atom was 1,032 bytes before any text: seven fields few have, each a 72-byte `serde_json::Value`, are boxed; a message's list of blocks had room for four and holds one; ids nobody asks for are no longer typed. The parser's tables have a slot for every name in a transcript, each tool call's among them: the facts of a record, blank for nineteen of twenty, are boxed, and a table grows by an eighth and not to twice its length. 33 answers over the 11 files (units, lanes, whole trees, 17 MB) are the same as before.
+The converted atom was 1,032 bytes before any text: seven fields few have, each a 72-byte `serde_json::Value`, are boxed; a message's list of blocks had room for four and holds one; ids nobody asks for are no longer typed. The parser's tables have a slot for every name in a transcript, each tool call's among them: the facts of a record, blank for nineteen of twenty, are boxed, and a table grows by an eighth and not to twice its length. 33 answers over the 11 files (units, lanes, whole trees, 17 MB) are the same as before, and so were 7,752 over 286 transcripts in the review.
+
+One number a record does not bound it: the review filled the process with Codex transcripts and got 720 MB where it counted 390. What a session is held for is counted now, by its atoms and the size of their records (`Live::size`): within 13 percent for each of the eleven alone, 301 MB for the 294 they take together.
 
 ## M2.17: what crosses to a browser (2026-12-26)
 

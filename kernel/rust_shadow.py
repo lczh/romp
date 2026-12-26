@@ -159,7 +159,8 @@ class Shadow:
         self.given = set()                                  # the sessions whose kept part may be a served one
         self.busy = False
         self.laned = self.rowed = self.cut = self.boarded = self.framed = self.lined = self.paged = -9.0; self.last_row = ""
-        self.holds, self.said = frozenset(), {}             # the sessions the process holds now; the refusal of each kind last written down   # when a timeline lane, a chat's rows, a judge's units, a whole frame were last asked about
+        # the sessions the process holds now; the refusal of each kind last written down; whom a page was refused for
+        self.holds, self.said, self.unfit = frozenset(), {}, set()   # when a timeline lane, a chat's rows, a judge's units, a whole frame were last asked about
         self.turn = 0
         self.waited = [0, 0.0, 0.0]                         # the parts served, the time waited for them, the longest
         self.trees = km.rtr.Trees(self)                     # the parsed transcript itself (rust_tree.py), behind a setting of its own
@@ -214,6 +215,7 @@ class Shadow:
 
     def install(self):
         km, jd, tl = self.km, self.jd, self.tl
+        self.holds, self.said, self.unfit = frozenset(), {}, set()
 
         def patch(mod, name, make):
             real = getattr(mod, name)
@@ -602,7 +604,7 @@ class Shadow:
         """One lane for the page: a living session by reference; as it is kept here one that has ended, whose parse is gone, one the process
         does not hold, which is not read again for this, and one that cannot be asked about (no message yet, a click meanwhile)."""
         try:
-            msg = "ended" if tm is None else "not held" if sid not in self.holds or ps is None else self.asks_row(dict(note, since=since), sid, path, ps, tm, now, cmap, None, row)
+            msg = "ended" if tm is None else "refused before" if sid in self.unfit else "not held" if sid not in self.holds or ps is None else self.asks_row(dict(note, since=since), sid, path, ps, tm, now, cmap, None, row)
         except Exception as e:                              # noqa: BLE001 - counted, never the timeline's problem
             msg = "raised %s" % type(e).__name__
         if isinstance(msg, dict):
@@ -841,6 +843,8 @@ class Shadow:
                     if self.q is not q:
                         break                               # the setting changed meanwhile: nobody asks any more
                     self.holds = frozenset(a.get("holds") or ())
+                    if sid and a.get("entry") in ("same", "given"):
+                        self.unfit.discard(sid)             # asked about by itself it was answered
                     if isinstance(want, _Wait):
                         want.answer = a
                     elif isinstance(want, _Made):
@@ -853,7 +857,7 @@ class Shadow:
                     self.reasons["lost: %s" % type(e).__name__] += 1
                     if proc is not None:
                         proc.kill(); proc.wait()
-                    proc, fails = None, fails + 1
+                    proc, fails, self.holds = None, fails + 1, frozenset()
                     if fails >= 5:
                         self.why, self.stopped = "stopped after five failures in a row; write the setting again to retry", True
                         break
@@ -877,10 +881,18 @@ class Shadow:
                 why = differ(json.loads(want), json.loads(a["part"]), kind) or kind + ": the text alone"
         self.n["%s %s" % (kind, verdict)] += 1
         self.made_ms[kind] += (a.get("ms") or [0, 0])[1]
-        if verdict == "diff" or verdict == "refused" and self.said.get(kind) != (sid, why):    # one that lasts is written down once
+        whose, _, rest = why.partition(": ")
+        if kind == "page" and verdict == "refused" and whose in self.holds:
+            sid, why = whose, rest
+            self.unfit.add(sid)                             # its lane goes along as made until it is answered about again
+        if verdict == "same":
+            self.said.pop(kind, None)
+        elif verdict == "refused" and self.said.get(kind) == (sid, why):
+            self.reasons[generic(why)] += 1                 # one that lasts is counted, and written down once
+        elif verdict in ("diff", "refused"):
             self.log(sid, {kind: verdict}, why)
-        if verdict == "refused":
-            self.said[kind] = (sid, why)
+            if verdict == "refused":
+                self.said[kind] = (sid, why)
 
     def take(self, sid, a, want=None):
         self.n["answered"] += 1

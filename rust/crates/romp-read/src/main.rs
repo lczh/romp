@@ -57,9 +57,12 @@ use std::time::Instant;
 /// Sessions past this many bytes in all are not held: the one asked longest ago is dropped, and parsed again when it comes back.
 const KEEP_BYTES: usize = 400 << 20;
 
-/// What a record of a transcript leaves in memory, all it is kept in counted (measured: 277 MB in use over 141,600 records of 11 real
-/// sessions, 28 of them no session's).
-const RECORD: usize = 1800;
+/// What a session is held for, in bytes: a record of its transcript, an atom beside that, and an atom's own record twice, packed and in
+/// the views' types. Within 13 percent of what each of eleven transcripts was measured to take alone, and 2 of them all: a Codex one,
+/// nearly every record a message, 2,100 to 2,600 bytes a record, a Claude one 900 to 1,200.
+const RECORD: usize = 330;
+const ATOM: usize = 1250;
+const PACKED: usize = 2;
 
 /// Of each transcript this much of the end stays held after an answer: what the next one looks back at is nearly always there.
 const KEEP_TAIL: usize = 256 << 10;
@@ -1068,7 +1071,7 @@ fn main() {
                     page::page(get(&msg, "page"), &mut logs, &mut |m| {
                         // a page looks at all of them: none is parsed for it, and which was asked about longest ago stays so
                         let sid = text(get(m, "sid")).unwrap_or("").to_string();
-                        let Some(used) = sessions.get(&sid).map(|x| x.used) else { return Answer::refused("a session not held".into()) };
+                        let Some(used) = sessions.get(&sid).map(|x| x.used) else { return Answer { entry: "raced", ..Answer::none() } }; // put out since
                         let a = answer(m, &mut sessions, &mut mail, &mut files, &mut shared, tick as u64);
                         if let Some(x) = sessions.get_mut(&sid) {
                             x.used = used;
@@ -1126,8 +1129,11 @@ fn main() {
                 x.store.release(&p, KEEP_TAIL);
             }
         }
-        // a session is mostly its tree, of which a record leaves about RECORD bytes; the transcript's own bytes are let go
-        let size = |x: &Session| x.store.entries().map(|(_, e)| e.bytes_held() + e.records() * RECORD).sum::<usize>();
+        // a session is mostly its tree; the transcript's own bytes are let go
+        let size = |x: &Session| {
+            let (atoms, packed) = x.live.size();
+            x.store.entries().map(|(_, e)| e.bytes_held() + e.records() * RECORD).sum::<usize>() + atoms * ATOM + packed * PACKED
+        };
         let held = |m: &HashMap<String, Session>| m.values().map(size).sum::<usize>();
         while sessions.len() > 1 && held(&sessions) > KEEP_BYTES {
             let oldest = sessions.iter().min_by_key(|(_, x)| x.used).map(|(k, _)| k.clone()).expect("not empty");
@@ -1152,7 +1158,7 @@ fn main() {
             ("why", s(&a.why)),
             ("ms", Value::Array(a.ms.iter().map(|m| Value::Float((m * 100.0).round() / 100.0)).collect())),
             ("held", Value::Int(held(&sessions) as i64)),
-            ("holds", Value::Array(sessions.keys().map(|x| s(x)).collect())),
+            ("holds", Value::Array(sessions.iter().filter(|(_, x)| x.live.leaf().is_some()).map(|(k, _)| s(k)).collect())), // with a parse that stands
         ]);
         let said = writeln!(out, "{}", dumps(&row)).and_then(|()| part.map_or(Ok(()), |p| writeln!(out, "{p}"))).and_then(|()| out.write_all(rows.as_bytes())).and_then(|()| out.flush());
         if said.is_err() {

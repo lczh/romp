@@ -154,12 +154,31 @@ class Pages(rr.Rows):
             self._publish_raw(fm.WEB, "wire it", blocked=False)
             jd._overrides_dir().mkdir(exist_ok=True)
             (jd._overrides_dir() / (fm.WEB + ".jsonl")).write_text(json.dumps({"t": NOW, "op": "restore", "nodes": {fm.WEB + ":gone": {"id": fm.WEB + ":gone"}}}) + "\n")
-            for i in range(3):
+            for i in range(3):                             # refused for one session: the others' lanes are compared from then on
                 km.build_timeline(NOW + i, self.live); self.rest()
-        self.assertEqual(self.count(), {"page long": 1, "page refused": 3}, self.sh.report())
-        rows = [json.loads(x) for x in (jd.STATE / rsh.LOG).read_text().splitlines()]
-        self.assertEqual([r["page"] for r in rows if "page" in r], ["refused"])
-        self.assertIn(fm.WEB, rows[-1]["why"])
+            self.assertEqual(self.count(), {"page long": 1, "page refused": 1, "page same": 2, "page lanes kept": 2}, self.sh.report())
+            for _ in range(2):                             # and where it goes on being asked about
+                self.sh.unfit.clear(); self.sh.said["page"] = self.sh.said.get("page") or (fm.WEB, self.why())
+                km.build_timeline(NOW, self.live); self.rest()
+            self.assertEqual((len(self.logged()), self.count()["page refused"]), (1, 3))
+            self.sh.unfit.clear(); self.sh.said.clear()    # the setting written again
+            km.build_timeline(NOW, self.live); self.rest()
+        self.assertEqual([(r["page"], r["sid"]) for r in self.logged()], [("refused", fm.WEB)] * 2)
+        self.assertEqual(sum(v for k, v in self.sh.reasons.items() if "restore" in k), 4, self.sh.report())
+
+    def logged(self):
+        return [r for r in map(json.loads, (jd.STATE / rsh.LOG).read_text().splitlines()) if "page" in r]
+
+    def why(self):
+        return self.logged()[-1]["why"]
+
+    def test_a_process_that_ends_or_begins_anew_holds_nothing(self):
+        self.begin(); self.warm_up()
+        self.word("serve"); self.sh.enabled()
+        self.assertEqual(self.sh.holds, frozenset())
+        with mock.patch.object(rsh, "BOARD_S", -1.0):
+            km.build_timeline(NOW, self.live); self.rest()
+        self.assertEqual({k: v for k, v in self.count().items() if k != "page same"}, {}, self.sh.report())
 
 
 if __name__ == "__main__":

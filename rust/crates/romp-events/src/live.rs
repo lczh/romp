@@ -76,6 +76,8 @@ pub struct Live {
     landed: Vec<Rc<str>>,
     skill_loads: Option<Value>,
     postal: u64,
+    /// The atoms of the transcript and the size of their records, all together.
+    size: (usize, usize),
     /// What `kept` gave last.
     last: Option<Rc<Tree>>,
     pub stats: Stats,
@@ -128,6 +130,11 @@ impl Live {
     /// One that keeps of its messages only what is read here.
     pub fn slim() -> Live {
         Live { lean: true, ..Live::default() }
+    }
+
+    /// How many atoms it keeps, and the size of their records.
+    pub fn size(&self) -> (usize, usize) {
+        self.size
     }
 
     /// The transcript this is of, once it has read one.
@@ -336,6 +343,7 @@ impl Live {
             self.atoms.extend(slot.as_ref().and_then(|m| m.atom.clone()));
         }
         self.atoms.extend(spliced);
+        self.size = (self.atoms.len(), self.atoms.iter().map(|a| a.rec.bytes()).sum());
         self.skill_loads = Some(e.st.skill_loads(g));
         self.landed = g.landed_text().map(|u| g.name_rc(u)).collect();
         self.landed.sort_unstable();
