@@ -581,19 +581,24 @@ class WarmTheCards(P.Harness):
             at.setdefault(j, u)
         anchors = [at[8], at[40], at[100]]
         self.restored()                                           # a fresh restore: no atom built
-        inside, real = [0], km._chat_history_page
+        inside, real, made, build = [0], km._chat_history_page, [0], em.LazyIndex.build
+
+        def counted(ix, k):                                       # every atom built, kept in the tree or read in passing
+            made[0] += 1
+            return build(ix, k)
 
         def chp(*a, **kw):
-            b0 = em._ASM_INDEX_STATS["materialized"]
+            b0 = made[0]
             try:
                 return real(*a, **kw)
             finally:
-                inside[0] += em._ASM_INDEX_STATS["materialized"] - b0
-        built = em._ASM_INDEX_STATS["materialized"]
-        with mock.patch.object(km, "_chat_history_page", chp):
+                inside[0] += made[0] - b0
+        kept = em._ASM_INDEX_STATS["materialized"]
+        with mock.patch.object(km, "_chat_history_page", chp), mock.patch.object(em.LazyIndex, "build", counted):
             self.assertGreater(km._warm_history_pages(self._feed(self._card(anchors)), NOW, {}), 0)
         self.assertGreater(inside[0], 0, "the renders build their pages' atoms")
-        self.assertEqual(em._ASM_INDEX_STATS["materialized"] - built, inside[0], "and nothing else in the pass builds one")
+        self.assertEqual(made[0], inside[0], "and nothing else in the pass builds one")
+        self.assertEqual(em._ASM_INDEX_STATS["materialized"], kept, "and the tree keeps none of them (2026-12-26)")
         self.assertTrue(self._hit(anchors[1]), "the anchors' windows as the click asks for them")
 
     def test_a_readers_requests_are_counted_apart_from_the_warms_renders(self):

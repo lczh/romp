@@ -51364,7 +51364,8 @@ def build_session(sid, now, live_map=None, path_override=None, tail_cap_t=None, 
     # A PAGE renders from copies of its turns' atoms, whose bodies go with them: its events are what the page cache keeps, and a
     # body filled into the tree's own atom, or put in the hydrate memo, stayed for hours for a page read once (2026-12-26: the warm
     # of the cards' pages had filled the memo to its 256 MB cap overnight, and no reader had asked for one of them).
-    _own = [dict(_t, atoms=[dict(a) for a in _t["atoms"]]) for _t in _turns[_fk:_hi_ext]] if page is not None else None
+    # Nor does the tree keep the atoms built for it (em.passing): the warm's pages had left 42,000, 72 MB, in 45 minutes.
+    _own = [dict(_t, atoms=[dict(a) for a in em.passing(_t["atoms"])]) for _t in _turns[_fk:_hi_ext]] if page is not None else None
     em.hydrate([a for _t in (_own if _own is not None else _turns[_fk:_hi_ext]) for a in _t["atoms"]], keep=_own is None)
     #                                                                the turns this build renders (T323 stage 4a): the
     #                                                                fold's tail in the steady state, every turn on a demote
