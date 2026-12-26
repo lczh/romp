@@ -38240,6 +38240,9 @@ def _seg_of_tool_uses(ps, store, tool_ids, turns=None):
     for turn in reversed(ps.get("turns") or []):
         if not want:
             break
+        ids = getattr(turn.get("atoms"), "tool_ids", None)      # a pre-cut turn's ids, kept on its list after the first ask: one
+        if ids is not None and want.isdisjoint(ids()):          # with none of them is not read (a launch no turn holds, on a
+            continue                                            # branch rewound, had every old turn read again at every update)
         for seg in _segs_seam(turn, store):
             for a in em.passing(seg["atoms"]):
                 if a.get("type") != "assistant":
@@ -62272,7 +62275,10 @@ def _seg_prompt(seg):
         a = next((x for x in atoms if x.get("type") == "user"), None)
     if a is None:
         return ""
-    em.hydrate([a])                          # the trigger's body alone, before the assembly cut: read on demand (T323 stage 4a)
+    try:
+        em.hydrate([a])                      # the trigger's body alone, before the assembly cut: read on demand (T323 stage 4a)
+    except FileNotFoundError:                # an older file of the lineage deleted while the kernel runs, its parse still served: this
+        return ""                            # prompt is gone, not every lane's bars
     blocks = (a.get("message") or {}).get("content", [])
     if isinstance(blocks, list):
         return " ".join(b.get("text", "") for b in blocks

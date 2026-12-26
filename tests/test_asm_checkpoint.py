@@ -1913,6 +1913,29 @@ class ReadersOverRestoredHydrateOnlyWhatTheyNeed(Harness):
         self.assertEqual(set(found), whole_ids, "every id resolved to its segment")
         self.assertEqual(em.asm_checkpoint_stats()["hydratedAtoms"], 0, "from the scalars, no body read: %s" % em.asm_checkpoint_stats()["hydratedBy"])
 
+    def test_a_launch_no_turn_holds_is_searched_for_without_reading_the_old_turns_again(self):
+        """2026-12-26: a launch on a branch since rewound is asked for at every update and never found. The search keeps no atom
+        it looks at, so each time it read every pre-cut row again; a turn's list knows its tool ids after the first ask."""
+        path, tree = self._restored("nolaunch")
+        none = {"placements": {}, "nodes": {}, "seq": 0}
+        self.assertEqual(self.km._seg_of_tool_uses(tree, none, ["toolu_not_anywhere"]), {})
+        n = em.asm_index_stats()["rowDecodes"]
+        self.assertGreater(n, 0)
+        self.assertEqual(self.km._seg_of_tool_uses(tree, none, ["toolu_not_anywhere"]), {})
+        self.assertEqual(em.asm_index_stats()["rowDecodes"], n)
+
+    def test_a_prompt_whose_file_is_gone_is_empty_and_no_failure_of_the_lane(self):
+        path, tree = self._restored("goneprompt")
+        segs = [seg for t in tree["turns"] for seg in em.segments(t) if any(a.get("lazy") is not None for a in seg["atoms"])]
+        self.assertTrue(segs)
+        real = em.hydrate
+        self.addCleanup(setattr, em, "hydrate", real)
+
+        def gone(atoms, *a, **k):
+            raise FileNotFoundError(2, "No such file or directory", "an-older-file.jsonl")
+        em.hydrate = gone
+        self.assertEqual({self.km._seg_prompt(seg) for seg in segs}, {""})
+
     def test_the_comments_frames_landing_walk_reads_no_user_text_below_the_oldest_echos_send(self):
         """The comments frame read every user atom of a thread's whole parse to test whether a live echo had landed (78 MB on
         the first T377 boot); a text lands at or after its send, so the atoms below the oldest echo's send are never read."""
