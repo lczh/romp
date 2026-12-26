@@ -51061,10 +51061,18 @@ def build_session(sid, now, live_map=None, path_override=None, tail_cap_t=None, 
         # a subagent's transcript carries none of the parent's side-store notes (see the docstring)
         recoveries, gaveups, efforts, gestures, orphans, _cuts = [], [], [], [], [], []
     _turn_texts = {}                          # turn index → that turn's disk texts (built on demand, see the fold)
+    _own = None                               # a page's copies of the turns it renders (set where it loads them)
     def _texts_of_turn(_i):
         if _i not in _turn_texts:
             _disk_texts = set()               # this turn's share; the build unions the turns it needs below
-            for _a in session["turns"][_i]["atoms"]:
+            _atoms = session["turns"][_i]["atoms"]
+            if page is not None:              # a page reads no body into the tree: its own copies, or for a neighbor copies made here
+                if _own is not None and _fk <= _i < _hi_ext:
+                    _atoms = _own[_i - _fk]["atoms"]
+                else:
+                    _atoms = [dict(_a) for _a in _atoms if _a.get("type") == "assistant"]
+                    em.hydrate(_atoms, keep=False)
+            for _a in _atoms:
                 if _a.get("type") == "assistant" and not _a.get("isApiError"):
                     _tx = _atom_md(_a).strip()
                     if _tx:

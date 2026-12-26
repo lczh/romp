@@ -11728,7 +11728,7 @@ def hydrate(atoms, rompuuid=None, by=None, keep=True):
                 if rec.get("uuid") != a.get("uuid"):
                     raise LazyBodyRead("atom %s: the record at its offset is %s" % (a.get("uuid"), rec.get("uuid")))
                 body = _hydrate_fields(rec, lz)           # the memo's entry and this fill's source alike: a hit then fills
-                w = _decoded_size(body) + _HYDRATED_ENTRY_BYTES if u else 0   # exactly as a miss does. Weighed outside the
+                w = _decoded_size(body) + _HYDRATED_ENTRY_BYTES if u and keep else 0   # exactly as a miss does. Weighed outside the
                 #                                           memo's lock but inside the file's read stripe, where the put must
                 #                                           land for a waiting thread to find it: the walk costs from a tenth
                 #                                           of the decode (a long file text) to several times it (many small

@@ -157,6 +157,21 @@ class Count(unittest.TestCase):
         self.assertEqual(ran, [])
         self.assertGreater(self._names(d)["a.rows"]["objects"], 150)
 
+    def test_nor_a_metaclass_of_its_own(self):
+        ran = []
+
+        class Meta(type):
+            def __eq__(cls, other):                        # and so no hash: a table keyed by the class would fail
+                ran.append("eq"); return cls is other
+
+            def __getattribute__(cls, name):
+                ran.append(name); return type.__getattribute__(cls, name)
+        one = Meta("One", (), {})()
+        ran.clear()
+        d = hh.census([_module("a", rows=[one] * 3)])
+        self.assertEqual(ran, [])
+        self.assertIn("One", [t["type"] for t in d["types"]])
+
     def test_an_object_that_makes_another_when_asked_does_not_keep_the_count_going(self):
         m = unittest.mock.MagicMock()                      # its __sizeof__, its hash and every other method make mocks
         d = hh.census([_module("a", m=m, rows=[{m: 1}, [m.child]])])
@@ -224,6 +239,28 @@ class InACopy(unittest.TestCase):
         self.assertIn("MemoryError: the count passed 1 MB", hh.run([_module("a", rows=rows)])["error"])
         self.assertIsNone(hh._BOUND[0], "the copy's alone")
 
+    def test_the_collector_is_off_over_the_fork_and_as_it_was_after(self):
+        seen, real = [], os.fork
+
+        def fork():
+            seen.append(gc.isenabled()); return real()
+        with unittest.mock.patch.object(hh.os, "fork", fork):
+            hh.run([_module("a", x=[1])])
+            self.assertTrue(gc.isenabled())
+            gc.disable(); self.addCleanup(gc.enable)
+            hh.run([_module("a", x=[1])])
+            self.assertFalse(gc.isenabled(), "the kernel's exit turns it off on purpose")
+        self.assertEqual(seen, [False, False])
+
+    def test_the_answer_is_not_lost_to_a_walk_that_would_not_fit(self):
+        t = [0.0]
+
+        def clock():                                       # each look at the clock is 40 s on
+            t[0] += 40.0; return t[0]
+        d = hh.census([_module("a", x=[_text(MB)], y=[_text(MB)])], clock=clock)
+        self.assertEqual(len(d["globals"]["top"]), 2)
+        self.assertLess(sum("alone" in r for r in d["globals"]["top"]), 2)
+
     def test_a_refused_copy_leaves_no_file_open_and_says_why(self):
         def files():
             return len(os.listdir("/dev/fd"))
@@ -231,6 +268,8 @@ class InACopy(unittest.TestCase):
         with unittest.mock.patch.object(hh.os, "fork", side_effect=OSError(35, "Resource temporarily unavailable")):
             for _ in range(3):
                 self.assertIn("could not be copied", hh.run([])["error"])
+        with unittest.mock.patch.object(hh.os, "pipe", side_effect=OSError(24, "Too many open files")):
+            self.assertIn("Too many open files", hh.run([])["error"])
         self.assertEqual(files(), n)
         self.assertFalse(hh._ONE.locked())
 

@@ -3204,8 +3204,8 @@ time.
 Each object counts once, at the first holder that reaches it: `globals` are the
 kernel's modules' variables by name (for the largest, `alone` is what no other
 name holds, though a running session or task may), `code` what its classes and
-functions hold, and `elsewhere` what no name reaches, with the part nothing
-alive refers to as `garbage`. Functions, classes, an instance's own attribute
+functions hold, and `elsewhere` what no name reaches; `garbage` is what nothing
+alive refers to. Functions, classes, an instance's own attribute
 table and what C libraries allocate are not counted, so the total is some
 percent under the heap's. The answer is names, dictionary keys that a thousand
 dictionaries share, counts and sizes, never a value.

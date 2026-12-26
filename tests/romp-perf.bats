@@ -313,7 +313,7 @@ json.dump(d, open(sys.argv[2], "w"))' "${!src}" "$TEST_DIR/old-$s.json"
     echo "$output" | grep -q "^321.0 MB of data in 2001010 objects (counted in 41 s; the copy took 11 ms)$"
     echo "$output" | grep -q "200.0 MB   1500000  kernel._memo  (50.0 MB held by no other name)$"
     echo "$output" | grep -q "100.0 MB    500000  event_model._CACHE$"
-    echo "$output" | grep -q "^20.0 MB no name reaches, of it 5.0 MB garbage in 400 objects$"
+    echo "$output" | grep -q "^20.0 MB no name reaches; 5.0 MB of garbage in 400 objects$"
     run "$ROMP_SCRIPT" perf holders --json
     [ "$status" -eq 0 ]
     echo "$output" | python3 -c 'import json,sys; assert json.load(sys.stdin)["globals"]["top"][0]["name"] == "kernel._memo"'

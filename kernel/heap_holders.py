@@ -24,8 +24,9 @@ What it counts, each object once and at the first holder that reaches it, in thi
   - `globals`: the kernel modules' globals, by name;
   - `code`: what their classes hold as attributes and their functions as defaults and closures;
   - `elsewhere`: the rest of what the collector tracks, and what that holds. The copy has one thread, so what only another
-    thread's running frames held is here or gone. Of it, `garbage` is what nothing alive refers to: cycles no collection has
-    reached yet (gc_freeze.py says why there can be many).
+    thread's running frames held is here or gone. Beside it `garbage`, what nothing alive refers to: cycles no collection has
+    reached yet (gc_freeze.py says why there can be many), dead functions and classes with them, which `elsewhere` leaves
+    out. A text both a dead cycle and a running frame hold counts as garbage.
 `alone` beside one of the largest globals is what no other name here holds; a running session or task may still hold it.
 Not counted: functions, classes and their code, an instance's own attribute table, a text only a running frame holds, and what
 C libraries allocate. So the total is the data's, some percent under the heap's.
@@ -52,21 +53,23 @@ TABLE_BYTES = 200             # the count's own tables, per object of the heap
 _CODE = (types.ModuleType, type, types.FunctionType, types.BuiltinFunctionType, types.CodeType, types.FrameType,
          types.GetSetDescriptorType, types.MemberDescriptorType, types.WrapperDescriptorType, types.MethodDescriptorType,
          types.ClassMethodDescriptorType, property, staticmethod, classmethod)       # the walk stops here: these are `code`'s
-_IS_CODE = {}                 # type -> whether its instances are the walk's stops (issubclass once a type, not once an object)
-_LEAF = frozenset((str, int, float, bytes, bool, type(None), complex, bytearray))
-_TEXT = {str}
+_IS_CODE = {}                 # id of a type -> whether its instances are the walk's stops (issubclass once a type, not once an object)
+_LEAF = frozenset(map(id, (str, int, float, bytes, bool, type(None), complex, bytearray)))
+#                               (types are looked up by id throughout: a class's own hash is its metaclass's code)
+_DICT = id(dict)
 _ONE = threading.Lock()       # one count at a time
 warnings.filterwarnings("ignore", message=r".*multi-threaded, use of fork\(\) may lead to deadlocks.*", category=DeprecationWarning)
 
 
-_SIZERS = {}                  # type -> how its instances are weighed (_sizer)
+_SIZERS = {}                  # id of a type -> how its instances are weighed (_sizer)
 _BOUND = [None]               # bytes the copy may hold before it gives up (_copy)
 
 
 def _sizer(t):
     """sys.getsizeof for a type whose __sizeof__ is C's, the plain object's for one that wrote its own."""
-    own = next((vars(k)["__sizeof__"] for k in type.__dict__["__mro__"].__get__(t) if "__sizeof__" in vars(k)), None)
-    f = _SIZERS[t] = sys.getsizeof if type(own) is types.MethodDescriptorType else (lambda o: object.__sizeof__(o) + 16)
+    space = type.__dict__["__dict__"].__get__
+    own = next((space(k)["__sizeof__"] for k in type.__dict__["__mro__"].__get__(t) if "__sizeof__" in space(k)), None)
+    f = _SIZERS[id(t)] = sys.getsizeof if type(own) is types.MethodDescriptorType else (lambda o: object.__sizeof__(o) + 16)
     return f
 
 
@@ -82,9 +85,9 @@ def _within():
 
 def _stops(o):
     t = type(o)
-    v = _IS_CODE.get(t)
+    v = _IS_CODE.get(id(t))
     if v is None:
-        v = _IS_CODE[t] = issubclass(t, _CODE)
+        v = _IS_CODE[id(t)] = issubclass(t, _CODE)
     return v
 
 
@@ -99,27 +102,27 @@ def _walk(roots, seen, kinds=None, shapes=None):
     stops = _IS_CODE.get
     while stack:
         o = stack.pop()
-        t = type(o)
-        b = (sizer(t) or _sizer(t))(o)
+        t = id(type(o))
+        b = (sizer(t) or _sizer(type(o)))(o)
         total += b; count += 1
         if not count & 0x3FFFF:
             _within()
         if kinds is not None:
             k = kinds.get(t)
             if k is None:
-                kinds[t] = [1, b]
+                kinds[t] = [1, b, type(o)]
             else:
                 k[0] += 1; k[1] += b
         if t in _LEAF:
             continue
-        if shapes is not None and t is dict and o:
+        if shapes is not None and t == _DICT and o:
             key = tuple(itertools.islice(o, 7))                 # texts only: another key's hash is code of its own
-            if set(map(type, key)) == _TEXT and (key in shapes or len(shapes) < SHAPES_MOST):
+            if all(type(k) is str for k in key) and (key in shapes or len(shapes) < SHAPES_MOST):
                 shapes[key] = shapes.get(key, 0) + 1
         for x in refs(o):
             i = id(x)
             if i not in seen:
-                v = stops(type(x))
+                v = stops(id(type(x)))
                 if v or v is None and _stops(x):
                     continue
                 seen.add(i); stack.append(x)
@@ -135,8 +138,8 @@ def _spread(roots, seen, met):
     met.update(map(id, stack))
     while stack:
         o = stack.pop()
-        t = type(o)
-        total += (sizer(t) or _sizer(t))(o); count += 1
+        t = id(type(o))
+        total += (sizer(t) or _sizer(type(o)))(o); count += 1
         if not count & 0x3FFFF:
             _within()
         if t in _LEAF:
@@ -200,17 +203,18 @@ def census(modules, clock=time.monotonic):
     del tracked
     seen.add(id(rest))
     ekinds, eshapes = {}, {}
-    first = {}                                                  # what the untracked-by-name part begins with: its containers' types
+    first = {}                                                  # what `elsewhere` begins with: its containers' types
     for o in rest:
-        first[type(o)] = first.get(type(o), 0) + 1
+        first.setdefault(id(type(o)), [0, type(o)])[0] += 1
     else_ = _walk(rest, seen, ekinds, eshapes)
     del rest
     rows.sort(key=lambda r: -r[1]); codes.sort(key=lambda r: -r[1])
     alone = {}
     by_name = dict(named)
     code_vals = [v for _, vs in code for v in vs]
+    walk = clock() - t0                                         # everything so far took this long: more than one more walk will
     for n, b, _c in rows[:ALONE]:
-        if clock() - t0 > LIMIT_S * 0.75:
+        if clock() - t0 + walk > LIMIT_S * 0.9:
             break                                               # the rest of the answer matters more than the last of these
         mine = by_name[n]                                       # (another name for it, a function's default among them, is no other holder)
         alone[n] = held - _walk([v for v in list(by_name.values()) + code_vals if v is not mine], set(own))[0]
@@ -220,7 +224,7 @@ def census(modules, clock=time.monotonic):
         return {"bytes": sum(r[1] for r in rs), "objects": sum(r[2] for r in rs), "top": out}
 
     def types_of(ks, top=14):
-        return [{"type": t.__name__, "objects": c, "bytes": b} for t, (c, b) in sorted(ks.items(), key=lambda x: -x[1][1])[:top]]
+        return [{"type": _name(t), "objects": c, "bytes": b} for c, b, t in sorted(ks.values(), key=lambda x: -x[1])[:top]]
 
     def shapes_of(ss, top=14):
         # a shape many dictionaries share is a record's; one a few have may have data for keys, and stays out
@@ -229,9 +233,13 @@ def census(modules, clock=time.monotonic):
     return {"seconds": round(clock() - t0, 1), "blocks": blocks,
             "globals": table(rows, TOP), "code": table(codes, 10),
             "elsewhere": {"bytes": else_[0], "objects": else_[1], "garbage": {"bytes": garbage[0], "objects": garbage[1]},
-                          "tracked": [{"type": t.__name__, "objects": c} for t, c in sorted(first.items(), key=lambda x: -x[1])[:14]],
+                          "tracked": [{"type": _name(t), "objects": c} for c, t in sorted(first.values(), key=lambda x: -x[0])[:14]],
                           "types": types_of(ekinds), "shapes": shapes_of(eshapes)},
             "types": types_of(kinds), "shapes": shapes_of(shapes)}
+
+
+def _name(t):
+    return type.__dict__["__name__"].__get__(t)
 
 
 def _filled(cell):
@@ -253,7 +261,6 @@ def _copy(w, modules, most):
         if sys.platform.startswith("linux"):                    # out of memory: this process, never the kernel
             with open("/proc/self/oom_score_adj", "w") as f:
                 f.write("1000")
-        gc.disable()
         top = os.sysconf("SC_OPEN_MAX")
         os.closerange(3, w); os.closerange(w + 1, max(w + 2, min(top if top > 0 else 65536, 65536)))
         os.nice(10)
@@ -281,16 +288,22 @@ def run(modules, limit=LIMIT_S, resident=0, available=None):
         if available is not None and available < need:
             return {"error": "not enough free memory for a copy: %d MB free, about %d MB needed" % (available / 1e6, need / 1e6)}
         modules = list(modules)
-        r, w = os.pipe()
-        t = time.monotonic()
+        ends, collecting = (), gc.isenabled()
         try:
+            ends = r, w = os.pipe()
+            gc.disable()                                        # over the fork: the copy's first allocations could collect
+            t = time.monotonic()
             pid = os.fork()
+            if pid == 0:
+                _copy(w, modules, max(1 << 30, 2 * need))
+            forked = time.monotonic() - t
         except OSError as e:
-            os.close(r); os.close(w)
+            for f in ends:
+                os.close(f)
             return {"error": "the process could not be copied: %s" % e}
-        if pid == 0:
-            _copy(w, modules, max(1 << 30, 2 * need))
-        forked = time.monotonic() - t
+        finally:
+            if collecting:
+                gc.enable()
         whole, out, end = False, [], time.monotonic() + limit
         try:
             os.close(w)

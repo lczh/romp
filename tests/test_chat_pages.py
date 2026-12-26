@@ -318,6 +318,21 @@ class PagesEqualTheWhole(Harness):
         self.assertEqual((again["events"], len(em._HYDRATED)), (first["events"], held))
         self.assertLessEqual(em.asm_checkpoint_stats()["hydratedAtoms"], read + km._PAGE_FILL_TURNS * 4, "read from the disk again only past the page's own turns")
 
+    def test_nor_does_a_page_whose_notes_are_compared_with_the_replies_around_them(self):
+        self._with_notes()
+        whole = self.whole(); self.document(); self.restored()
+        turns = km._parse(self.leaf, SID, NOW)["turns"]
+        pre = [i for i, t in enumerate(turns) if any(a.get("lazy") is not None for a in t["atoms"])]
+        kept, out = dict(em._HYDRATED), []
+        unread = [a for i in pre for a in turns[i]["atoms"] if a.get("lazy") is not None]
+        for lo in range(0, pre[-1] + 1, 16):
+            out += _strip(km.build_session(SID, NOW, {}, page=(lo, min(lo + 16, pre[-1] + 1)))["events"])
+        self.assertEqual(dict(em._HYDRATED), kept, "nothing was put in the memo")
+        self.assertGreater(len(unread), 40)
+        self.assertEqual([a["uuid"] for a in unread if a.get("lazy") is None], [], "and the tree's atoms are as they were")
+        self.assertGreater(sum(e.get("kind") not in ("user", "assistant", "tool") for e in out), 0, "the notes are among them")
+        self.assertEqual([e["uuid"] for e in out], [e["uuid"] for e in whole[:len(out)]])
+
     def test_every_golden_compaction_scenario_pages_equal_its_whole(self):
         for name in sorted(G.SINGLE_FILE):                                 # every single-file scenario made to compact (stage 4a)
             with self.subTest(scenario=name):

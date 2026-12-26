@@ -457,7 +457,7 @@ print("%s held by name:" % mb(g["bytes"]))
 for r in g["top"]:
     print("  %10s %9d  %s%s" % (mb(r["bytes"]), r["objects"], r["name"], "  (%s held by no other name)" % mb(r["alone"]) if "alone" in r else ""))
 print("%s held by classes and functions%s" % (mb(c["bytes"]), ": " + ", ".join("%s %s" % (r["name"], mb(r["bytes"])) for r in c["top"][:4]) if c["top"] else ""))
-print("%s no name reaches, of it %s garbage in %d objects" % (mb(e["bytes"]), mb(e["garbage"]["bytes"]), e["garbage"]["objects"]))
+print("%s no name reaches; %s of garbage in %d objects" % (mb(e["bytes"]), mb(e["garbage"]["bytes"]), e["garbage"]["objects"]))
 for t in e["types"][:6]:
     print("  %10s %9d  %s" % (mb(t["bytes"]), t["objects"], t["type"]))
 '
