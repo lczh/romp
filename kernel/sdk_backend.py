@@ -19283,11 +19283,7 @@ class SdkBackend:
         def _epoch(v):
             if isinstance(v, (int, float)):
                 return int(v)
-            try:
-                from datetime import datetime
-                return int(datetime.fromisoformat(str(v)).timestamp())
-            except Exception:
-                return None
+            return _record_epoch(str(v))              # both forms: the endpoint's +00:00, and the Z of numbers from memory
 
         def _seg(pct, resets):
             return {"pct": max(0, min(100, round(pct))), "resets_at": _epoch(resets)}

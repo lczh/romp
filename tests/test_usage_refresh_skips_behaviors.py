@@ -155,6 +155,7 @@ class NumbersFromBefore(unittest.TestCase):
     def test_an_idle_session_does_not_bring_back_the_number_from_before_a_reset(self):
         self._reply(self.idle)
         self.assertEqual(self._answer(self.idle, _remembered(57)), (57, None), "its own reply is the newest word so far")
+        self.assertEqual(self._file()["seven_day"]["resets_at"], AT, "its time is written with a Z, the endpoint's with +00:00")
         self.assertEqual(self._answer(self.busy, _served(2, 1)), (2, 1), "the reset: a lower number, the same reset time")
         for _ in range(3):
             self.assertEqual(self._answer(self.idle, _remembered(57)), (2, 1), "57 is from before the reading on file")
