@@ -10,6 +10,7 @@ import os
 import re
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import types
@@ -21,6 +22,8 @@ HERE = os.path.dirname(os.path.realpath(__file__))
 sys.path.insert(0, HERE)
 from romp_load import load_source  # noqa: E402
 
+os.environ["XDG_STATE_HOME"] = tempfile.mkdtemp()          # hermetic before the load, as every module here
+os.environ.pop("ROMP_STATE_DIR", None)                     # a live kernel's export outranks the XDG floor
 hh = load_source("romp_heap_holders", os.path.join(os.path.dirname(HERE), "kernel", "heap_holders.py"))
 MB = 1_000_000
 
