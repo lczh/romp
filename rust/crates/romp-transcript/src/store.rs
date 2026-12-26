@@ -169,6 +169,8 @@ pub struct Store {
     growth: Growth,
     /// The most one block takes in, for a store that lets its blocks go: blocks of one size are used again by the next file.
     piece: usize,
+    /// Of a file being read, let go of each piece but this much of its end (`release`) before the next is read.
+    keep: Option<usize>,
     /// The files that are there and whose last read failed, with the system's word for why.
     pub failed: HashMap<PathBuf, String>,
     pub stats: Stats,
@@ -213,6 +215,7 @@ impl Store {
             plant: None,
             growth: Growth::default(),
             piece: usize::MAX,
+            keep: None,
             failed: HashMap::new(),
             stats: Stats::default(),
         }
@@ -221,6 +224,11 @@ impl Store {
     /// A store that reads a file `piece` bytes at a time (more where one line is longer).
     pub fn in_pieces(piece: usize) -> Self {
         Store { piece, ..Store::new() }
+    }
+
+    /// One that never holds more of a file than a piece and `keep` of its end: its lines are read through a `Window`.
+    pub fn thrifty(piece: usize, keep: usize) -> Self {
+        Store { piece, keep: Some(keep), ..Store::new() }
     }
 
     /// A store whose entries grow by `growth` (S6 measures both policies).
@@ -252,7 +260,15 @@ impl Store {
 
     /// Let go of the bytes of `path` but the last lines, about `keep` bytes of them.
     pub fn release(&mut self, path: &Path, keep: usize) {
-        let Some(e) = self.entries.get_mut(path).filter(|e| e.held > keep.saturating_mul(2)) else { return };
+        if let Some(e) = self.entries.get_mut(path) {
+            Store::let_go(e, keep);
+        }
+    }
+
+    fn let_go(e: &mut Entry, keep: usize) {
+        if e.held <= keep.saturating_mul(2) {
+            return;
+        }
         // the line the kept bytes begin in, and at least what the tail guard compares
         let from = e.offset.saturating_sub((keep as u64).max(TAIL_GUARD));
         let i = e.lines.partition_point(|l| l.off <= from).saturating_sub(1);
@@ -265,6 +281,12 @@ impl Store {
         }
         e.held = tail.len();
         (e.blocks, e.starts, e.gone) = (vec![tail], vec![at], at);
+    }
+
+    /// Whether the file still has the bytes `path`'s entry was indexed from. Read through, nothing of it held.
+    pub fn intact(&mut self, path: &Path) -> bool {
+        let Some((file, end, crc)) = self.entries.get(path).map(|e| (e.file.try_clone(), e.offset, e.crc)) else { return true };
+        file.and_then(|f| self.held_crc(&f, end)).is_ok_and(|now| now == Some(crc))
     }
 
     /// Hold every byte of `path`'s entry again. False: the file no longer has them.
@@ -416,6 +438,9 @@ impl Store {
         loop {
             let (at, left) = (e.offset, size.saturating_sub(e.offset) as usize);
             self.extend_by(file, e, left.min(most))?;
+            if let Some(keep) = self.keep {
+                Store::let_go(e, keep);
+            }
             if left <= most {
                 return Ok(());
             }
@@ -627,6 +652,45 @@ impl<'a> Line<'a> {
     /// The full record, decoded now; the store keeps nothing of it.
     pub fn decode(&self) -> Result<Value, DecodeError> {
         decode::decode(self.json())
+    }
+}
+
+/// Lines of a file let go of, read again in order: a stretch of the file at a time and not a line.
+#[derive(Default)]
+pub struct Window {
+    of: Option<(u64, u64)>,
+    at: u64,
+    buf: Vec<u8>,
+}
+
+impl Window {
+    const STRETCH: usize = 1 << 20;
+
+    /// Line `i` of `e` as the file has it. An error: the file no longer has it there.
+    pub fn line<'a>(&'a mut self, e: &'a Entry, i: usize) -> io::Result<&'a [u8]> {
+        let l = e.line(i);
+        if l.ix.off >= e.gone {
+            return Ok(l.raw());
+        }
+        let (off, len) = (l.ix.off, l.ix.len as usize);
+        let whose = Some((e.generation, e.offset));
+        if self.of != whose || off < self.at || off + len as u64 > self.at + self.buf.len() as u64 {
+            self.buf.resize(len.max(Window::STRETCH.min((e.offset - off) as usize)), 0);
+            let n = read_full_at(&e.file, &mut self.buf, off)?;
+            self.buf.truncate(n);
+            (self.of, self.at) = (whose, off);
+        }
+        match self.buf.get((off - self.at) as usize..(off - self.at) as usize + len) {
+            Some(b) if b.last() == Some(&b'\n') => Ok(b),
+            _ => Err(io::Error::new(io::ErrorKind::UnexpectedEof, "the file changed under a line")),
+        }
+    }
+
+    /// Its record.
+    pub fn record(&mut self, e: &Entry, i: usize) -> Result<Value, &'static str> {
+        let raw = self.line(e, i).map_err(|_| "a file changed since its read")?;
+        let (a, b) = scan::py_strip(raw, None);
+        decode::decode(&raw[a..b]).map_err(|e| e.reason())
     }
 }
 

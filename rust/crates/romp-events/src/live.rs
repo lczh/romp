@@ -17,7 +17,7 @@ use crate::rec::Rec;
 use crate::tree::{Atom, Parse, Tree, closure, head_t, idle, name_turns, orphans, parent_dir, resume_links, segment};
 use crate::Refused;
 use romp_json::Value;
-use romp_transcript::Store;
+use romp_transcript::{Store, Window};
 use romp_views::fxhash::FxMap;
 use romp_views::record::Num;
 use std::path::Path;
@@ -44,6 +44,10 @@ impl Plant {
         })
     }
 }
+
+/// Records decoded in an update are kept for their atoms up to this many bytes of the files: past it, in a first read, each is decoded
+/// again as its atom is made. A transcript of 100 MB took three times that otherwise, and the allocator kept what it had been given.
+const FRESH: usize = 8 << 20;
 
 /// A file as last read: its path, whether it is the leaf, its generation and record count (None: no such file).
 type Seen = (String, bool, Option<(u64, usize)>);
@@ -167,9 +171,12 @@ impl Live {
         let links = resume_links(p.states)?;
         let own = [p.leaf.to_string()];
         let files = closure(p.leaf, p.files.unwrap_or(&own), &links)?;
+        let mut old = Vec::new(); // the files not indexed just now
         let now: Vec<Seen> = read_order(&files, p.leaf)
             .map(|(f, leaf)| {
-                store.read(Path::new(f));
+                if !store.read(Path::new(f)).reindexed() {
+                    old.push(f.to_string());
+                }
                 (f.to_string(), leaf, store.get(Path::new(f)).map(|e| (e.generation(), e.records())))
             })
             .collect();
@@ -178,11 +185,11 @@ impl Live {
             self.start_over();
         }
         self.whose = whose;
-        let whole = |store: &mut Store| {
-            if files.iter().all(|f| store.whole(Path::new(f))) { Ok(()) } else { Err(Refused("a file changed since its read")) }
-        };
+        // A parse begun anew decodes lines indexed long ago: what is there now must be what was there then. An edit that keeps every
+        // line's length passes the store's look at the end of a file that has grown since, as it passes Python's.
+        let intact = |store: &mut Store| if old.iter().all(|f| store.intact(Path::new(f))) { Ok(()) } else { Err(Refused("a file changed since its read")) };
         if self.g.is_none() {
-            whole(store)?;
+            intact(store)?;
         }
         let mut fresh: FxMap<Id, Rec> = FxMap::default();
         let grew = self.g.is_none() || self.files != now;
@@ -192,7 +199,7 @@ impl Live {
                 self.start_over();
                 self.whose = Some((rompuuid.clone(), p.sdk_human));
                 fresh.clear();
-                whole(store)?;
+                intact(store)?;
                 self.take(store, &now, &mut fresh)?;
             }
             self.files = now;
@@ -229,7 +236,7 @@ impl Live {
             g.reopen();
         }
         let (facts, source, made) = (&mut self.facts, &mut self.source, &mut self.made);
-        let (mut again, mut bad) = (false, None);
+        let (mut again, mut bad, mut spent) = (false, None, 0);
         for (k, (f, leaf, read)) in now.iter().enumerate() {
             let from = if cold { 0 } else { self.files[k].2.map_or(0, |(_, n)| n) };
             if cold {
@@ -248,7 +255,13 @@ impl Live {
                     Err(e) => bad = Some(e),
                 }
                 source[u as usize] = (k as u32, line as u32);
-                fresh.insert(u, r); // a repeated uuid's last record stands
+                // a repeated uuid's last record stands
+                if spent < FRESH {
+                    spent += store.get(Path::new(f)).map_or(0, |e| e.line(line).len() as usize);
+                    fresh.insert(u, r);
+                } else {
+                    fresh.remove(&u);
+                }
             })?;
         }
         facts.resize_with(g.names(), Facts::default);
@@ -268,11 +281,13 @@ impl Live {
         let mut e = Emit::new(g, &ask, &self.facts, None);
         e.prepass(&order);
         let (files, source) = (&self.files, &self.source);
-        let reread = |u: Id| -> Result<Rec, Refused> {
+        // the atoms are made about in the order of their records, those of two files in turn where both were written at a time
+        let mut windows: Vec<Window> = files.iter().map(|_| Window::default()).collect();
+        let mut reread = |u: Id| -> Result<Rec, Refused> {
             let (f, line) = source[u as usize];
             let e = store.get(Path::new(&files[f as usize].0)).ok_or(Refused("a file left the store"))?;
-            match e.record(line as usize) {
-                Some(Value::Object(r)) => Ok(r),
+            match windows[f as usize].record(e, line as usize) {
+                Ok(Value::Object(r)) => Ok(r),
                 _ => Err(Refused("a record no longer decodes")),
             }
         };
@@ -312,12 +327,9 @@ impl Live {
                 };
                 let (atom, done) = e.emit(u, &mut r)?;
                 self.stats.atoms_made += u64::from(atom.is_some());
-                let mut atom = atom.map(Atom::new).transpose()?;
+                let mut atom = atom.map(|v| if self.lean { Atom::cut(v, lean) } else { Atom::new(v) }).transpose()?;
                 if let Some(a) = &mut atom {
                     a.from = Some(u);
-                    if self.lean {
-                        lean(&mut a.rec);
-                    }
                 }
                 *slot = Some(Made { key, atom: atom.map(Rc::new), done });
             }
@@ -334,7 +346,7 @@ impl Live {
     /// These atoms of the last tree as Python has them, nothing let go: each is made again from its record. The caller gives the same
     /// `store`, `p` and `postal` as for that tree.
     pub fn whole(&self, store: &Store, p: &Parse, postal: &Postal, atoms: &[&Atom]) -> Result<Vec<Value>, Refused> {
-        let asis = |a: &Atom| Value::Object(a.rec.iter().filter(|(k, _)| !matches!(k.as_str(), "_mids" | "_tools" | "_live")).cloned().collect());
+        let asis = |a: &Atom| Value::Object(a.rec.members().filter(|(k, _)| !matches!(*k, "_mids" | "_tools" | "_live")).map(|(k, v)| (k.to_string(), v.value())).collect());
         if !self.lean || atoms.iter().all(|a| a.from.is_none()) {
             return Ok(atoms.iter().map(|a| asis(a)).collect());
         }

@@ -71,7 +71,41 @@ pub fn call(name: &str, args: &[Value]) -> Result<Value, String> {
             tools::uniq_event_uuids(&mut rows)?;
             Value::Array(rows)
         }
+        "wire" => wire(at(0), at(1), at(2))?,
         _ => return Err(format!("no helper {name}")),
+    })
+}
+
+/// romp_views::wire for the tests: `[a browser's number, {"slot", "page" (null: the last again), "delta", "led", "resync", "floor"}, now]`
+/// to what goes to it: null, `["whole", text]` or `["delta", text]`, and whether a floor still stands.
+fn wire(who: &Value, of: &Value, now: &Value) -> Result<Value, String> {
+    use romp_views::wire::{BARS, Build, FEED, Out, Pane};
+    use std::cell::RefCell;
+    use std::collections::HashMap;
+    thread_local! {
+        static PANES: RefCell<HashMap<String, Pane>> = RefCell::default();
+        static BUILD: RefCell<Option<Build>> = const { RefCell::new(None) };
+    }
+    let on = |k: &str| *crate::get(of, k) == Value::Bool(true);
+    let page = crate::get(of, "page");
+    BUILD.with_borrow_mut(|b| {
+        if *page != Value::Null {
+            *b = Some(Build::new(if word(crate::get(of, "slot")) == Some("bars") { &BARS } else { &FEED }, page.clone())?);
+        }
+        let b = b.as_ref().ok_or("no page yet")?;
+        PANES.with_borrow_mut(|all| {
+            let p = all.entry(romp_json::dumps(who)).or_default();
+            (p.delta, p.led, p.resync) = (on("delta"), on("led"), on("resync") || p.resync);
+            if let Value::Int(f) = crate::get(of, "floor") {
+                p.floor = Some(*f);
+            }
+            let went = match p.push(b, crate::num(now).ok_or("no clock")?.as_f64())? {
+                Out::Nothing => Value::Null,
+                Out::Whole => Value::Array(vec![s("whole"), s(b.text())]),
+                Out::Delta(t) => Value::Array(vec![s("delta"), Value::Str(t)]),
+            };
+            Ok(Value::Array(vec![went, Value::Bool(p.floor.is_some())]))
+        })
     })
 }
 

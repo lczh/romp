@@ -5,7 +5,8 @@
 use crate::Refused;
 use crate::graph::{Id, Type};
 use crate::live::Live;
-use crate::rec::{Blocks, get, is, truthy};
+use crate::pack::P;
+use crate::rec::{get, is, truthy};
 use crate::text;
 use crate::tree::{Atom, Turn, first_by, segment, value};
 use romp_json::{Value, write_str, write_value};
@@ -38,54 +39,50 @@ fn object(f: Vec<(&str, Value)>) -> Value {
 }
 
 impl Atom {
-    fn field(&self, k: &str) -> &Value {
-        get(&self.rec, k).unwrap_or(&NONE)
+    fn field(&self, k: &str) -> Value {
+        self.rec.get(k).map_or(NONE, P::value)
     }
 
-    fn message(&self, k: &str) -> &Value {
-        match self.field("message") {
-            Value::Object(m) => get(m, k).unwrap_or(&NONE),
-            _ => &NONE,
-        }
+    fn message(&self, k: &str) -> Value {
+        self.rec.get("message").and_then(|m| m.get(k)).map_or(NONE, P::value)
     }
 
     /// `[[id, name]…]` of its tool calls, `[tool_use_id…]` of its tool results.
     fn calls(&self) -> Vec<Value> {
-        let pair = |b: &[(String, Value)]| Value::Array(["id", "name"].iter().map(|k| get(b, k).cloned().unwrap_or(NONE)).collect());
-        Blocks::of(get(&self.rec, "message")).typed("tool_use").map(pair).collect()
+        let pair = |b: P| Value::Array(["id", "name"].iter().map(|k| b.get(k).map_or(NONE, P::value)).collect());
+        self.rec.blocks("tool_use").map(pair).collect()
     }
 
     fn answers(&self) -> Vec<Value> {
-        Blocks::of(get(&self.rec, "message")).typed("tool_result").map(|b| get(b, "tool_use_id").cloned().unwrap_or(NONE)).collect()
+        self.rec.blocks("tool_result").map(|b| b.get("tool_use_id").map_or(NONE, P::value)).collect()
     }
 
     /// `atom_mids`.
     fn mids(&self) -> Vec<Value> {
         match self.field("_mids") {
-            Value::Array(ids) => ids.clone(),
-            _ => text::mids(self.message("content")).into_iter().map(Value::Str).collect(),
+            Value::Array(ids) => ids,
+            _ => text::mids(&self.message("content")).into_iter().map(Value::Str).collect(),
         }
     }
 
     /// `atom_prose_chars`.
     fn prose(&self) -> usize {
-        if !self.assistant() || truthy(get(&self.rec, "isApiError")) {
+        if !self.assistant() || self.rec.has("isApiError") {
             return 0;
         }
-        let texts = Blocks::of(get(&self.rec, "message")).typed("text");
-        texts.map(|b| if let Some(Value::Str(t)) = get(b, "text") { pystr::len(t) } else { 0 }).sum()
+        self.rec.blocks("text").map(|b| b.get("text").and_then(P::str).map_or(0, pystr::len)).sum()
     }
 
     /// `atom_has_work`.
     fn works(&self) -> Result<bool, Refused> {
-        Ok(self.assistant() && !truthy(get(&self.rec, "isApiError")) && (!self.text()?.is_empty() || !self.calls().is_empty()))
+        Ok(self.assistant() && !self.rec.has("isApiError") && (!self.text()?.is_empty() || !self.calls().is_empty()))
     }
 
     /// `_machine_written`.
     fn by_machine(&self) -> Result<bool, Refused> {
         let t = self.text()?;
         let fired = || match self.field("origin") {
-            Value::Object(o) => is(get(o, "kind"), "task-notification") && is(get(o, "subkind"), "scheduled-trigger"),
+            Value::Object(o) => is(get(&o, "kind"), "task-notification") && is(get(&o, "subkind"), "scheduled-trigger"),
             _ => false,
         };
         Ok(!t.is_empty() && (romp_inject_search(&t) || scheduled_preamble_match(&t) || fired()))
@@ -95,10 +92,10 @@ impl Atom {
     fn kind(&self) -> Option<&'static str> {
         match self.field("type") {
             Value::Str(t) if t == "system" => None,
-            _ if truthy(get(&self.rec, "absorbed")) => Some("b"),
-            Value::Str(t) if t == "user" => Some(if truthy(get(&self.rec, "command")) { "c" } else { "u" }),
+            _ if self.rec.has("absorbed") => Some("b"),
+            Value::Str(t) if t == "user" => Some(if self.rec.has("command") { "c" } else { "u" }),
             _ if self.skill => Some("k"),
-            _ if *self.field("command") == Value::Bool(true) => Some("o"),
+            _ if self.field("command") == Value::Bool(true) => Some("o"),
             _ => Some("a"),
         }
     }
@@ -114,11 +111,11 @@ impl Atom {
             lz.push(("ir", Value::Bool(true)));
         }
         let (stop, model) = (self.message("stop_reason"), self.message("model"));
-        if *stop != Value::Null {
-            lz.push(("sr", stop.clone()));
+        if stop != Value::Null {
+            lz.push(("sr", stop));
         }
-        if truthy(Some(model)) {
-            lz.push(("mdl", model.clone()));
+        if truthy(Some(&model)) {
+            lz.push(("mdl", model));
         }
         if self.result {
             lz.push(("tur", Value::Bool(true)));
@@ -154,10 +151,10 @@ impl Atom {
             write_value(out, v);
         };
         if recorded {
-            HEAD.iter().for_each(|k| put(k, self.field(k)));
+            HEAD.iter().for_each(|k| put(k, &self.field(k)));
         }
-        for (k, v) in self.rec.iter().filter(|(k, _)| !BODY.contains(&k.as_str()) && !(recorded && HEAD.contains(&k.as_str()))) {
-            put(k, v);
+        for (k, v) in self.rec.members().filter(|(k, _)| !BODY.contains(k) && !(recorded && HEAD.contains(k))) {
+            put(k, &v.value());
         }
         out.push('}');
     }
@@ -165,7 +162,7 @@ impl Atom {
 
 /// `_segment_id`, for a segment at `t` of these atoms, begun by `trigger`.
 fn segment_id(session: &str, t: Num, atoms: &[&Atom], trigger: &Value) -> Result<String, Refused> {
-    let opener = atoms.iter().find(|a| truthy(Some(trigger)) && a.field("uuid") == trigger);
+    let opener = atoms.iter().find(|a| truthy(Some(trigger)) && a.is_uuid(trigger));
     let anchor = opener.or(atoms.first());
     let mut texted = None;
     for a in opener.into_iter().chain(atoms.first()) {
@@ -204,16 +201,16 @@ fn segments(turn: &Turn) -> Result<Vec<Value>, Refused> {
         let part = &atoms[from..to];
         let t = if from < opens || whole { turn.t } else { atoms[opens].t() };
         let end = atoms.get(to).map_or(turn.end, |a| a.t());
-        let trigger = if whole { turn.trigger.as_ref().unwrap_or(&NONE) } else { atoms[opens].field("uuid") };
+        let trigger = if whole { turn.trigger.clone().unwrap_or(NONE) } else { atoms[opens].field("uuid") };
         let mut work = false;
         for a in part {
             work = work || a.works()?;
         }
-        let prompt = part.iter().find(|a| a.field("uuid") == trigger).or(part.first());
-        let human = prompt.is_some_and(|a| is(a.author(), "human"));
+        let prompt = part.iter().find(|a| a.is_uuid(&trigger)).or(part.first());
+        let human = prompt.is_some_and(|a| a.author().is_some_and(|w| w.is("human")));
         out.push(Value::Array(vec![
-            s(&segment_id(session, t, part, trigger)?),
-            trigger.clone(),
+            s(&segment_id(&session, t, part, &trigger)?),
+            trigger,
             value(t),
             value(end),
             int(from),
@@ -231,22 +228,22 @@ pub fn turn(t: &Turn) -> Result<Value, Refused> {
     let atoms = || t.atoms.iter();
     let times = || atoms().map(|a| a.t()).filter(|t| t.truthy());
     let opt = |n: Option<Num>| n.map_or(NONE, value);
-    let trigger = t.trigger.as_ref().and_then(|u| atoms().position(|a| a.field("uuid") == u));
-    let said = atoms().filter(|a| a.is_user() && is(a.author(), "human") && !a.interrupts()).map(|a| a.t());
-    let prose = atoms().filter(|a| truthy(get(&a.rec, "uuid")) && a.prose() > 0);
+    let trigger = t.trigger.as_ref().and_then(|u| atoms().position(|a| a.is_uuid(u)));
+    let said = atoms().filter(|a| a.is_user() && a.author().is_some_and(|w| w.is("human")) && !a.interrupts()).map(|a| a.t());
+    let prose = atoms().filter(|a| a.rec.has("uuid") && a.prose() > 0);
     Ok(object(vec![
         ("id", s(&t.id)),
         ("t", value(t.t)),
         ("end", value(t.end)),
         ("ended", Value::Bool(t.ended)),
         ("segs", Value::Array(segments(t)?)),
-        ("uuids", Value::Array(atoms().map(|a| a.field("uuid").clone()).collect())),
+        ("uuids", Value::Array(atoms().map(|a| a.field("uuid")).collect())),
         ("triggerAt", trigger.map_or(NONE, int)),
         ("lastT", opt(times().last())),
         ("maxT", opt(first_by(times(), Ordering::Greater))),
-        ("lastModel", atoms().rfind(|a| a.assistant() && truthy(Some(a.message("model")))).map_or(NONE, |a| a.message("model").clone())),
+        ("lastModel", atoms().rfind(|a| a.assistant() && truthy(Some(&a.message("model")))).map_or(NONE, |a| a.message("model"))),
         ("tools", Value::Array(atoms().filter(|a| a.assistant()).flat_map(|a| a.calls()).collect())),
-        ("pcs", Value::Array(prose.map(|a| Value::Array(vec![a.field("uuid").clone(), int(a.prose())])).collect())),
+        ("pcs", Value::Array(prose.map(|a| Value::Array(vec![a.field("uuid"), int(a.prose())])).collect())),
         ("hT", opt(first_by(said, Ordering::Greater))),
     ]))
 }
@@ -265,7 +262,7 @@ impl Live {
     fn behind(&self, a: &Atom) -> Option<Id> {
         let g = self.g.as_ref()?;
         a.from.or_else(|| match a.field("uuid") {
-            Value::Str(u) if truthy(get(&a.rec, "absorbed")) => g.lookup(u).filter(|&u| g.kind(u).is_some()),
+            Value::Str(u) if a.rec.has("absorbed") => g.lookup(&u).filter(|&u| g.kind(u).is_some()),
             _ => None,
         })
     }
@@ -275,7 +272,7 @@ impl Live {
     pub fn row(&self, store: &Store, a: &Atom, out: &mut String) -> Result<(), Refused> {
         let behind = self.behind(a);
         match behind {
-            None => out.push_str(if truthy(get(&a.rec, "absorbed")) { "{\"i\": -1, \"s\": " } else { "{\"i\": -1, \"syn\": 1, \"s\": " }),
+            None => out.push_str(if a.rec.has("absorbed") { "{\"i\": -1, \"s\": " } else { "{\"i\": -1, \"syn\": 1, \"s\": " }),
             Some(u) => {
                 let (f, i) = self.source[u as usize];
                 let e = store.get(Path::new(&self.files[f as usize].0)).ok_or(Refused("a file left the store"))?;
@@ -297,8 +294,8 @@ impl Live {
         match (behind, a.kind()) {
             (Some(_), Some(kind)) => put("lz", &a.marker(kind)?),
             (None, _) => {
-                if let Some(m) = get(&a.rec, "message") {
-                    put("m", m);
+                if let Some(m) = a.rec.get("message") {
+                    put("m", &m.value());
                 }
             }
             _ => {}
@@ -392,7 +389,7 @@ impl Live {
         let (mut met, mut fields) = (FxSet::default(), FxSet::default());
         let once = |a: &&Rc<Atom>| match self.behind(a) {
             Some(u) => met.insert(u),
-            None if truthy(get(&a.rec, "absorbed")) && bare.is_some_and(|q| q < cut) => {
+            None if a.rec.has("absorbed") && bare.is_some_and(|q| q < cut) => {
                 let mut f = String::new();
                 a.scalars(false, &mut f);
                 fields.insert(f)
@@ -416,6 +413,6 @@ impl Live {
     fn known(&self, a: &Atom) -> Option<u64> {
         let Value::Str(u) = a.field("uuid") else { return None };
         let g = self.g.as_ref()?;
-        g.lookup(u).filter(|&u| g.kind(u).is_some()).map(|u| g.place(u).1)
+        g.lookup(&u).filter(|&u| g.kind(u).is_some()).map(|u| g.place(u).1)
     }
 }

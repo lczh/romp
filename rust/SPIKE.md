@@ -4535,3 +4535,25 @@ A review ran another 1,568 boards through the real `build_feed`, odd shapes incl
 **The review** (two readers, 12,000 random frames of their own, 3,177 over copies of the real logs with 364 restarts between them) found the port exact for what romp writes. Around it: a stage that raised in Python was logged as a difference, and the test that said otherwise asked nothing; the colormap was read twice in a build; a prompt older than any message went along; and the record store went on reading a log that another had been renamed over from the old file, where lines it had let go were lost (`Store::refresh`, for transcripts too). A row of a shape romp does not write is a refusal with its reason now, no difference. Nine edges the random frames could not reach are drawn or written by hand.
 
 **Found in Python on the way:** `_judge_usage_rows` had no lock, so two threads reading at once (the timeline and the usage page) added the log's new rows twice until the next read noticed. It has one now.
+
+## M2.16: what the reader holds (2026-12-26)
+
+**The question.** `romp-read` took 455 MB on the live kernel, 709 at its start, for the transcripts of eleven sessions, 141,600 records. Taken apart in a copy that drops one structure at a time: 165 MB the parser's atoms, in 1.6 million blocks, 132 the same atoms in the types the views read, 45 the rest: 344 MB in use. The process held 490 to 580: the difference was memory freed after the first read and kept by the allocator.
+
+**What was done.** An atom's record is one block (`romp-events/src/pack.rs`), read where it stands: common keys and words are a byte, a text is borrowed, a container is stepped over by its length. A file's bytes are let go piece by piece as it is indexed (`Store::thrifty`), its lines read again through a stretch of the file (`Window`). Of a first read's decoded records 8 MB are kept for their atoms; the rest are decoded a second time as each is made.
+
+**What it gave.** 277 MB in use in 1.2 million blocks, a footprint of 290 MB for 513, a peak of 328 for 558. The first read of all eleven takes 1.57 s for 1.14.
+
+**The review** (740 real transcripts, 2,400 steps of generated ones, 190 sessions put to both programs) found every answer as before, and two things beside: a parse begun anew on a file edited in place no longer compared its checksum, and two files written at the same time were read a megabyte again at every switch. The checksum is back, streamed; each file has its own window.
+
+**What did not help.** Asking the allocator for its free memory (`malloc_zone_pressure_relief`): on macOS 27 the call returns at once and changes nothing. And `heap` and `vmmap` counted 604 MB in use on the live process, which held 455: blocks of memory already given back are counted. The footprint is the number to go by.
+
+## M2.17: what crosses to a browser (2026-12-26)
+
+**The question.** The feed's and the timeline's frames are made in Rust (M2.14, M2.15). A browser is not sent the frame: it is sent it once, and then only the entries that changed, against what it holds. Can that be made there too?
+
+**How.** `romp-views/src/wire.rs`: a `Build` is one page as made, taken apart into its keyed collections and the remainder; a `Pane` is what one browser holds of it; `Pane::push` gives nothing, the page whole, or the delta, and is `_send_slot` with `_delta_split`, `_delta_parts`, `_send_slot_delta` and `_send_client` under it: the keys and their stand-ins, the order JavaScript gives new keys, the repost a minute, the rule that a delta of 60 percent of the page is the page, ledgers by the piece for those who take them so, a resync, an undo's floor. Pure: no clock of its own, no socket.
+
+**Checks.** Random pages that change step by step, three browsers of three kinds before each: 60,000 frames, all Python's to the byte and at the same moment. 21 mistakes planted in the Python: 14 found at first, all once the pages had empty lanes, ids that look like numbers, a remainder in another key order and waits between half a minute and a minute.
+
+**What it is for.** Nothing calls it yet. With the frame and this, what is left of a page sent by Rust is the connection, handed over once the kernel has checked it, and the inputs of the kernel's memory.
