@@ -59,6 +59,7 @@ lg = load_source("romp_logins", HERE / "logins.py")  # stored Claude logins (T34
 rsh = load_source("romp_rust_shadow", HERE / "rust_shadow.py")   # the Rust read side's shadow (STATE/rust-shadow, off by default)
 rtr = load_source("romp_rust_tree", HERE / "rust_tree.py")   # the parsed transcript from there, compared (STATE/rust-tree, off by default)
 gcf = load_source("romp_gc_freeze", HERE / "gc_freeze.py")  # Road B for #1735: freeze the loaded decoded heap out of the collector's walk
+hhs = load_source("romp_heap_holders", HERE / "heap_holders.py")  # who holds the memory, counted in a copy of the process (GET /perf/holders)
 cpr = load_source("romp_cli_prices", HERE / "cli_prices.py")  # Claude Code's own per-call prices: the one table that prices tokens
 # the progress-note store (2026-11-06): the SDK backend files the marks, the chat build reads them; one module object
 # (sys.modules first, so a backend that loaded it earlier keeps its memo)
@@ -432,6 +433,15 @@ def _heap_stats():
             "builtAtoms": _heap_read("builtAtoms", lambda: em.built_atoms_estimate()),
             "restoredIndexes": _heap_read("restoredIndexes", lambda: em.restored_index_estimate()),
             "assemblyEstimate": _heap_read("assemblyEstimate", lambda: em.asm_entries_estimate())}
+
+
+def _own_modules():
+    """The kernel's own modules as (name, module), each once: this one, and every other whose file is in this checkout."""
+    root, out, met = str(HERE.parent) + os.sep, [("kernel", sys.modules.get(__name__))], {id(sys.modules.get(__name__))}
+    for name, m in list(sys.modules.items()):
+        if id(m) not in met and str(getattr(m, "__file__", None) or "").startswith(root):
+            met.add(id(m)); out.append((name[5:] if name.startswith("romp_") else name, m))
+    return [x for x in out if x[1] is not None]
 
 
 def _perf_walks(snap):
@@ -91088,6 +91098,9 @@ class Handler(BaseHTTPRequestHandler):
                                       "application/json", cache="no-cache")
                 code, body = _session_by_fsid(fsid)
                 return self._send(code, json.dumps(body), "application/json", cache="no-cache")
+            if p == "/perf/holders":                          # what holds the memory, object by object (`romp perf holders`): counted in a
+                #                                               copy of this process, so only this thread waits (heap_holders.py)
+                return self._send(200, json.dumps(hhs.run(_own_modules())), "application/json", cache="no-cache")
             if p == "/perf":                                  # the kernel's performance counters (`romp perf`); shape: _PerfStats
                 snap = _PERF_STATS.snapshot(ring_all=(q.get("ring") or [""])[0] == "all")   # ?ring=all: the whole stage ring (T397)
                 if (q.get("stacks") or [""])[0] == "1":

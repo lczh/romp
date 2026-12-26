@@ -106,6 +106,11 @@ if [[ "$*" == *"-X POST"* ]]; then
     printf '{"ok": true, "log": %s}\n200' "$([[ "$*" == *'"log": true'* ]] && echo true || echo false)"
     exit 0
 fi
+if [[ "$*" == *"/perf/holders"* ]]; then
+    if [ -n "${CURL_BUSY:-}" ]; then printf '{"error": "a count is running already"}\n200'; exit 0; fi
+    printf '%s\n200' '{"seconds": 41.2, "forkMs": 11.4, "blocks": 9, "globals": {"bytes": 300000000, "objects": 2000000, "top": [{"name": "kernel._memo", "bytes": 200000000, "objects": 1500000, "alone": 50000000}, {"name": "event_model._CACHE", "bytes": 100000000, "objects": 500000}]}, "code": {"bytes": 1000000, "objects": 10, "top": [{"name": "judge.Held", "bytes": 1000000, "objects": 10}]}, "elsewhere": {"bytes": 20000000, "objects": 1000, "garbage": {"bytes": 5000000, "objects": 400}, "types": [{"type": "dict", "objects": 900, "bytes": 19000000}]}}'
+    exit 0
+fi
 if [[ "$*" == *"stacks=1"* ]]; then
     if [ -n "${CURL_OLD_KERNEL:-}" ]; then cat "$SNAP_A"
     elif [ -n "${CURL_OLD_SHAPE:-}" ]; then cat "$SNAP_OLD"
@@ -297,6 +302,31 @@ json.dump(d, open(sys.argv[2], "w"))' "${!src}" "$TEST_DIR/old-$s.json"
     run "$ROMP_SCRIPT" perf --paths --interval 0
     [ "$status" -eq 2 ]
     [ ! -f "$CURL_LOG" ]                                 # nothing reached the kernel
+}
+
+@test "romp perf holders: one GET /perf/holders, the largest holders by name, what each alone holds and what no name reaches" {
+    run "$ROMP_SCRIPT" perf holders
+    [ "$status" -eq 0 ]
+    [ "$(grep -c "127.0.0.1:29855/perf/holders" "$CURL_LOG")" -eq 1 ]
+    grep -q "X-Romp-Token: TESTTOKEN123" "$CURL_STDIN"
+    grep -q -- "-m 170" "$CURL_LOG"                      # the count outlasts the other reads' ten seconds
+    echo "$output" | grep -q "^321.0 MB in 2001010 objects (counted in 41 s; the copy took 11 ms)$"
+    echo "$output" | grep -q "200.0 MB   1500000  kernel._memo  (50.0 MB held by nothing else)$"
+    echo "$output" | grep -q "100.0 MB    500000  event_model._CACHE$"
+    echo "$output" | grep -q "^20.0 MB no name reaches, of it 5.0 MB garbage in 400 objects$"
+    run "$ROMP_SCRIPT" perf holders --json
+    [ "$status" -eq 0 ]
+    echo "$output" | python3 -c 'import json,sys; assert json.load(sys.stdin)["globals"]["top"][0]["name"] == "kernel._memo"'
+}
+
+@test "romp perf holders: a count that did not happen is said, with exit 1; an unknown flag is refused" {
+    CURL_BUSY=1 run "$ROMP_SCRIPT" perf holders
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"a count is running already"* ]]
+    CURL_BUSY=1 run "$ROMP_SCRIPT" perf holders --json
+    [ "$status" -eq 1 ]
+    run "$ROMP_SCRIPT" perf holders --nope
+    [ "$status" -eq 2 ]
 }
 
 @test "romp perf stacks: reads GET /perf?stacks=1 once and prints one block per thread, its stage and its frames innermost last" {

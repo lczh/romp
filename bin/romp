@@ -73,6 +73,7 @@ EOF
     _romp_cmd "romp sessions [--json]"     -            "List the fleet with each session's state, colours and backend"
     _romp_cmd "romp perf [--interval <s>|--json [--walk] [--paths]|log on|off]" - "Kernel performance counters as rates over two snapshots (pusher cycles, stage times, build cache hits, parses by road, bytes sent, goal loads, judge passes, rss, cpu); --json one raw snapshot, --walk with its two heap-wide gauges filled, --paths with the whole per-file read table; log on|off flips the romp-perf stderr log without a restart"
     _romp_cmd "romp perf stacks [--json]" - "One stack per kernel thread right now (GET /perf?stacks=1): the thread's kind, its stage mark and its frames innermost last, so a slow boot names the lock a thread waits on; --json the raw rows"
+    _romp_cmd "romp perf holders [--json]" - "What holds the kernel's memory, counted object by object in a copy of the process while the kernel goes on (up to two and a half minutes): the largest holders by name, what each alone holds, and what no name reaches, garbage among it; --json the whole count"
     _romp_cmd "romp perf client [--minutes <n>|--json]" - "Browser-side performance of the open dashboards (client-diag.jsonl, surface perf): handler ms/min by frame type with window p50/p90/p99 and max, main-thread-free p90, long animation frames and their attributed callbacks, the worst minute, heap and DOM, the slowest frames — per dashboard and pane over the last <n> minutes (default 10)"
     _romp_cmd "romp api-health"            -            "The API-health signal across your sessions (GET /api-health as JSON: per-key/family retry rates and a thrash state)"
     _romp_cmd "romp fork <parent> <name>"  -            "Branch a session into a new parallel one (parent untouched; --at <uuid> picks the cut)"
@@ -415,7 +416,7 @@ fi
 if [[ "${1:-}" == "perf" ]]; then
     shift
     _kport="$(_romp_kport)"
-    _usage="usage: romp perf [--interval <s>] [--json [--walk] [--paths]] | romp perf log on|off | romp perf stacks [--json] | romp perf client [--minutes <n>] [--json]"
+    _usage="usage: romp perf [--interval <s>] [--json [--walk] [--paths]] | romp perf log on|off | romp perf stacks [--json] | romp perf client [--minutes <n>] [--json] | romp perf holders [--json]"
     # One kernel round trip: the body on stdout and 0 when the kernel answered 2xx. curl's -f folds a
     # refused token (403) into the same exit as a dead kernel, and on a diagnostic verb that sends the
     # user off to restart a kernel that is up and answering — so the status rides -w and is read here.
@@ -430,6 +431,38 @@ if [[ "${1:-}" == "perf" ]]; then
             *)       echo "romp perf: the kernel on :$_kport answered HTTP $_code: ${_out%$'\n'*}" >&2; return 1 ;;
         esac
     }
+    if [[ "${1:-}" == "holders" ]]; then
+        # `romp perf holders [--json]`: GET /perf/holders. The count runs in a copy of the kernel's process, so the kernel
+        # answers its pages meanwhile; this call waits for it.
+        shift
+        _json=0
+        while [[ $# -gt 0 ]]; do
+            case "$1" in
+                --json) _json=1; shift ;;
+                *) echo "$_usage" >&2; exit 2 ;;
+            esac
+        done
+        _resp="$(_perf_curl -m 170 "http://127.0.0.1:$_kport/perf/holders")" || exit 1
+        printf '%s\n' "$_resp" | _JSON="$_json" python3 -c '
+import json, os, sys
+d = json.load(sys.stdin)
+if d.get("error"):
+    sys.exit("romp perf holders: " + d["error"])
+if os.environ["_JSON"] == "1":
+    print(json.dumps(d, indent=1)); sys.exit()
+mb = lambda b: "%.1f MB" % (b / 1e6)
+g, c, e = d["globals"], d["code"], d["elsewhere"]
+print("%s in %d objects (counted in %.0f s; the copy took %.0f ms)" % (mb(g["bytes"] + c["bytes"] + e["bytes"]), g["objects"] + c["objects"] + e["objects"], d["seconds"], d["forkMs"]))
+print("%s held by name:" % mb(g["bytes"]))
+for r in g["top"]:
+    print("  %10s %9d  %s%s" % (mb(r["bytes"]), r["objects"], r["name"], "  (%s held by nothing else)" % mb(r["alone"]) if "alone" in r else ""))
+print("%s held by classes and functions%s" % (mb(c["bytes"]), ": " + ", ".join("%s %s" % (r["name"], mb(r["bytes"])) for r in c["top"][:4]) if c["top"] else ""))
+print("%s no name reaches, of it %s garbage in %d objects" % (mb(e["bytes"]), mb(e["garbage"]["bytes"]), e["garbage"]["objects"]))
+for t in e["types"][:6]:
+    print("  %10s %9d  %s" % (mb(t["bytes"]), t["objects"], t["type"]))
+'
+        exit $?
+    fi
     if [[ "${1:-}" == "stacks" ]]; then
         # `romp perf stacks [--json]`: one GET /perf?stacks=1, the kernel's threads as they stand at the read (T401): a
         # thread's kind, its stage mark (the jobs thread's job, the pusher's own job or push, a handler's connect push)

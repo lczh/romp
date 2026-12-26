@@ -29,6 +29,7 @@ import socket
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 import urllib.request
@@ -162,6 +163,33 @@ class ServedGcFreeze(unittest.TestCase):
         else:
             self.assertIsNone(g["freeze"]["gen2Threshold"], "not raised on this collector: %r" % g["freeze"])
         self.assertEqual(g["freeze"].get("errors", 0), 0, "nothing raised: %r" % g["freeze"])
+
+    def test_a_copy_of_the_running_kernel_counts_what_holds_its_memory_while_it_serves(self):
+        """GET /perf/holders on a real kernel (every thread it runs, the freeze on): the copy answers with the holders by name and
+        no text of a transcript, the kernel answers other requests meanwhile and goes on as before."""
+        self._wait(lambda pf: (pf.get("gc", {}).get("freeze", {}).get("freezes") or 0) >= 1)
+        got, served = [], 0
+
+        def ask():
+            req = urllib.request.Request("http://127.0.0.1:%d/perf/holders" % self.port, headers={"X-Romp-Token": self.token})
+            with urllib.request.urlopen(req, timeout=120) as r:
+                got.append(r.read().decode())
+        for _ in range(2):                                       # twice: the first left nothing behind that stops a second
+            t = threading.Thread(target=ask); t.start()
+            while t.is_alive():
+                self.assertEqual(self._perf()["process"]["pid"], self.kernel.pid); served += 1
+            t.join()
+        self.assertEqual(len(got), 2)
+        for body in got:
+            d = json.loads(body)
+            self.assertNotIn("error", d, body[:300])
+            names = {r["name"].partition(".")[0] for r in d["globals"]["top"]}
+            self.assertLessEqual({"kernel", "event_model"}, names, "the kernel's own modules by name: %s" % sorted(names))
+            self.assertGreater(d["globals"]["objects"], 1000)
+            self.assertNotIn("wire the fixtures", body)
+        self.assertGreater(served, 2, "the kernel answered while the copy counted")
+        self.assertGreaterEqual(self._perf()["gc"]["freeze"]["freezes"], 1)
+        self.assertIsNone(self.kernel.poll())
 
     def test_a_busy_pusher_with_a_client_attached_folds_loads_in(self):
         # review 2026-09-28: with no client a served cycle can read idle throughout, so only a client makes the busy path run
