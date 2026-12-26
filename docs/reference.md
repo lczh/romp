@@ -3729,7 +3729,8 @@ The snapshot's fields, all plain numbers (`ms` is milliseconds of wall time):
   (a hundred with `serve`) the kernel hands over the parts one build folded and
   what it read for the board, and the process folds them, stamps the ages and
   bells, joins the handed-off work and writes the frame, which must be the
-  kernel's to the byte. No page is sent it.
+  kernel's to the byte. No page is sent it (`boardMs` is the time spent on
+  them there).
   `lane` counts the same for the timeline: the bars, compactions and judges'
   marks of a living session's lane, compared when the kernel derives them, one
   a second at most, and never served (`laneMs` is the time spent on them).

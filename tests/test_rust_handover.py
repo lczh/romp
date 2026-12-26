@@ -69,6 +69,18 @@ class HandOver(ts._Shadowed):
             self.assertEqual(left["absentSids"], [fm.API])
         self.assertEqual(self.boards(), ({"board same": 4}, {"skipped: hidden": 1}))
 
+    def test_a_bell_clicked_while_a_build_runs_is_the_next_builds_on_both_sides(self):
+        self.real()
+
+        def clicked(now, cleared, alive):
+            km._set_session_flag(fm.WEB, "notify", True)
+            return [{"itemId": "notice:x", "sid": fm.WEB, "t": T0, "text": "held"}]
+        with mock.patch.object(rsh, "BOARD_S", -1.0), mock.patch.object(km, "_notice_cards", side_effect=clicked):
+            first = json.loads(self.feed()); self.rest()
+            second = json.loads(self.feed()); self.rest()
+        self.assertEqual([f["asks"][-1]["notifyRaw"] for f in (first, second)], [None, True])
+        self.assertEqual(self.boards()[0], {"board same": 2})
+
     def test_a_frame_that_differs_is_logged_by_its_place_and_changes_nothing(self):
         self.real()
         plain = self.feed(); self.rest()

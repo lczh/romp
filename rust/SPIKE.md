@@ -4513,3 +4513,13 @@ could not be rewritten, if it is read before the next pass (by reading).
 
 **When the Python commands and bus go.** The owner's to say; proposed: once the Rust ones have served this machine for four weeks without a lost, doubled or stuck message. Until then every change is made
 twice, which the fingerprint enforces.
+
+## M2.14: the feed's whole frame (2026-12-26)
+
+Layer 7 (S4.7, 2026-11-26: the loop, the fold, the serving join, the handoff dots, the parked and notice cards, the bells and the frame) had never met the live kernel, and `build_feed` had moved on for a month. It had not drifted: `dump_layer7.py --fuzz` against the kernel of 2026-12-26, 3,600 random boards and 951,768 values, no difference.
+
+It made the parts itself, over a snapshot. `layer7::compose` makes the same frame over parts that are finished already: the kernel hands over each part's text as it folded it, the clock, the colormap, the bells store, each session's own bell, the cards of no session's derivation, and the values Rust does not make. The stamp (ages, tints, bells), the fold of one entry and everything after the loop are now one piece of code under both, and the testers send every board through both.
+
+`build_feed` hands a board over every ten seconds at most (a hundred while parts are served) and compares the text. Nothing is read on the Rust side, so a file that moves cannot make a difference. Replaying a night's records over eleven real sessions: 31 of 31 frames the same, 381 cards and 2.0 MB each, 3.7 ms to make and write there, 4.3 ms to hand over here.
+
+A review ran another 1,568 boards through the real `build_feed`, odd shapes included, without a difference, and found one way to a false one: a bell clicked during a build was read twice, before and after the click. A build reads each session's bell once now.

@@ -57703,10 +57703,10 @@ def build_feed(now, live_map=None):
     # object of this build's own: a serving card's copy, a parked handoff, a notice card.
     _rs_after = [dict(_a) for _a in asks[_n_joined:]] if _rs_board is not None else None
     for _a in asks[_n_folded:]:
-        _a["notify"] = True if _notify_card_effective(_ncards, _a["itemId"], str(_a.get("sid") or "")) else None
+        _a["notify"] = True if _notify_card_effective(_ncards, _a["itemId"], str(_a.get("sid") or ""), _bells[1]) else None
         # the override alone (card, else session; true/false/null), without this machine's master: a dashboard on
         # ANOTHER kernel resolves it against its own (bell-follow.ts; plans/federated-push.md, bells follow the dashboard)
-        _a["notifyRaw"] = _push_explicit_bell(str(_a.get("sid") or ""), _a["itemId"], _ncards)
+        _a["notifyRaw"] = _push_explicit_bell(str(_a.get("sid") or ""), _a["itemId"], _ncards, _bells[1])
     _frame = {"type": "feed", "asks": asks, "now": now,
             # the ids of the serving cards folded into their dispatch's card this build (the join above): no card of their
             # own, yet not gone, so the bells' diff keeps their told mark and their bell overrides (_feed_notifications_diff).

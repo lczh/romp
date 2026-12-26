@@ -2013,7 +2013,7 @@ class BellsFollowTheDashboard(_Base):
     def test_the_payloads_carry_the_override_alone(self):
         import inspect
         self.assertIn('"notifyRaw": _session_flag_raw(sid, "notify")', inspect.getsource(km.build_session))
-        self.assertIn('_a["notifyRaw"] = _push_explicit_bell(str(_a.get("sid") or ""), _a["itemId"], _ncards)', inspect.getsource(km.build_feed))
+        self.assertIn('_a["notifyRaw"] = _push_explicit_bell(str(_a.get("sid") or ""), _a["itemId"], _ncards, _bells[1])', inspect.getsource(km.build_feed))
         self.assertIn('"notifyRaw": _session_flag_raw(sid, "notify")})', inspect.getsource(km.build_timeline))
         src = open(os.path.join(BIN, "romp-kernel")).read()
         self.assertEqual(src.count('"notifyRaw": m.get("notifyRaw")}'), 2, "both chat tails carry it")
