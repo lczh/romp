@@ -3748,7 +3748,8 @@ The snapshot's fields, all plain numbers (`ms` is milliseconds of wall time):
   `timeline` and `row` in that build (`pageMs`). A lane that has ended, that
   the process does not hold or that cannot be asked about goes along as made
   (`page lanes kept`, by reason); `raced` is a file that moved meanwhile, and
-  `long` more than 4 MB of prompts and live messages.
+  `long` more than 4 MB of prompts and live messages. `page lanes stood` counts
+  the lanes the process had made for an earlier page and nothing had moved of.
   `lane` counts the same for the timeline: the bars, compactions and judges'
   marks of a living session's lane, compared when the kernel derives them, one
   a second at most, and never served (`laneMs` is the time spent on them).

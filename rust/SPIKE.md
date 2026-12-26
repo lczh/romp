@@ -4592,3 +4592,23 @@ One number a record does not bound it: the review filled the process with Codex 
 
 **What is left before a page is sent.** What has not changed has to be kept here too, so that a page costs what changed. The hand-over has to say only what moved. And the connection.
 
+## M2.20: what has not changed between two pages (2026-12-26)
+
+**The question.** M2.19 made every page anew: 31 ms, and 14 for the kernel to say what it is of, where Python, which keeps what has not changed, takes 9. A page has to cost what changed.
+
+**What was done.** A session's lane stands while all it is made of does: the parse, the live messages over it, the cards, the captions, the archive, how often the host had slept (`LaneKept`). What is kept of it is what a page reads: the bars as text, when each began, the messages it names, the prompts, the marks cut to what is shown (`frame::Lane`). The page is written straight into its text.
+
+Most of the hand-over was one list: the host's sleeps, some 900 pairs, along with each lane and each row, 22 times a page. They are in a log the kernel only adds to, so it says how many it knows of, as with the postal log, and the reader reads the log.
+
+**What it gave**, over a replayed night of eleven sessions with a third of the lanes made anew at each page:
+
+| | the page | the kernel's hand-over |
+|---|---|---|
+| M2.19 | 29 to 31 ms | 14 ms |
+| now | 8 to 13 ms | 3.6 ms |
+
+A page none of whose lanes moved takes 5 ms: the rows, the band and writing 1.1 MB.
+
+**Memory.** Kept as decoded the lanes took 47 MB more; as they are kept now they are 3 MB. The footprint of the replay stands some 25 MB above the one before all the same (267 for 243 after 40 pages, the peaks alike after 8). It is no data: `vmmap` has it as empty blocks the allocator holds on to. Taking the thousands of small texts into one block, which was to cure that, changed nothing.
+
+**Checks.** The pages of the replay and 100 random ones a run are the kernel's to the byte, as are 4,500 random frames. A lane is made anew for each thing it is made of and stands otherwise: each of the six conditions taken out is found by the test, one of them only once the test no longer had a live message in the way.

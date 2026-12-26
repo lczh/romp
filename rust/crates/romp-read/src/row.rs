@@ -278,9 +278,9 @@ impl<'a> Row<'a, '_> {
     }
 }
 
-/// The row. `ask`: `now`, `cmap`, `naps`, `lastT`; `clicked`, when a compaction was asked for, `word`, what the backend says of one, and
+/// The row. `naps`: the host's sleeps. `ask`: `now`, `cmap`, `lastT`; `clicked`, when a compaction was asked for, `word`, what the backend says of one, and
 /// `clearing`; `identities` of the peers its waits name; `keys`, the row's in order, and `row`, the values not made here.
-pub fn row(w: &World, ask: &Value) -> Res<Value> {
+pub fn row(w: &World, ask: &Value, naps: &[(Num, Num)]) -> Res<Value> {
     let now = num(get(ask, "now")).ok_or("no clock")?;
     let cutoff = match now {
         Num::Int(i) => Num::Int(i - HORIZON),
@@ -288,13 +288,12 @@ pub fn row(w: &World, ask: &Value) -> Res<Value> {
     };
     let live = truthy(w.live);
     let tm = |k: &str| get(w.live, k);
-    let naps = crate::lane::naps(get(ask, "naps"))?;
     let store = w.store.map_or(&Value::Null, |b| &b.json);
     let status: HashMap<&str, &str> = if let Value::Object(o) = get(store, "status") { o.iter().filter_map(|(k, v)| Some((k.as_str(), text(v)?))).collect() } else { HashMap::new() };
     let given = get(ask, "row");
     let (mut state, mut wait, mut items, mut described) = ("idle", Value::Null, Value::Array(vec![]), Value::Array(vec![]));
     if live {
-        let open = working(&w.shown.turns, &naps);
+        let open = working(&w.shown.turns, naps);
         let tasks = w.live_tasks()?;
         let placed = w.placed(&tasks)?;
         let runs = w.running(&tasks, &placed)?;

@@ -51,7 +51,7 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::io::{BufRead, Write};
 use std::path::{Path, PathBuf};
-use std::rc::Rc;
+use std::rc::{Rc, Weak};
 use std::time::Instant;
 
 /// Sessions past this many bytes in all are not held: the one asked longest ago is dropped, and parsed again when it comes back.
@@ -72,6 +72,8 @@ type At = (Stamp, Option<Num>);
 struct Session {
     tasks: Tasks,
     launches: Launches,
+    /// The timeline lane made last, and what it was made of.
+    lane: Option<LaneKept>,
     typed: typed::Typed,
     store: Store,
     live: Live,
@@ -82,6 +84,18 @@ struct Session {
     /// The tree the kernel has the rows of.
     given: Option<light::Given>,
     used: u64,
+}
+
+/// A lane stands while all it is made of does: the tree and the live messages over it, the cards, the captions, the archive, and how it
+/// was asked for. It keeps none of them in memory: a weak one holds the place alone, so that no other comes to stand there.
+struct LaneKept {
+    tree: Weak<Tree>,
+    store: Weak<Value>,
+    captions: Weak<Value>,
+    archive: Stamp,
+    /// The live messages, whether it lives, where a fork begins and how often the host had slept, as text.
+    asked: String,
+    made: Rc<lane::Made>,
 }
 
 struct Mail {
@@ -494,6 +508,11 @@ fn shown(tree: &Tree, over: &Value) -> Result<Tree, String> {
 
 struct Answer {
     part: Option<String>,
+    /// A timeline lane for a page of them, and a row; the row is written down when it goes as a part of its own.
+    lane: Option<Rc<lane::Made>>,
+    row: Option<Value>,
+    /// How many of the lanes are as they were made before.
+    stood: usize,
     /// For a part that is served: what the kernel reads of it (`reads`, `peers`, `faults`), so that it need not decode the rest.
     head: Value,
     /// What the kernel keeps beside a part: the jump targets new to it, the agents' files read, and whether the API refused the login.
@@ -513,7 +532,7 @@ struct Answer {
 
 impl Answer {
     fn none() -> Answer {
-        Answer { part: None, head: Value::Null, anchors: Value::Null, looked: Value::Null, refused_login: false, light: None, tree: "none", inputs: "none", helpers: vec![], entry: "none", why: String::new(), ms: [0.0; 2] }
+        Answer { part: None, lane: None, row: None, stood: 0, head: Value::Null, anchors: Value::Null, looked: Value::Null, refused_login: false, light: None, tree: "none", inputs: "none", helpers: vec![], entry: "none", why: String::new(), ms: [0.0; 2] }
     }
 
     fn refused(why: String) -> Answer {
@@ -549,7 +568,7 @@ fn answer(msg: &Value, sessions: &mut HashMap<String, Session>, mail: &mut Mail,
     if let Err(e) = mail.bring(text(get(msg, "postal")).unwrap_or("")) {
         return refuse(a, format!("the postal log: {e}"));
     }
-    let own = sessions.entry(sid.clone()).or_insert_with(|| Session { tasks: Tasks::default(), launches: Launches::default(), typed: Default::default(), store: Store::thrifty(8 << 20, KEEP_TAIL), live: Live::slim(), states: None, digest: None, given: None, used: 0 });
+    let own = sessions.entry(sid.clone()).or_insert_with(|| Session { lane: None, tasks: Tasks::default(), launches: Launches::default(), typed: Default::default(), store: Store::thrifty(8 << 20, KEEP_TAIL), live: Live::slim(), states: None, digest: None, given: None, used: 0 });
     own.used = tick;
     if *get(msg, "tree") == Value::Bool(true) && own.live.leaf().is_some_and(|l| l != leaf) {
         return refuse(a, "another transcript than the one held for this session".into()); // it would drop the one its parts are made of
@@ -674,14 +693,18 @@ fn answer(msg: &Value, sessions: &mut HashMap<String, Session>, mail: &mut Mail,
         };
     }
     if *get(msg, "lane") != Value::Null {
-        let made = lane_text(msg, &sid, own, &tree, seen, cache);
+        let made = lane_of(msg, &sid, own, &tree, seen, cache);
         a.ms[1] = t1.elapsed().as_secs_f64() * 1e3;
         return match made {
-            Ok(Some(text)) => {
+            Ok(Drawn::Kept(lane, stood)) => {
+                (a.lane, a.stood, a.entry) = (Some(lane), stood as usize, "given");
+                a
+            }
+            Ok(Drawn::Whole(text)) => {
                 (a.part, a.entry) = (Some(text), "given");
                 a
             }
-            Ok(None) => {
+            Ok(Drawn::Raced) => {
                 a.entry = "raced";
                 a
             }
@@ -703,6 +726,10 @@ fn answer(msg: &Value, sessions: &mut HashMap<String, Session>, mail: &mut Mail,
             a.entry = "raced";
             return a;
         }
+        let (naps, known) = match cache.slept(state, get(get(msg, "row"), "naps")) {
+            Ok(x) => x,
+            Err(e) => return refuse(a, e),
+        };
         let typed = own.typed.follow(&tree);
         let world = World {
             sid: &sid,
@@ -723,11 +750,11 @@ fn answer(msg: &Value, sessions: &mut HashMap<String, Session>, mail: &mut Mail,
             states_path: text(get(msg, "states")).unwrap_or(""),
             goal_path: String::new(),
         };
-        let made = row::row(&world, get(msg, "row"));
+        let made = row::row(&world, get(msg, "row"), &naps[..known]);
         a.ms[1] = t1.elapsed().as_secs_f64() * 1e3;
         return match made {
             Ok(v) => {
-                (a.part, a.entry) = (Some(dumps(&v)), "given");
+                (a.row, a.entry) = (Some(v), "given");
                 a
             }
             Err(e) => refuse(a, e),
@@ -923,22 +950,45 @@ fn finished(ask: &Value, sid: &str, made: &Value, own: &mut typed::Typed, tree: 
     }, rows).map(Value::Array)
 }
 
-/// The segment part of a session's timeline lane, for `"lane": {"live", "branch", "naps", "state"}`; None when a file it is read from moved
+/// A lane as asked for: whole, as text, or as a page keeps it, and whether it is the one made last. Raced: a file it is read from moved
 /// since the kernel read it.
-fn lane_text(msg: &Value, sid: &str, own: &mut Session, tree: &Rc<Tree>, seen: &Tree, cache: &mut Files) -> Result<Option<String>, String> {
+enum Drawn {
+    Raced,
+    Whole(String),
+    Kept(Rc<lane::Made>, bool),
+}
+
+fn is<T>(kept: &Weak<T>, now: &Rc<T>) -> bool {
+    std::ptr::eq(kept.as_ptr(), Rc::as_ptr(now))
+}
+
+/// The segment part of a session's timeline lane, for `"lane": {"live", "branch", "naps", "state"}`; with `"paged"` for a page.
+fn lane_of(msg: &Value, sid: &str, own: &mut Session, tree: &Rc<Tree>, seen: &Tree, cache: &mut Files) -> Result<Drawn, String> {
     let (ask, o) = (get(msg, "lane"), get(msg, "own"));
     let files = Own::of(o);
     let (store, captions) = (files.store(cache, sid)?, files.captions(cache, sid)?);
     let state = Path::new(text(get(ask, "state")).unwrap_or(""));
-    let mut on = vec![files.captions_file(sid), state.join("archive").join(format!("{sid}.json"))];
+    let archive = state.join("archive").join(format!("{sid}.json"));
+    let stood = stamp(&archive); // before it is read
+    let mut on = vec![files.captions_file(sid), archive];
     on.extend(files.store_files(sid));
     if num(get(o, "since")).is_some_and(|t| moved(&on, t.as_f64())) {
-        return Ok(None);
+        return Ok(Drawn::Raced);
+    }
+    let paged = truthy(get(msg, "paged"));
+    let asked = dumps(&Value::Array(["shown"].iter().map(|k| get(msg, k)).chain(["live", "branch", "naps"].iter().map(|k| get(ask, k))).cloned().collect()));
+    if let Some(k) = own.lane.as_ref().filter(|_| paged)
+        && is(&k.tree, tree) && is(&k.store, &store.json) && is(&k.captions, &captions.json) && k.archive == stood && k.asked == asked
+    {
+        return Ok(Drawn::Kept(k.made.clone(), true));
+    }
+    if paged {
+        own.lane = None; // before the next is made, which then takes its room
     }
     own.typed.follow(tree)?;
     let typed = if std::ptr::eq(&**tree, seen) { own.typed.now()? } else { own.typed.bring(seen)? };
-    let naps = lane::naps(get(ask, "naps"))?;
-    lane::lane(&lane::Ask {
+    let (naps, known) = cache.slept(state, get(ask, "naps"))?;
+    let all = lane::lane(&lane::Ask {
         sid,
         turns: typed.turns.as_deref().unwrap_or_default(),
         store: &store.json,
@@ -946,9 +996,15 @@ fn lane_text(msg: &Value, sid: &str, own: &mut Session, tree: &Rc<Tree>, seen: &
         captions: &captions.json,
         live: *get(ask, "live") == Value::Bool(true),
         branch: num(get(ask, "branch")),
-        naps: &naps,
+        naps: &naps[..known],
         state,
-    }).map(|v| Some(dumps(&v)))
+    })?;
+    if !paged {
+        return Ok(Drawn::Whole(dumps(&all)));
+    }
+    let made = Rc::new(lane::Made::of(&all)?);
+    own.lane = Some(LaneKept { tree: Rc::downgrade(tree), store: Rc::downgrade(&store.json), captions: Rc::downgrade(&captions.json), archive: stood, asked, made: made.clone() });
+    Ok(Drawn::Kept(made, false))
 }
 
 /// kernel._feed_sub_record: what was read of the subagents folder goes with the part, last among its reads.
@@ -1077,10 +1133,10 @@ fn main() {
                             x.used = used;
                         }
                         a
-                    }).map(|v| dumps(&v))
+                    })
                 }));
                 let a = match got {
-                    Ok(Ok(part)) => Answer { part: Some(part), entry: "given", ms: [0.0, t0.elapsed().as_secs_f64() * 1e3], ..Answer::none() },
+                    Ok(Ok((part, stood))) => Answer { part: Some(part), stood, entry: "given", ms: [0.0, t0.elapsed().as_secs_f64() * 1e3], ..Answer::none() },
                     Ok(Err(page::Not::Raced)) => Answer { entry: "raced", ..Answer::none() },
                     Ok(Err(page::Not::Refused(why))) => Answer::refused(why),
                     Err(_) => {
@@ -1093,7 +1149,7 @@ fn main() {
             Ok(msg) if *get(&msg, "timeline") != Value::Null => {
                 // the timeline's frame over the bars the kernel has just drawn
                 let t0 = Instant::now();
-                let got = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| frame::compose(&mut logs, get(&msg, "timeline")).map(|v| dumps(&v))));
+                let got = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| frame::Page::of(get(&msg, "timeline")).and_then(|p| frame::compose(&mut logs, get(&msg, "timeline"), &p))));
                 let a = match got {
                     Ok(Ok(part)) => Answer { part: Some(part), entry: "given", ms: [0.0, t0.elapsed().as_secs_f64() * 1e3], ..Answer::none() },
                     Ok(Err(why)) => Answer::refused(why),
@@ -1140,7 +1196,7 @@ fn main() {
             sessions.remove(&oldest);
         }
         let (id, mut a) = a;
-        let mut part = a.part.take();
+        let mut part = a.part.take().or_else(|| a.row.take().map(|r| dumps(&r)));
         let (light, rows) = a.light.take().unwrap_or((Value::Null, String::new()));
         let raw = a.head != Value::Null && part.is_some();
         let row = obj(vec![
@@ -1156,6 +1212,7 @@ fn main() {
             ("refusedLogin", Value::Bool(a.refused_login)),
             ("light", light),
             ("why", s(&a.why)),
+            ("stood", Value::Int(a.stood as i64)),
             ("ms", Value::Array(a.ms.iter().map(|m| Value::Float((m * 100.0).round() / 100.0)).collect())),
             ("held", Value::Int(held(&sessions) as i64)),
             ("holds", Value::Array(sessions.iter().filter(|(_, x)| x.live.leaf().is_some()).map(|(k, _)| s(k)).collect())), // with a parse that stands

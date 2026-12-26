@@ -20,6 +20,13 @@ ROUNDS = int(os.environ.get("ROMP_FUZZ_ROUNDS", "60"))
 FAR = "9f8e7d6c-1111-4222-8333-444455556666"
 
 
+def slept(*naps):
+    """The host's sleeps, in the kernel's memory and in its log."""
+    km._downtime.clear(); (jd.STATE / "kernel-downtime.jsonl").write_text("")
+    for x in naps:
+        km._record_suspend(x)
+
+
 @unittest.skipUnless(REAL.exists(), "scripts/build-rust-ext.sh was not run")
 class Rows(ts.MessagesNotYetOnDisk):
     locals().update({name: None for name in dir(ts.MessagesNotYetOnDisk) if name.startswith("test_")})     # the parent's own run in its file
@@ -32,7 +39,7 @@ class Rows(ts.MessagesNotYetOnDisk):
             q.start(); self.addCleanup(q.stop)
         for p in ("states", "comments", "episodes", "timeline"):
             (jd.STATE / p).mkdir(exist_ok=True)
-        self.addCleanup(km._downtime.clear); self.addCleanup(km._compact_clicked.clear)
+        self.addCleanup(slept); self.addCleanup(km._compact_clicked.clear)
 
     def rest(self):
         self.assertTrue(until(lambda: self.sh.q.empty() and not self.sh.busy, 30), self.sh.report())
@@ -80,7 +87,7 @@ class Rows(ts.MessagesNotYetOnDisk):
             f.write(json.dumps({"uuid": "more%d" % ago, "parentUuid": last, "timestamp": km.iso(NOW - ago), **rec}) + "\n")
 
     def round(self, r):
-        km._downtime[:] = [(NOW - r.choice((5, 300)), NOW - 1)] if r.random() < 0.15 else []
+        slept(*([(NOW - r.choice((5, 300)), NOW - 1)] if r.random() < 0.15 else []))
         (jd.STATE / "timeline" / "messages.jsonl").write_text("".join(json.dumps({"ev": "sent", "id": "q%d" % i, "from_id": a, "to_id": b, "t": NOW - r.randrange(200), "kind": r.choice(("question", "coordinate", "delegate"))}) + "\n"
                                                                      for i in range(r.choice((0, 3, 25))) for a, b in [r.sample([fm.WEB, fm.API, FAR], 2)]))
         for sid in fm.SIDS:

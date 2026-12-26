@@ -494,7 +494,7 @@ class Shadow:
             want = json.dumps([bars, [[k, v] for k, v in ends.items()], last_t, compactions, list(cap_marks), [list(m) for m in other], prompts], default=str)
             n = next(self.ids)
             msg.update(id=n, want=None, ask=True, own=self.files(since),
-                       lane={"live": bool(live), "branch": branch, "naps": [list(x) for x in km._downtime], "state": str(jd.STATE)})
+                       lane={"live": bool(live), "branch": branch, "naps": len(km._downtime), "state": str(jd.STATE)})
             self.q.put_nowait((n, sid, None, json.dumps(msg, default=_plain), _Made("lane", want)))
         except queue.Full:
             self.n["lane dropped"] += 1
@@ -566,7 +566,7 @@ class Shadow:
         return dict(msg, want=None, ask=True, own=self.files(note["since"]),
                     mem={"clicked": note["interrupt"], "state": str(jd.STATE), "launched": self.launched(sid, tm), "watches": [dict(w) for w in list(km._watches) if str(w.get("sid")) == sid],
                          "prWatches": [dict(w) for w in list(km._pr_watches) if str(w.get("sid")) == sid]},
-                    row={"now": now, "cmap": cmap, "naps": [list(x) for x in km._downtime], "live": tm, "lastT": last_t, "clicked": note["clicked"], "word": note["word"],
+                    row={"now": now, "cmap": cmap, "naps": len(km._downtime), "live": tm, "lastT": last_t, "clicked": note["clicked"], "word": note["word"],
                          "clearing": note["clearing"], "identities": {p: km._peer_identity(p) for p in {*full[4], *handed}}, "keys": list(row),
                          "row": {k: v for k, v in row.items() if k in ROW_GIVEN}})
 
@@ -881,6 +881,8 @@ class Shadow:
                 why = differ(json.loads(want), json.loads(a["part"]), kind) or kind + ": the text alone"
         self.n["%s %s" % (kind, verdict)] += 1
         self.made_ms[kind] += (a.get("ms") or [0, 0])[1]
+        if a.get("stood"):
+            self.n[kind + " lanes stood"] += a["stood"]     # as made before: nothing they are made of moved
         whose, _, rest = why.partition(": ")
         if kind == "page" and verdict == "refused" and whose in self.holds:
             sid, why = whose, rest

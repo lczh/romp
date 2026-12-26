@@ -12,6 +12,7 @@ use romp_views::{layer1, layer2, pyre};
 use std::cmp::Ordering;
 use std::collections::HashMap;
 use std::path::Path;
+use std::rc::Rc;
 
 pub struct Ask<'a> {
     pub sid: &'a str,
@@ -26,6 +27,21 @@ pub struct Ask<'a> {
     /// The host's sleeps.
     pub naps: &'a [(Num, Num)],
     pub state: &'a Path,
+}
+
+/// A lane as a page keeps it: a tenth of what it is as decoded.
+pub struct Made {
+    pub last_t: Value,
+    pub compactions: Value,
+    pub lane: Rc<crate::frame::Lane>,
+}
+
+impl Made {
+    /// Of `[bars, ends, last_t, compactions, captions, others, prompts]`.
+    pub fn of(all: &Value) -> Result<Made, String> {
+        let [bars, _ends, last_t, compactions, captions, others, prompts] = list(all) else { return Err("a lane of another shape".into()) };
+        Ok(Made { last_t: last_t.clone(), compactions: compactions.clone(), lane: Rc::new(crate::frame::Lane::of(bars, prompts)?.marked(captions, others)?) })
+    }
 }
 
 fn n(v: Num) -> Value {
@@ -387,13 +403,5 @@ pub fn lane(a: &Ask) -> Result<Value, String> {
     let ended = ended.into_iter().map(|(t, e)| Value::Array(vec![n(t), n(e)])).collect();
     Ok(Value::Array(vec![Value::Array(bars), Value::Array(ended), last.map_or(Value::Null, n), Value::Array(compactions), Value::Array(caps),
                          Value::Array(others), Value::Object(prompts)]))
-}
-
-/// The naps as sent: `[[start, end]…]`.
-pub fn naps(v: &Value) -> Result<Vec<(Num, Num)>, String> {
-    list(v).iter().map(|p| match list(p) {
-        [a, b] => num(a).zip(num(b)).ok_or("a nap's time is no number".into()),
-        _ => Err("a nap is not a pair".into()),
-    }).collect()
 }
 
