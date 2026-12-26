@@ -3499,6 +3499,32 @@ def read_reg(state_dir: Path, sid: str) -> dict | None:
         return None
 
 
+_LAUNCH_ERRORS: dict = {}       # registration file -> (its key, its launchError or None), see _launch_error_of
+
+
+def _launch_error_of(state_dir: Path, sid: str) -> dict | None:
+    """The registration's `launchError` when it says something. Asked 16 times a push, each a read and a decode of the whole file
+    (2026-12-25), so the answer is kept for as long as the file is the same one (time, size, inode, change time: write_reg replaces
+    it). A file that cannot be read or is no record is asked again next time."""
+    p = _reg_path(state_dir, sid)
+    try:
+        st = p.stat()
+    except OSError:
+        return None
+    key, held = (st.st_mtime_ns, st.st_size, st.st_ino, st.st_ctime_ns), _LAUNCH_ERRORS.get(str(p))
+    if held is not None and held[0] == key:
+        return held[1]
+    reg = read_reg(state_dir, sid)
+    if not isinstance(reg, dict):
+        return None
+    rec = reg.get("launchError")
+    rec = rec if isinstance(rec, dict) and rec.get("text") else None
+    if len(_LAUNCH_ERRORS) >= 1024:
+        _LAUNCH_ERRORS.clear()
+    _LAUNCH_ERRORS[str(p)] = (key, rec)
+    return rec
+
+
 def _reg_absent_for_write(path) -> bool:
     """Whether a reg WRITER may build a fresh {sid} record at `path`: only when the stat says ENOENT, a genuinely absent
     file. Every other stat error (EACCES on sdk/, ELOOP on a symlink-loop path, ENOTDIR, EIO) is a reg that exists or a
@@ -25011,11 +25037,8 @@ class SdkBackend:
         read at request time (unavailable_text), so a venv rebuilt while the kernel runs says restart."""
         if self._sdk_missing:
             return {"text": self.unavailable_text(), "at": 0, "limit": False, "dep": True}
-        try:
-            rec = (read_reg(self.state_dir, str(sid)) or {}).get("launchError")
-        except Exception:
-            return None
-        return rec if isinstance(rec, dict) and rec.get("text") else None
+        rec = _launch_error_of(self.state_dir, str(sid))
+        return dict(rec) if rec else None
 
     def _on_session_gone(self, sess: SdkSession):
         with self._lock:

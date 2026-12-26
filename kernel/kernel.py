@@ -14402,9 +14402,17 @@ def _tick_job_done(job, s, st):
     if st is None:
         return                                # no key could be taken (an unproved ledger): nothing is recorded (T401 (3) round two)
     _jobs_gate_key(s.get("sid"), True)        # (the jobs pass's gate: the evaluation is on record)
-    key = (job, str(s.get("sid") or ""))
+    _tick_seen_keep((job, str(s.get("sid") or "")), st)
+
+
+def _tick_seen_keep(key, value):
+    """The memo's entry, and the file due for a write, when the value is another one than it holds. A session that waits on an agent
+    is looked at on every pass and said the same each time, and the file was written again on nearly every pass (1,774 of 1,799,
+    2026-12-25), each write moving the state directory's stamp under those who watch it."""
     with _TICK_SEEN_LOCK:
-        _TICK_SEEN[key] = st
+        if key in _TICK_SEEN and tuple(_TICK_SEEN[key]) == tuple(value):
+            return
+        _TICK_SEEN[key] = value
         _TICK_SEEN_DIRTY[0] = True
         if len(_TICK_SEEN) > 4096:            # bounded by jobs × sessions; never unbounded
             _TICK_SEEN.clear()
@@ -14597,12 +14605,7 @@ def _nudge_look_done(s, st, notes, verdict):
     _jobs_gate_flip(flip)                             #  due (None, or a flip already passed: the memo refuses to serve, as it does a
     if verdict == "closer-unsettled" and not getattr(jd, "CLOSER_ON", True):
         _jobs_gate_owe("closer")                      #  verdict recorded under the closer toggle read with it off)
-    key = ("auto-nudge", str(s.get("sid") or ""))
-    with _TICK_SEEN_LOCK:
-        _TICK_SEEN[key] = tuple(st) + (flip, verdict if isinstance(verdict, str) else None)
-        _TICK_SEEN_DIRTY[0] = True
-        if len(_TICK_SEEN) > 4096:
-            _TICK_SEEN.clear()
+    _tick_seen_keep(("auto-nudge", str(s.get("sid") or "")), tuple(st) + (flip, verdict if isinstance(verdict, str) else None))
 
 
 _load_tick_seen()               # the previous kernel's last evaluations, if it left them
@@ -45630,6 +45633,15 @@ def _compacting_optimistic(sid, session, now):
     return True
 
 
+def _compacting_word(sid):
+    """The session's own backend's word on whether it is compacting: True, False, or None where it has none."""
+    try:
+        be = Sessions.backend_for(sid)
+        return be.compacting(sid) if be is not None else None
+    except Exception:
+        return None
+
+
 def _compacting(sid, st, session, now, since):
     """Whether the session is REALLY compacting — corroborating the live row's compacting state / the
     optimistic flag against the EVENT MODEL. The rule comes from the tmux backend's hook (removed 2026-09-11),
@@ -45643,11 +45655,7 @@ def _compacting(sid, st, session, now, since):
     # /compact-delivery → boundary/settle events) is the ground truth — no optimistic 180s cap that stranded
     # parked ops when /compact found nothing to compact. None → this backend has no such signal → the
     # row-state + optimistic corroboration below, unchanged.
-    try:
-        be = Sessions.backend_for(sid)
-        bc = be.compacting(sid) if be is not None else None
-    except Exception:
-        bc = None
+    bc = _compacting_word(sid)
     if bc is not None:
         return bc
     if not (st == "compacting" or _compacting_optimistic(sid, session, now)):
@@ -45812,6 +45820,9 @@ def _compacting_now(sid, tm=None, path=_PATH_UNRESOLVED):
     threads). A caller holding a listing-wide sid→path map passes the row's path; None means "no
     transcript", exactly _path_of's miss."""
     sid = str(sid)
+    bc = _compacting_word(sid)                # it settles the matter wherever there is one (_compacting), and the path and the
+    if bc is not None:                        # parse behind the other answer were looked up all the same, some twelve times a
+        return bc                             # push and a pass (2026-12-25)
     if tm is None:
         tm = _live_map().get(sid)
     if path is _PATH_UNRESOLVED:
