@@ -27,6 +27,7 @@ mod helpers;
 mod inputs;
 mod lane;
 mod light;
+mod page;
 mod row;
 mod typed;
 mod units;
@@ -1055,6 +1056,23 @@ fn main() {
                     Err(why) => Answer::refused(why),
                 };
                 (id, a)
+            }
+            Ok(msg) if *get(&msg, "page") != Value::Null => {
+                // the whole timeline page from what only the kernel knows: every session's bars and row are made here
+                let t0 = Instant::now();
+                let got = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    page::page(get(&msg, "page"), &mut logs, &mut |m| answer(m, &mut sessions, &mut mail, &mut files, &mut shared, tick as u64)).map(|v| dumps(&v))
+                }));
+                let a = match got {
+                    Ok(Ok(part)) => Answer { part: Some(part), entry: "given", ms: [0.0, t0.elapsed().as_secs_f64() * 1e3], ..Answer::none() },
+                    Ok(Err(page::Not::Raced)) => Answer { entry: "raced", ..Answer::none() },
+                    Ok(Err(page::Not::Refused(why))) => Answer::refused(why),
+                    Err(_) => {
+                        (sessions, logs) = (HashMap::new(), frame::Logs::default());
+                        Answer::refused("a panic".into())
+                    }
+                };
+                (get(&msg, "id").clone(), a)
             }
             Ok(msg) if *get(&msg, "timeline") != Value::Null => {
                 // the timeline's frame over the bars the kernel has just drawn

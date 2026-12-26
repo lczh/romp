@@ -64284,15 +64284,20 @@ def build_timeline(now, live_map=None, with_bars=True, live_only=False):
         for _k in _kids:
             if _k["sid"] in id2name and _k.get("t"):
                 branch_of[_k["sid"]] = {"fromId": _psid, "t": _k["t"], "cut": _k.get("cut") or ""}
-    _rs = _rust_shadow() if with_bars else None      # the other side makes a row, and the whole frame, now and then (compared, never sent)
-    _noted = {"note": {}} if _rs is not None and not live_only and _rs.timeline_begin() else {}    # the frame first: a row asked about keeps it busy
-    _rs_due = _rs.row_due([s["sid"] for s in alive if live_map.get(s["sid"]) is not None]) if _rs is not None else None
+    # The other side makes this page too, now and then: whole, from what only this process knows; where it cannot, the frame over these bars;
+    # else a session's row. Compared, never sent. The larger first: a smaller one asked about keeps it busy.
+    _rs = _rust_shadow() if with_bars else None
+    _rs_live = [s["sid"] for s in alive if live_map.get(s["sid"]) is not None]
+    _rs_page = _rs.page_begin(_rs_live) if _rs is not None and not live_only else None
+    _noted = {"note": {}} if _rs_page is not None or _rs is not None and not live_only and _rs.timeline_begin() else {}
+    _rs_due = _rs.row_due(_rs_live) if _rs is not None and _rs_page is None else None
     for s in alive:
         sid, name = s["sid"], s["name"]
         lane_t0 = time.time()                        # before the lane's first read (its goals): what changes after may be another version
         tm = live_map.get(sid)
         live = tm is not None
-        _rs_row = _rs.row_begin(sid) if sid == _rs_due else None
+        _rs_row = _rs.row_begin(sid) if sid == _rs_due or _rs_page is not None else None
+        _rs_marks = len(semantic)
         hexcol = (tm and tm["color"]) or (_name_color(sid) or {}).get("bg", "#888888")
         goals, gfault = jd.load_goals_shared_or_fault(sid)   # read-only view (seams + judging marks); a FAULT (row
         if gfault is not None:                       # filed) → None: this lane renders without goal-derived data
@@ -64520,7 +64525,9 @@ def build_timeline(now, live_map=None, with_bars=True, live_only=False):
             "postalServiceOff": _postal_isolated(sid),  # lane mailbox → isolate from the Romp Postal Service (bin/romp-postal-service); EFFECTIVE, a thread's default included (T356)
             "notify": _notify_session_effective(sid),   # lane bell, EFFECTIVE (override, else the master default) → OS notification when this session's work blocks on you / completes (the user 2026-07-28)
             "notifyRaw": _session_flag_raw(sid, "notify")})   # the override alone, for a timeline on another kernel (bell-follow.ts)
-        if _rs_row is not None and session is not None:
+        if _rs_page is not None:
+            _rs.page_lane(_rs_page, _rs_row, sid, s["path"], session, tm, now, cmap, _bft, lane_t0, sessions[-1], bars, semantic[_rs_marks:], full_prompts)
+        elif _rs_row is not None and session is not None:
             _rs.row(_rs_row, sid, s["path"], session, tm, now, cmap, last_t, sessions[-1])
     if with_bars and not live_only:
         # the live-lane memo releases the lanes that left the timeline here: a full build's lane set (live sessions
@@ -64570,7 +64577,9 @@ def build_timeline(now, live_map=None, with_bars=True, live_only=False):
             "messages": messages, "judging": judging,
             "cmapGrad": cmap_grad,
             "activeChat": None, "focus": None, "hover": None, "usage": _usage_for_client()}
-    if with_bars and _noted:
+    if with_bars and _noted and _rs_page is not None:
+        _rs.page(_rs_page, frame, now - TL_HORIZON, cmap, _noted["note"])
+    elif with_bars and _noted:
         _rs.timeline(frame, now - TL_HORIZON, cmap, [(sid, name, live_map.get(sid) is not None) for sid, name in id2name.items()],
                      _noted["note"], semantic, full_prompts)
     return frame

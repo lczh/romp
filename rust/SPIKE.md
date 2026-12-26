@@ -4578,3 +4578,13 @@ The converted atom was 1,032 bytes before any text: seven fields few have, each 
 
 **The review** found the rows' logic exact (7,600 random rows, dead lanes among them) and the comparing poor: at the pace it ships with, the first lane was asked about each time, and a dead one there ended it; the tests ran at another pace. The living sessions take turns now. A store that is refused refuses the row, where it had passed for a store with no cards. A click or a compaction that comes while the row is made is `raced`. And one fault was the feed's too, in the parts that are served: a command whose launch has left the transcript, as after a /clear, stays on its card in Python, which remembers where it last saw it (`_task_seg_cache`), and was waited for in Rust. That memory goes along with the question now.
 
+## M2.19: the timeline's page (2026-12-26)
+
+**The question.** The bars (M2.7), the frame (M2.15) and the rows (M2.18) were each made from what Python had just made of the rest. A page server is sent none of that. Can `romp-read` make the page from what only the kernel knows?
+
+**How.** `rust/crates/romp-read/src/page.rs`. The kernel says of each living session which parse it stands on, the messages not yet on disk, the live row, the clicks and the names of peers; of an ended one, whose parse it lets go, the lane as it keeps it. The page asks the reader's own questions, lane, row and frame, one after the other.
+
+**What it showed.** A replayed night: 21 of 21 pages of 1.15 MB the kernel's to the byte, 12 ms to note the eleven sessions there and 36 ms to make the page anew here (Python, which keeps what has not changed, takes 9). Random sessions with ended ones among them, letters in their transcripts and both logs growing: 100 pages a run, all the same; six mistakes planted in what joins the parts, all found.
+
+**What is left before a page is sent.** What has not changed has to be kept here too, so that a page costs what changed. The hand-over has to say only what moved. And the connection.
+

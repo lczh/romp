@@ -3742,6 +3742,11 @@ The snapshot's fields, all plain numbers (`ms` is milliseconds of wall time):
   what it waits for, its colors and stretches), one a second at most, the
   sessions in turn (`rowMs`); `raced` is one a click or a compaction came to
   while it was made.
+  `page` counts the same for the timeline's whole page made there from what
+  only the kernel knows (each session's tree by reference, its live row, the
+  clicks), every ten seconds at most, a hundred with `serve`, in place of
+  `timeline` and `row` in that build (`pageMs`): `skipped` where a lane could
+  not be asked about, `raced` where a file or a click moved meanwhile.
   `lane` counts the same for the timeline: the bars, compactions and judges'
   marks of a living session's lane, compared when the kernel derives them, one
   a second at most, and never served (`laneMs` is the time spent on them).
