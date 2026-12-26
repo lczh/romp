@@ -27,3 +27,4 @@ pub mod pystr_tables;
 pub mod sha1;
 pub mod snapshot;
 pub mod tree;
+pub mod wire;
