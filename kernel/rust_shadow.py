@@ -34,6 +34,7 @@ LANE_S = 1.0
 BOARD_S = 10.0              # between two whole feed frames compared, and two whole timeline frames
 UNITS_S = 1.0
 ROWS_S, ROWS_MOST, ROWS_BYTES = 1.0, 400, 2 << 20
+FRAME_CHARS = 4 << 20       # a timeline whose prompts are longer is not written down: it would hold the building thread
 WHILE_SERVING = 10          # so many times rarer are lanes and rows compared while parts are served, by the same process
 # what the kernel adds to a chat row from the disk or from its backend: no part of what the other side makes
 ROW_EXTRAS = frozenset(("spacePaths", "pathLinks", "pathPreview", "pathPreviewWhy", "pathPins", "taskOutputs", "pending", "qid", "qids"))
@@ -536,10 +537,18 @@ class Shadow:
     def timeline(self, frame, t0, cmap, lanes, note, marks, prompts):
         """The timeline's frame as Python made it, over the very bars it drew. `note`: how far it had read the postal and the usage log,
         which the other side reads itself, up to there; the rest it read goes along. Compared, never sent to a page."""
+        if not self.on:
+            return                                          # turned off since timeline_begin: nobody reads the queue
         if not {"mail", "usage", "clock"} <= note.keys():
-            self.n["timeline skipped"] += 1                 # a stage raised, or a log moved under it: nothing to hold it against
+            self.n["timeline skipped"] += 1                 # a log moved under it: nothing to hold it against
             return
         try:
+            # a prompt is read for the bars that began with a message or after it, and none is older than the horizon
+            near = (b["id"] for bars in frame["turns"].values() for b in bars if b["start"] >= t0 - 5)
+            prompts = {i: prompts[i] for i in near if i in prompts}
+            if sum(map(len, prompts.values())) > FRAME_CHARS:
+                self.n["timeline long"] += 1
+                return
             made = ("now", "turns", "messages", "judging", "cmapGrad")
             ask = {**note, "now": frame["now"], "t0": t0, "cmap": cmap, "lanes": lanes, "marks": marks, "prompts": prompts, "turns": frame["turns"],
                    "keys": list(frame), "frame": {k: v for k, v in frame.items() if k not in made}}

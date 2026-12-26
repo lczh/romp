@@ -34,6 +34,8 @@ struct Mail {
     of: HashMap<String, usize>,
     read: HashMap<String, (Value, Value)>,
     ended: HashSet<String>,
+    /// When the last row was sent that is not as romp writes one: no frame that could hold it is made.
+    odd: Option<Num>,
 }
 
 struct Sent {
@@ -48,7 +50,8 @@ struct Sent {
     origin: Value,
 }
 
-/// The rows of judge-usage.jsonl that ended at or after `floor`, in the log's order.
+/// The rows of judge-usage.jsonl that ended at or after `floor`, in the log's order. (Python lets go of rows a month older than the
+/// log's last; none of those is in a horizon of two days.)
 #[derive(Default)]
 struct Usage {
     at: (u64, usize),
@@ -63,7 +66,24 @@ struct Run {
     end: Num,
     sent: Value,
     recv: Value,
+    /// `ms`, `in` and `out`, or why the row is not one romp writes.
     counts: Result<[i64; 3], String>,
+}
+
+/// A record of a log the kernel has read. One that is there and cannot be decoded (a lone surrogate) is a refusal, not a row less.
+fn row(e: &romp_transcript::store::Entry, i: usize) -> Result<Value, String> {
+    let raw = e.text(i).map_err(|e| format!("a log's line: {e}"))?;
+    romp_transcript::decode(raw.trim_ascii()).map_err(|e| format!("a log's line: {}", e.reason()))
+}
+
+/// A time as romp writes one, or none.
+fn time(v: &Value) -> Result<Option<Num>, String> {
+    match v {
+        Value::Bool(_) | Value::BigInt(_) => Err("a time of another type".into()),
+        Value::Float(f) if !f.is_finite() || f.abs() > 9e15 => Err("a time past reading".into()),
+        Value::Int(i) if i.unsigned_abs() > 9_000_000_000_000_000 => Err("a time past reading".into()),
+        v => Ok(num(v)),
+    }
 }
 
 fn first(v: &str, n: usize) -> &str {
@@ -114,7 +134,7 @@ impl Mail {
         let id = match get(row, "id") {
             Value::Str(id) if !id.is_empty() => id.clone(),
             v if !truthy(v) => return Ok(()),
-            _ => return Err("a mail's id is no text".into()),
+            _ => return Err("an id that is no text".into()),
         };
         match text(get(row, "ev")) {
             Some("sent") => {
@@ -160,8 +180,10 @@ impl Mail {
             return Err("the postal log is shorter than the kernel read it".into());
         }
         for i in self.at.1..upto {
-            if let Some(row @ Value::Object(_)) = e.record(i) {
-                self.step(&row)?;
+            let row = row(e, i)?;
+            if matches!(row, Value::Object(_)) && self.step(&row).is_err() {
+                let t = num(get(&row, "t")).unwrap_or(Num::Float(f64::MAX));
+                self.odd = self.odd.filter(|o| t.py_lt(*o)).or(Some(t));
             }
             self.at.1 = i + 1;
         }
@@ -188,20 +210,29 @@ impl Usage {
         self.floor = Some(t0);
         self.runs.retain(|r| !r.end.py_lt(t0));
         while self.at.1 < e.records() && e.line(self.at.1).offset() < upto {
-            let row = e.record(self.at.1);
+            let row = row(e, self.at.1)?;
             self.at.1 += 1;
-            let Some(row @ Value::Object(_)) = row else { continue };
-            let (sent, recv) = (get(&row, "sent"), get(&row, "recv"));
-            let Some(start) = num(sent).or_else(|| num(get(&row, "t"))) else { continue };
-            let end = num(recv).unwrap_or(start);
+            let Some(sid) = text(get(&row, "fsid")) else { continue };
+            let (sent, recv, judge) = (get(&row, "sent"), get(&row, "recv"), get(&row, "judge"));
+            let times = || Ok::<_, String>((time(sent)?, time(recv)?, time(get(&row, "t"))?));
+            let (start, end, odd) = match times() {
+                Ok((sent, recv, t)) => {
+                    let Some(start) = sent.or(t) else { continue };
+                    (start, recv.unwrap_or(start), None)
+                }
+                Err(why) => (t0, Num::Float(f64::MAX), Some(why)), // in every horizon: a frame with its lane is refused
+            };
             if end.py_lt(t0) {
                 continue;
             }
-            let Some(sid) = text(get(&row, "fsid")) else { continue };
-            let count = |k: &str| crate::int(get(&row, k)).map_err(|_| format!("a run's {k} is no number"));
-            let counts = || Ok([count("ms")?, count("in")?, count("out")?]);
+            let odd = odd.or_else(|| (text(judge).is_none() && *judge != Value::Null).then(|| "a judge that is no text".to_string()));
+            let count = |k: &str| match get(&row, k) {
+                Value::Float(f) if f.abs() > 9e18 => Err(format!("a run's {k} past reading")),
+                v => crate::int(v).map_err(|_| format!("a run's {k} is no number")),
+            };
+            let counts = || odd.map_or_else(|| Ok([count("ms")?, count("in")?, count("out")?]), Err);
             self.runs.push(Run {
-                sid: sid.to_string(), judge: family(get(&row, "judge")), start, end, sent: sent.clone(), recv: recv.clone(), counts: counts(),
+                sid: sid.to_string(), judge: family(judge), start, end, sent: sent.clone(), recv: recv.clone(), counts: counts(),
             });
         }
         store.release(Path::new(path), KEEP);
@@ -222,6 +253,9 @@ fn arrows(mail: &Mail, ask: &Value, lanes: &Lanes, t0: Num) -> Result<Vec<(Num, 
         Value::Array(a) if a.len() == 3 => Some((&a[0], &a[1], &a[2])),
         _ => None,
     };
+    if mail.odd.is_some_and(|t| !t.py_lt(t0)) {
+        return Err("a mail's row of another shape".into());
+    }
     let mut out = Vec::new();
     for e in &mail.sent {
         let relay = text(&e.to).is_some_and(|t| t.starts_with("peer:"));

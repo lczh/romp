@@ -364,6 +364,7 @@ impl Store {
                     e.mtime_ns = (md.mtime(), md.mtime_nsec());
                     e.size = size;
                     e.inode = inode;
+                    e.file = file; // what was let go is read from the file that is there now, not from one renamed over
                     return Ok((e, if touched { ReadKind::Touched } else { ReadKind::Grown }));
                 }
                 kind = if guard_ok { ReadKind::Rewrite } else { ReadKind::Guard };

@@ -82,3 +82,24 @@ fn a_file_cut_short_or_rewritten_is_never_answered_from() {
     assert!(s.get(&p).unwrap().record(100).is_some());
     std::fs::remove_file(&p).unwrap();
 }
+
+/// A writer that prunes a log by renaming a new file over it: where that is read as the old one grown, a line let go is read from the
+/// file that is there now.
+#[test]
+fn a_line_let_go_is_read_from_the_file_renamed_over_it() {
+    let dir = std::env::temp_dir().join(format!("romp-renamed-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let (log, next) = (dir.join("log.jsonl"), dir.join("next"));
+    let body = |n: usize| (0..n).map(|i| format!("{{\"i\": {i}}}\n")).collect::<String>();
+    std::fs::write(&log, body(3)).unwrap();
+    let mut store = romp_transcript::Store::new();
+    store.read(&log);
+    std::fs::write(&next, body(2000)).unwrap();
+    std::fs::rename(&next, &log).unwrap();
+    assert_eq!(store.read(&log), romp_transcript::ReadKind::Grown);
+    store.release(&log, 0);
+    let e = store.get(&log).unwrap();
+    assert_eq!(e.records(), 2000);
+    assert!((0..2000).all(|i| e.record(i).is_some_and(|v| romp_json::dumps(&v) == format!("{{\"i\": {i}}}"))));
+    std::fs::remove_dir_all(&dir).unwrap();
+}

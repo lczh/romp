@@ -64116,7 +64116,8 @@ def _run_judging(t0, alive_sids, semantic, note=None):
         rows = _judge_usage_rows()
         pruned = _JUDGE_USAGE_CACHE.get("pruned", 0)
         if note is not None:
-            note["usage"], held = [str(jd.STATE / "judge-usage.jsonl"), max(0, _JUDGE_USAGE_CACHE["size"])], len(rows)
+            note["usage"] = [str(jd.STATE / "judge-usage.jsonl"), max(0, _JUDGE_USAGE_CACHE["size"])]
+            held = (len(rows), _JUDGE_USAGE_CACHE["size"], pruned)
     mb = _judging_band                                # ONE read of the slot: every check below is against one snapshot
     prev = mb[5] if mb is not None else {}
     skip = 0
@@ -64131,7 +64132,7 @@ def _run_judging(t0, alive_sids, semantic, note=None):
             _JUDGING_BAND_STATS["resets"] += 1
     scan = rows[skip:]                                # a snapshot (~8.7k references on a live band): the reader's left prune runs
     #                                                   on whichever thread reads the log and can shrink the list under this scan
-    if note is not None and skip + len(scan) != held:
+    if note is not None and (skip + len(scan), _JUDGE_USAGE_CACHE["size"], _JUDGE_USAGE_CACHE.get("pruned", 0)) != held:
         note.pop("usage")                             # another thread read on meanwhile: this build is not compared
     skip0, num, fam = skip, (int, float), _JUDGE_FAMILY
     cur, reused, minted = {}, 0, 0
@@ -64266,7 +64267,8 @@ def build_timeline(now, live_map=None, with_bars=True, live_only=False):
     id2name = {s["sid"]: s["name"] for s in alive}
     sessions, turns, semantic = [], {}, []   # `semantic`: artifact-derived marks (for gloss text); the band's marks are RUN spans, below
     full_prompts = {}                        # bar id -> the whole prompt, for _bind_message_execs; the wire carries the first line (T278b)
-    ctx_stops = cm.stops_for(_colormap())    # the GLOBAL colormap (the user 2026-06-26): color the per-lane context bar server-side
+    cmap = _colormap()                       # once: a map picked while the build runs is the next build's
+    ctx_stops = cm.stops_for(cmap)           # the GLOBAL colormap (the user 2026-06-26): color the per-lane context bar server-side
     # BRANCH LINEAGE on the timeline (the user 2026-08-14: a fork drawn like a git graph). branch_of
     # maps a forked lane to its durable forkedFrom — only while the PARENT's lane is in this build:
     # that presence is also the CLIP condition below (a fork's transcript carries the parent history
@@ -64543,7 +64545,7 @@ def build_timeline(now, live_map=None, with_bars=True, live_only=False):
                 _m.pop("fromOrig", None)
         except Exception as e:
             _bars_complain("*", "messages", e)
-            messages = []
+            messages, _noted = [], {}                    # nothing for the other side to be held against
         # The band's marks are the per-call RUN SPANS (g70): each judge call plotted at its real [sent, recv],
         # glossed by the nearest artifact mark — so a judge that ran shows up WHEN it ran (incl. distiller lag +
         # coordinating-courier classifications the artifact marks miss), not back-placed onto the work.
@@ -64551,7 +64553,7 @@ def build_timeline(now, live_map=None, with_bars=True, live_only=False):
             judging = _compact_judging(_run_judging(now - TL_HORIZON, set(id2name), semantic, **_noted))   # per lane, compact (T278c)
         except Exception as e:
             _bars_complain("*", "judging", e)
-            judging = {}
+            judging, _noted = {}, {}
     else:                                                # SKELETON: the heavy time-plotted detail rides the {type:"bars"} message
         messages, judging = [], {}
     # compaction-sweep gradient (widest→narrowest): the timeline's scan-bar has no client-side colormap, so
@@ -64565,7 +64567,7 @@ def build_timeline(now, live_map=None, with_bars=True, live_only=False):
             "cmapGrad": cmap_grad,
             "activeChat": None, "focus": None, "hover": None, "usage": _usage_for_client()}
     if with_bars and _noted:
-        _rs.timeline(frame, now - TL_HORIZON, _colormap(), [(sid, name, live_map.get(sid) is not None) for sid, name in id2name.items()],
+        _rs.timeline(frame, now - TL_HORIZON, cmap, [(sid, name, live_map.get(sid) is not None) for sid, name in id2name.items()],
                      _noted["note"], semantic, full_prompts)
     return frame
 
