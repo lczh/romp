@@ -213,14 +213,14 @@ impl World<'_> {
         self.store.map(|b| &*b.typed).ok_or("no store".into())
     }
 
-    fn live_tasks(&self) -> Result<Vec<Value>, String> {
+    pub fn live_tasks(&self) -> Result<Vec<Value>, String> {
         match background::live(self.sid, self.live, &self.state, self.entry(), &mut self.tasks.borrow_mut())? {
             Value::Array(a) => Ok(a),
             _ => Err("no list of tasks".into()),
         }
     }
 
-    fn placed(&self, tasks: &[Value]) -> Result<HashMap<String, String>, String> {
+    pub fn placed(&self, tasks: &[Value]) -> Result<HashMap<String, String>, String> {
         let ids: Vec<String> = tasks.iter().filter_map(|t| text(get(t, "tid"))).map(str::to_string).collect();
         if ids.is_empty() {
             return Ok(HashMap::new());
@@ -228,7 +228,7 @@ impl World<'_> {
         if self.store.is_none() {
             return Ok(HashMap::new());
         }
-        awaiting::placed_tops(self.typed.clone()?, self.typed_store()?, self.store(), &ids)
+        awaiting::placed_tops(self.typed.clone()?, self.typed_store()?, self.store(), &ids, get(self.mem, "launched"))
     }
 
     /// kernel._awaiting_task_descs, or the services beside them.
@@ -243,6 +243,18 @@ impl World<'_> {
         Ok(Value::Array(if awaited { yes } else { no }.into_iter().map(awaiting::described).collect()))
     }
 
+    /// kernel._awaiting_task_descs
+    pub fn awaited(&self) -> Answer {
+        self.split(true)
+    }
+
+    /// kernel._session_awaiting of a turn that is over, as far as what runs beside it and what a hook said go.
+    pub fn running(&self, tasks: &[Value], placed: &HashMap<String, String>) -> Answer {
+        awaiting::awaiting(&awaiting::Ask { leaf: Path::new(self.leaf), live: self.live, tasks, placed, states: self.states,
+                                            watches: list(self.mem("watches")?), pr_watches: list(self.mem("prWatches")?) },
+                           &mut self.launches.borrow_mut())
+    }
+
     /// kernel._session_awaiting for each way it was asked.
     fn session_awaiting(&self, handed: &Value) -> Answer {
         let Value::Object(asked) = handed else { return Err("asked in no way".into()) };
@@ -253,9 +265,7 @@ impl World<'_> {
                 "idle=true" => {
                     let tasks = self.live_tasks()?;
                     let placed = self.placed(&tasks)?;
-                    awaiting::awaiting(&awaiting::Ask { leaf: Path::new(self.leaf), live: self.live, tasks: &tasks, placed: &placed, states: self.states,
-                                                        watches: list(self.mem("watches")?), pr_watches: list(self.mem("prWatches")?) },
-                                       &mut self.launches.borrow_mut())?
+                    self.running(&tasks, &placed)?
                 }
                 _ => return Err(format!("asked with {how}")),
             };

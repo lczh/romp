@@ -86,6 +86,14 @@ pub struct Own<'a> {
     pub flags: &'a str,
 }
 
+impl<'a> Own<'a> {
+    /// Where the files are, as a question says.
+    pub fn of(o: &'a Value) -> Own<'a> {
+        let dir = |k: &str| text(get(o, k)).unwrap_or("");
+        Own { goals: dir("goals"), overrides: dir("overrides"), captions: dir("captions"), names: dir("names"), flags: dir("flags") }
+    }
+}
+
 fn bytes(p: &PathBuf) -> Result<Option<Vec<u8>>, String> {
     match std::fs::read(p) {
         Ok(b) => Ok(Some(b)),

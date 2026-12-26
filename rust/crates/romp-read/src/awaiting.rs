@@ -28,7 +28,10 @@ fn top_of(store: &Value, nid: &str) -> String {
 }
 
 /// kernel._bg_placed_tops: a launch's tool use, the segment that made it, the node the planner placed that on, its top.
-pub fn placed_tops(tree: &Tree, typed: &Store, store: &Value, tids: &[String]) -> Result<HashMap<String, String>, String> {
+///
+/// `last`: the segment the kernel saw a launch in last, by the call's id. One that has left the tree (a /clear, a branch rewound) stays
+/// on its card.
+pub fn placed_tops(tree: &Tree, typed: &Store, store: &Value, tids: &[String], last: &Value) -> Result<HashMap<String, String>, String> {
     let mut want: HashSet<&str> = tids.iter().map(String::as_str).filter(|t| !t.is_empty()).collect();
     let nodes = get(store, "nodes");
     let mut out = HashMap::new();
@@ -44,6 +47,10 @@ pub fn placed_tops(tree: &Tree, typed: &Store, store: &Value, tids: &[String]) -
         Some(v) => text(v),
         None => by_key.get(&*layer1::seg_key(&id)).and_then(|v| text(v)),
     };
+    let top = |seg: &str| {
+        let node = ["", "#live", "#p", "#d"].iter().find_map(|x| placed(format!("{seg}{x}")).filter(|v| !v.is_empty()))?;
+        Some(top_of(store, node)).filter(|top| *get(nodes, top) != Value::Null)
+    };
     for turn in tree.turns.iter().flatten().rev() {
         if want.is_empty() {
             break;
@@ -53,15 +60,15 @@ pub fn placed_tops(tree: &Tree, typed: &Store, store: &Value, tids: &[String]) -
             let calls: Vec<&str> = seg.atoms.iter().filter(|a| a.kind.as_deref() == Some("assistant")).flat_map(|a| tool_uses(a)).collect();
             for id in calls.into_iter().filter(|id| want.contains(id)).collect::<Vec<_>>() {
                 want.remove(id);
-                let sid = seg.id.to_string();
-                let node = ["", "#live", "#p", "#d"].iter().find_map(|x| placed(format!("{sid}{x}")).filter(|v| !v.is_empty()));
-                if let Some(n) = node {
-                    let top = top_of(store, n);
-                    if *get(nodes, &top) != Value::Null {
-                        out.insert(id.to_string(), top);
-                    }
+                if let Some(top) = top(&seg.id.to_string()) {
+                    out.insert(id.to_string(), top);
                 }
             }
+        }
+    }
+    for id in want {
+        if let Some(top) = text(get(last, id)).and_then(top) {
+            out.insert(id.to_string(), top);
         }
     }
     Ok(out)

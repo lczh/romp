@@ -3738,6 +3738,10 @@ The snapshot's fields, all plain numbers (`ms` is milliseconds of wall time):
   (`timelineMs`). A frame one of whose stages raised is not asked about, one
   whose log moved while it was read is `skipped`, and one with more than 4 MB
   of prompts is `long`.
+  `row` counts the same for a living session's row on the timeline (its state,
+  what it waits for, its colors and stretches), one a second at most, the
+  sessions in turn (`rowMs`); `raced` is one a click or a compaction came to
+  while it was made.
   `lane` counts the same for the timeline: the bars, compactions and judges'
   marks of a living session's lane, compared when the kernel derives them, one
   a second at most, and never served (`laneMs` is the time spent on them).
