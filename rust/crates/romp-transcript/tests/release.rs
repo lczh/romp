@@ -1,5 +1,5 @@
 //! A store that reads in pieces and lets its bytes go answers every line as one that holds the file whole.
-use romp_transcript::{ReadKind, Store};
+use romp_transcript::{ReadKind, Store, Window};
 use std::io::Write;
 use std::path::PathBuf;
 
@@ -40,7 +40,10 @@ fn pieces_and_released_bytes_answer_as_the_whole() {
     for seed in 0..40 {
         let mut r = Rng(seed * 7919 + 1);
         let p = file(&format!("a{seed}"));
-        let (mut whole, mut lean) = (Store::new(), Store::in_pieces(1 + r.below(900) as usize));
+        let piece = 1 + r.below(900) as usize;
+        // every other one lets go as it reads
+        let (mut whole, mut lean) = (Store::new(), if seed % 2 == 0 { Store::in_pieces(piece) } else { Store::thrifty(piece, r.below(700) as usize) });
+        let mut window = Window::default();
         for step in 0..12 {
             let mut f = std::fs::OpenOptions::new().create(true).append(true).open(&p).unwrap();
             for n in 0..r.below(30) {
@@ -52,6 +55,12 @@ fn pieces_and_released_bytes_answer_as_the_whole() {
             same(&lean, &whole, &p, &format!("seed {seed} step {step} read"));
             lean.release(&p, r.below(2000) as usize);
             same(&lean, &whole, &p, &format!("seed {seed} step {step} released"));
+            let (a, b) = (lean.get(&p).unwrap(), whole.get(&p).unwrap());
+            // in order as a first read goes, then anywhere
+            for i in (0..a.records()).chain((0..a.records()).map(|_| r.below(a.records() as u64) as usize).collect::<Vec<_>>()) {
+                assert_eq!(window.line(a, i).unwrap(), b.line(i).raw(), "seed {seed} step {step}: line {i} through the window");
+                assert_eq!(window.record(a, i).ok(), b.record(i));
+            }
             if r.below(4) == 0 {
                 assert!(lean.whole(&p));
                 same(&lean, &whole, &p, &format!("seed {seed} step {step} held again"));

@@ -4535,3 +4535,13 @@ A review ran another 1,568 boards through the real `build_feed`, odd shapes incl
 **The review** (two readers, 12,000 random frames of their own, 3,177 over copies of the real logs with 364 restarts between them) found the port exact for what romp writes. Around it: a stage that raised in Python was logged as a difference, and the test that said otherwise asked nothing; the colormap was read twice in a build; a prompt older than any message went along; and the record store went on reading a log that another had been renamed over from the old file, where lines it had let go were lost (`Store::refresh`, for transcripts too). A row of a shape romp does not write is a refusal with its reason now, no difference. Nine edges the random frames could not reach are drawn or written by hand.
 
 **Found in Python on the way:** `_judge_usage_rows` had no lock, so two threads reading at once (the timeline and the usage page) added the log's new rows twice until the next read noticed. It has one now.
+
+## M2.16: what the reader holds (2026-12-26)
+
+**The question.** `romp-read` took 455 MB on the live kernel, 709 at its start, for the transcripts of eleven sessions, 141,600 records. Taken apart in a copy that drops one structure at a time: 165 MB the parser's atoms, in 1.6 million blocks, 132 the same atoms in the types the views read, 45 the rest: 344 MB in use. The process held 490 to 580: the difference was memory freed after the first read and kept by the allocator.
+
+**What was done.** An atom's record is one block (`romp-events/src/pack.rs`), read where it stands: common keys and words are a byte, a text is borrowed, a container is stepped over by its length. A file's bytes are let go piece by piece as it is indexed (`Store::thrifty`), its lines read again through a stretch of the file (`Window`). Of a first read's decoded records 8 MB are kept for their atoms; the rest are decoded a second time as each is made.
+
+**What it gave.** 277 MB in use in 1.2 million blocks, a footprint of 290 MB for 513, a peak of 328 for 558. The first read of all eleven takes 1.57 s for 1.14.
+
+**What did not help.** Asking the allocator for its free memory (`malloc_zone_pressure_relief`): on macOS 27 the call returns at once and changes nothing. And `heap` and `vmmap` counted 604 MB in use on the live process, which held 455: blocks of memory already given back are counted. The footprint is the number to go by.

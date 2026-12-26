@@ -353,7 +353,7 @@ impl Mail<'_> {
 
 /// kernel._last_stop_iso
 fn last_stop(tree: &Tree) -> Res<String> {
-    let field = |a: &romp_events::tree::Atom, k: &str| a.rec.iter().find(|(n, _)| n == k).map_or(Value::Null, |(_, v)| v.clone());
+    let field = |a: &romp_events::tree::Atom, k: &str| a.rec.get(k).map_or(Value::Null, |v| v.value());
     for turn in tree.turns.iter().rev().filter(|t| !t.echo) {
         let mut best = Num::Int(0);
         for a in &turn.atoms {

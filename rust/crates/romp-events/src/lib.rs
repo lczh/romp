@@ -20,6 +20,7 @@ pub mod atoms;
 pub mod author;
 pub mod graph;
 pub mod live;
+pub mod pack;
 pub mod pytime;
 pub mod rec;
 pub mod rows;

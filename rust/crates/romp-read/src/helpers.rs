@@ -411,8 +411,8 @@ impl World<'_> {
         let cut = self.states.iter().rev().find(|o| truthy(get(o, "machineCut")));
         let cut_t = cut.map_or(0.0, |o| float(get(o, "t")).unwrap_or(0.0));
         // an atom whose author is a null of its own is a record without text: neither a stop nor a prompt
-        let users: Vec<&Atom> = self.users().filter(|a| !a.author().is_some_and(|x| *x == Value::Null)).collect();
-        let by = |a: &Atom, who: &str| a.author().and_then(text) == Some(who);
+        let users: Vec<&Atom> = self.users().filter(|a| !a.author().is_some_and(|x| x.null())).collect();
+        let by = |a: &Atom, who: &str| a.author().is_some_and(|x| x.is(who));
         let machine = |i: usize| -> Result<bool, String> {
             let mut engaged = false;
             for n in &users[i + 1..] {

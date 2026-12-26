@@ -9,7 +9,7 @@ use crate::pytime::parse_z;
 use crate::rec::{Blocks, Rec, get, is, str_or_none, truthy};
 use crate::{Refused, text};
 use romp_json::Value;
-use romp_transcript::Store;
+use romp_transcript::{Store, Window};
 use romp_views::fxhash::{FxMap, FxSet};
 use std::path::Path;
 use std::rc::Rc;
@@ -259,8 +259,9 @@ impl Graph {
         each: &mut dyn FnMut(&mut Graph, Id, Rec, (usize, bool)),
     ) -> Result<(), Refused> {
         if let Some(e) = store.get(Path::new(path)) {
+            let mut w = Window::default();
             for i in from..e.records() {
-                let r = e.line(i).decode().map_err(|e| Refused(e.reason()))?;
+                let r = w.record(e, i).map_err(Refused)?;
                 let Value::Object(r) = r else { return Err(Refused("a record is not an object")) };
                 if let Some((u, known)) = self.ingest(&r, is_leaf)? {
                     each(self, u, r, (i, known));

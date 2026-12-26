@@ -8,6 +8,7 @@
 use crate::author::Postal;
 use crate::graph::stem;
 use crate::live::Live;
+use crate::pack::{P, Packed};
 use crate::pytime::parse_z;
 use crate::rec::{Blocks, Rec, get, is, str_or_none, truthy};
 use crate::Refused;
@@ -69,8 +70,8 @@ pub struct Parse<'a> {
 
 /// An atom with what the grouping asks of it.
 pub struct Atom {
-    /// The dict, without `_seq`.
-    pub rec: Rec,
+    /// The dict, without `_seq`, in one block.
+    pub rec: Packed,
     /// The record it was made of, for `Live::whole`. None: made here or absorbed into a turn, and whole as it is.
     pub(crate) from: Option<crate::graph::Id>,
     /// `_text_hash8`, once a turn's id asks.
@@ -139,7 +140,7 @@ impl Tree {
                 ("t", value(t.t)),
                 ("end", value(t.end)),
                 ("ended", Value::Bool(t.ended)),
-                ("atoms", Value::Array(t.atoms.iter().map(|a| Value::Object(a.rec.clone())).collect())),
+                ("atoms", Value::Array(t.atoms.iter().map(|a| a.rec.value()).collect())),
             ])
         });
         object(vec![
@@ -199,6 +200,11 @@ pub(crate) fn text(rec: &Rec) -> Result<std::borrow::Cow<'_, str>, Refused> {
 impl Atom {
     /// From the dict `atoms()` gives, `_seq` and all.
     pub fn new(v: Value) -> Result<Atom, Refused> {
+        Atom::cut(v, |_| {})
+    }
+
+    /// `new`, and of the dict only what `less` leaves is kept: what the atom says of itself is read of the whole.
+    pub(crate) fn cut(v: Value, less: impl FnOnce(&mut Rec)) -> Result<Atom, Refused> {
         let Value::Object(mut rec) = v else { return Err(Refused("an atom is not an object")) };
         let at = rec.iter().position(|(k, _)| k == "_seq").expect("every atom has a place");
         let seq = num(Some(&rec.remove(at).1)).expect("a place is a number");
@@ -214,7 +220,7 @@ impl Atom {
             Some(Value::Object(m)) => get(m, "stop_reason"),
             _ => None,
         };
-        Ok(Atom {
+        let mut atom = Atom {
             t: num(get(&rec, "t")).ok_or(Refused("an atom's time is not a number"))?,
             end: num(get(&rec, "end")),
             seq,
@@ -230,13 +236,16 @@ impl Atom {
             skill: get(&rec, "skillMd").is_some_and(|v| *v != Value::Null),
             hash: OnceCell::new(),
             from: None,
-            rec,
-        })
+            rec: Packed::of(&[]),
+        };
+        less(&mut rec);
+        atom.rec = Packed::of(&rec);
+        Ok(atom)
     }
 
     pub(crate) fn hash8(&self) -> Result<&str, Refused> {
         if self.hash.get().is_none() {
-            let _ = self.hash.set(sha1::hex(text(&self.rec)?.as_bytes())[..8].to_string());
+            let _ = self.hash.set(sha1::hex(self.rec.text()?.as_bytes())[..8].to_string());
         }
         Ok(self.hash.get().expect("just set"))
     }
@@ -286,13 +295,22 @@ impl Atom {
     }
 
     /// The `author` member, None when the atom has none.
-    pub fn author(&self) -> Option<&Value> {
-        get(&self.rec, "author")
+    pub fn author(&self) -> Option<P<'_>> {
+        self.rec.get("author")
     }
 
     /// `_text_of(_content(message))`.
     pub fn text(&self) -> Result<std::borrow::Cow<'_, str>, Refused> {
-        text(&self.rec)
+        self.rec.text()
+    }
+
+    /// Whether its uuid is `u`, null where it has none.
+    pub(crate) fn is_uuid(&self, u: &Value) -> bool {
+        match (self.rec.get("uuid"), u) {
+            (None, u) => *u == Value::Null,
+            (Some(v), Value::Str(u)) => v.is(u),
+            (Some(v), u) => v.value() == *u,
+        }
     }
 
     fn stop(&self) -> Num {
@@ -330,7 +348,7 @@ pub(crate) fn segment(atoms: &[Rc<Atom>], plant: Option<Plant>) -> Vec<Turn> {
         match turns.last_mut() {
             Some(cur) if !(a.opener && ended) => cur.atoms.push(a.clone()),
             _ => {
-                turns.push(open(a, a.opener.then(|| get(&a.rec, "uuid").cloned().unwrap_or(Value::Null))));
+                turns.push(open(a, a.opener.then(|| a.rec.get("uuid").map_or(Value::Null, P::value))));
                 ended = false;
             }
         }
@@ -358,7 +376,7 @@ pub(crate) fn segment(atoms: &[Rc<Atom>], plant: Option<Plant>) -> Vec<Turn> {
 pub(crate) fn name_turns(turns: &mut [Turn], rompuuid: &str) -> Result<(), Refused> {
     for t in turns {
         let named = match &t.trigger {
-            Some(u) => t.atoms.iter().find(|a| get(&a.rec, "uuid").unwrap_or(&Value::Null) == u),
+            Some(u) => t.atoms.iter().find(|a| a.is_uuid(u)),
             None => t.atoms.first(),
         };
         t.id = format!("{rompuuid}:{}:{}", t.t.percent_d(), named.expect("a turn holds its trigger").hash8()?);
@@ -504,8 +522,8 @@ pub(crate) fn orphans(
     let mut seen: FxSet<&str> = FxSet::default();
     let mut kept = Vec::new(); // the assistant texts
     for a in atoms {
-        let t = text(&a.rec)?;
-        if let Some(Value::Str(u)) = get(&a.rec, "uuid").filter(|_| !t.is_empty()) {
+        let t = a.rec.text()?;
+        if let Some(u) = a.rec.get("uuid").and_then(P::str).filter(|_| !t.is_empty()) {
             seen.insert(u);
         }
         if a.assistant && !t.is_empty() {
@@ -544,7 +562,7 @@ pub(crate) fn orphans(
             let turn_at = |t: i64| tu.partition_point(|x| !Num::Int(t).py_lt(x.t)).saturating_sub(1);
             let mut same = made.iter().any(|&(mt, k)| near.contains(&turn_at(mt)) && either(m.text, k));
             for a in tu[near].iter().flat_map(|x| &x.atoms).filter(|a| a.assistant) {
-                let k = text(&a.rec)?;
+                let k = a.rec.text()?;
                 same |= !k.is_empty() && either(m.text, &k);
             }
             if same {

@@ -55,9 +55,9 @@ use std::time::Instant;
 /// Sessions past this many bytes in all are not held: the one asked longest ago is dropped, and parsed again when it comes back.
 const KEEP_BYTES: usize = 400 << 20;
 
-/// What a record of a transcript leaves in memory, all it is kept in counted (measured: 220 MB in use over 89,000 records of 11 real sessions,
-/// 162 MB grown by over 60,000 of short ones).
-const RECORD: usize = 2600;
+/// What a record of a transcript leaves in memory, all it is kept in counted (measured: 277 MB in use over 141,600 records of 11 real
+/// sessions, 28 of them no session's).
+const RECORD: usize = 1800;
 
 /// Of each transcript this much of the end stays held after an answer: what the next one looks back at is nearly always there.
 const KEEP_TAIL: usize = 256 << 10;
@@ -544,7 +544,7 @@ fn answer(msg: &Value, sessions: &mut HashMap<String, Session>, mail: &mut Mail,
     if let Err(e) = mail.bring(text(get(msg, "postal")).unwrap_or("")) {
         return refuse(a, format!("the postal log: {e}"));
     }
-    let own = sessions.entry(sid.clone()).or_insert_with(|| Session { tasks: Tasks::default(), launches: Launches::default(), typed: Default::default(), store: Store::in_pieces(8 << 20), live: Live::slim(), states: None, digest: None, given: None, used: 0 });
+    let own = sessions.entry(sid.clone()).or_insert_with(|| Session { tasks: Tasks::default(), launches: Launches::default(), typed: Default::default(), store: Store::thrifty(8 << 20, KEEP_TAIL), live: Live::slim(), states: None, digest: None, given: None, used: 0 });
     own.used = tick;
     if *get(msg, "tree") == Value::Bool(true) && own.live.leaf().is_some_and(|l| l != leaf) {
         return refuse(a, "another transcript than the one held for this session".into()); // it would drop the one its parts are made of
@@ -820,9 +820,9 @@ fn chat_rows(ask: &Value, seen: &Tree, whole: &dyn Fn(&[&romp_events::tree::Atom
     }).collect();
     let mut chips = std::collections::HashSet::new();
     for a in seen.turns.iter().flat_map(|t| &t.atoms) {
-        let field = |k: &str| a.rec.iter().find(|(n, _)| n == k).map_or(&Value::Null, |(_, v)| v);
-        if truthy(field("command")) && truthy(field("_echo_text")) {
-            chips.insert((int(field("t"))?, text(field("_echo_text")).ok_or("a command that is no text")?.to_string()));
+        if a.rec.has("command") && a.rec.has("_echo_text") {
+            let field = |k: &str| a.rec.get(k).map_or(Value::Null, |v| v.value());
+            chips.insert((int(&field("t"))?, text(&field("_echo_text")).ok_or("a command that is no text")?.to_string()));
         }
     }
     let notes = |k: &str| list(get(get(ask, "notes"), k));
@@ -832,7 +832,7 @@ fn chat_rows(ask: &Value, seen: &Tree, whole: &dyn Fn(&[&romp_events::tree::Atom
     }
     chat::rows::rows(&chat::rows::Ask {
         turns: &turns,
-        other: &|i| seen.turns[i].atoms.iter().map(|a| Value::Object(a.rec.clone())).collect(),
+        other: &|i| seen.turns[i].atoms.iter().map(|a| a.rec.value()).collect(),
         chips,
         lo,
         hi,
