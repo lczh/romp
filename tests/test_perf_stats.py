@@ -136,7 +136,7 @@ class Collector(unittest.TestCase):
         self.assertIn("cpu_ms_workers", snap["judge"])
         self.assertEqual(set(snap["goals"]), {"loads", "saves", "writes", "carryBase", "carryNoBase"}, "read through jd.goal_io_stats (the two carry counters since the field carry of 2026-09-23)")
         # the three identity memos' readers land here (review find, 2026-09-08: they had no consumer)
-        self.assertEqual(set(snap["memos"]), {"pass", "shared", "chain", "nudgeGate", "nudgeWalk", "convergeDeclined", "quietPace", "rustShadow", "sessionsListing", "cleared", "courierSkip", "backref", "captions", "goalArchive", "plannerSkip", "ghostDropped",
+        self.assertEqual(set(snap["memos"]), {"pass", "shared", "chain", "leafRewind", "nudgeGate", "nudgeWalk", "convergeDeclined", "quietPace", "rustShadow", "sessionsListing", "cleared", "courierSkip", "backref", "captions", "goalArchive", "plannerSkip", "ghostDropped",
                                               "bgTops", "bgHold", "liftGate", "intrMarks", "deadWait", "tickSeen", "statesOverlay", "lanes", "spendTree", "summaryAnchor",
                                               "parkedHandoffs",   # the feed's parked-handoff fold over the postal log (2026-09-18)
                                               "judgingBand",   # the judging band's per-row memo and horizon cursor (2026-09-16)
@@ -210,6 +210,7 @@ class Collector(unittest.TestCase):
         self.assertEqual(set(snap["memos"]["chatFoldTasks"]), {"hit", "miss", "entries"})
         self.assertEqual(set(snap["memos"]["plannerSkip"]), {"skipped", "planned", "recorded", "restored", "refused", "persisted", "mismatchByTerm"})   # T401 (5c)
         self.assertEqual(set(snap["memos"]["captions"]), {"served", "parsed", "unstatable"})
+        self.assertEqual(set(snap["memos"]["leafRewind"]), {"used", "checked", "differed", "moved", "off"})   # the leaf's rewind walk skipped (2026-12-25)
         self.assertEqual(set(snap["memos"]["goalArchive"]), {"served", "loaded"})
         self.assertEqual(set(snap["memos"]["backref"]), {"served", "built"},
                          "the sender-board walk behind the courier link repair: built once per input state (2026-09-09)")

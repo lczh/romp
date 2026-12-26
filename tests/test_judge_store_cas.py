@@ -16,9 +16,12 @@ import errno
 import json
 import os
 import pickle
+import random
 import subprocess
 import sys
 import tempfile
+import threading
+import time
 import unittest
 from unittest import mock
 from romp_load import load_source
@@ -1205,7 +1208,8 @@ class TwinMintCas(unittest.TestCase):
         self.assertEqual(final["seq"], 3)
         self.assertEqual(final["placements"]["seg1"], self._nid(3), "the segment's placement follows its card")
         self.assertEqual(final["lastNode"], self._nid(3), "and so does the focus")
-        self.assertEqual([s["top"] for s in final.get("seams") or []], [self._nid(3)], "and the holder's seam")
+        self.assertEqual([s["top"] for s in final.get("seams") or []], [self._nid(3), self._nid(2)],
+                         "and the holder's seam, beside the one the swap card's own settle published (2026-12-25: the save dropped it)")
         self.assertEqual(holder["nodes"][self._nid(3)]["id"], self._nid(3), "the holder's own object reads its new id")
 
     def test_a_swap_card_minted_on_a_load_older_than_the_planners_publish_is_renamed_and_its_new_id_returned(self):
@@ -1256,6 +1260,495 @@ class TwinMintCas(unittest.TestCase):
         self.assertEqual(sorted(final["nodes"]), [self._nid(1), self._nid(2)], "one ask card, not two")
         self.assertEqual(final["seq"], 2)
         self.assertEqual(final["status"][self._nid(1)], "blocked", "premise: b's save rebased onto a's publish")
+
+
+class TopKeysCas(unittest.TestCase):
+    """The store's top-level keys through a save that rebases (2026-12-25).
+
+    The rebase merged the nodes and a few keys with rules of their own; every other top-level key was the holder's copy, so
+    what another writer had published in the meantime was gone: a seam (the point where a segment is split because its goal
+    settled; the settle fires once, so nothing stamps it again), the closer's strikes, the focus a newer placement moved, a key
+    this code does not know. _merge_top_keys unites the seams and gives the rest the field carry's rule against the holder's base.
+
+    Mints goals, so it uses a PRIVATE synthetic sid (CLAUDE.md, 2026-08-24) and cleans that sid's override journal in tearDown."""
+    FSID = "9d4f2b7e-63a8-4c15-8e0d-a5b17c3f6e28"
+    RECORDS = ("closeFails", "courierDeferred", "courierFails", "parseFails")   # maps of one record per turn or segment
+
+    def setUp(self):
+        self._saved = jd.STATE
+        self.td = tempfile.TemporaryDirectory()
+        jd._rebind_state(Path(self.td.name))
+
+    def tearDown(self):
+        (jd._overrides_dir() / (self.FSID + ".jsonl")).unlink(missing_ok=True)
+        jd._rebind_state(self._saved)
+        (jd._overrides_dir() / (self.FSID + ".jsonl")).unlink(missing_ok=True)
+        self.td.cleanup()
+
+    def _nid(self, n):
+        return "%s:g%d" % (self.FSID, n)
+
+    def _seed(self, cards=2, **top):
+        """`cards` working cards, the last one the focus, and the top-level keys in `top`, published."""
+        s = jd.load_goals(self.FSID)
+        for i in range(cards):                       # loop-ok: the caller's two or three cards
+            jd.apply_plan(s, "%s:%d:seg%05d" % (self.FSID, T0 + i, i), T0 + i, [{"do": "mint", "why": "x", "text": "Ask number %d" % (i + 1)}], [])
+        jd.rollup_status(s, session_closed=False)
+        s.update(copy.deepcopy(top))
+        jd.save_goals(self.FSID, s)
+
+    def _disk(self):
+        return json.loads((jd.GOALDIR / (self.FSID + ".json")).read_text())
+
+    def _touch(self, store, n=1, at=T0 + 40):
+        """A change that has nothing to do with the keys under test, so the holder's save publishes."""
+        jd.record_verdict(store, store["nodes"][self._nid(n)], "unblocker", "note", at, why="ours")
+
+    def _settle(self, store, n, now):
+        """Card `n` done and settled: rollup_status files the settle and stamps the seam at `now`."""
+        jd.record_verdict(store, store["nodes"][self._nid(n)], "closer", "done", T0 + 50, why="shipped")
+        jd.rollup_status(store, session_closed=True, now=now)
+
+    def _both(self, theirs, ours):
+        """Two writers from one version: `theirs` publishes, then `ours` saves its older copy. The file afterwards."""
+        a, b = jd.load_goals(self.FSID), jd.load_goals(self.FSID)
+        theirs(b)
+        jd.save_goals(self.FSID, b)
+        ours(a)
+        n0 = jd._GOAL_IO["carryBase"]
+        jd.save_goals(self.FSID, a)
+        self.assertEqual(jd._GOAL_IO["carryBase"], n0 + 1, "premise: the second save rebased, with its base")
+        return self._disk()
+
+    # ── seams ──
+    def test_a_seam_published_by_the_settling_writer_survives_an_older_holders_save_and_still_splits(self):
+        def rec(kind, t, uuid, parent, content, **kw):
+            return {"type": kind, "uuid": uuid, "parentUuid": parent, "promptSource": "typed",
+                    "timestamp": time.strftime("%Y-%m-%dT%H:%M:%S.000Z", time.gmtime(t)),
+                    "message": dict({"role": kind, "content": content}, **kw)}
+
+        def tool(i):
+            return [{"type": "tool_use", "id": "tu%d" % i, "name": "Bash", "input": {"command": "true"}}]
+        path = Path(self.td.name) / (self.FSID + ".jsonl")
+        path.write_text("".join(json.dumps(r) + "\n" for r in (
+            rec("user", T0, "u1", None, "fix the login bug"), rec("assistant", T0 + 20, "a1", "u1", tool(1), stop_reason="tool_use"),
+            rec("assistant", T0 + 200, "a2", "a1", tool(2), stop_reason="tool_use"))))   # work after the settle, in the same segment
+        turn = jd.parsed_session(self.FSID, [str(path)], T0 + 300)["turns"][0]
+        whole = jd.em.segments(turn)
+        self.assertEqual(len(whole), 1, "premise: one segment without a seam")
+        s = jd.load_goals(self.FSID)
+        jd.apply_plan(s, whole[0]["id"], T0, [{"do": "mint", "why": "x", "text": "Fix the login bug"}], [])
+        jd.rollup_status(s, session_closed=False)
+        jd.save_goals(self.FSID, s)
+        old = jd.load_goals(self.FSID)               # a judge pass, holding its copy across a model call
+        w = jd.load_goals(self.FSID)
+        self._settle(w, 1, T0 + 100)
+        jd.save_goals(self.FSID, w)
+        tail = jd._segs(turn, w)[1]["id"]            # the work after the settle is a segment of its own, and the planner files it
+        w = jd.load_goals(self.FSID)
+        jd.apply_plan(w, tail, T0 + 200, [{"do": "mint", "why": "x", "text": "The auth flake"}], [])
+        jd.save_goals(self.FSID, w)
+        self._touch(old)
+        jd.save_goals(self.FSID, old)
+        d = jd.load_goals(self.FSID)
+        self.assertEqual([(x["t"], x["top"]) for x in d.get("seams") or []], [(T0 + 100, self._nid(1))])
+        self.assertEqual([x["id"] for x in jd._segs(turn, d)], [whole[0]["id"], tail], "the segment is still split at the settle")
+        self.assertEqual(d["placements"][tail], self._nid(2), "and the tail's placement still names a segment that exists")
+        d.pop("seams")
+        jd.rollup_status(d, session_closed=True)
+        self.assertNotIn("seams", d, "premise: a settle fires once, so a seam that is lost is never stamped again")
+
+    def test_the_holders_own_seam_survives_over_a_newer_file(self):
+        self._seed()
+        d = self._both(lambda b: self._touch(b, 2), lambda a: self._settle(a, 1, T0 + 100))
+        self.assertEqual([(x["t"], x["top"]) for x in d["seams"]], [(T0 + 100, self._nid(1))])
+        self.assertTrue(any(e["kind"] == "note" for e in d["nodes"][self._nid(2)]["log"]), "and the other writer's event")
+
+    def test_two_writers_each_with_a_seam_keep_both_in_stamp_order(self):
+        self._seed(seams=[{"t": T0 + 5, "top": self._nid(9), "text": "an older card", "segs": [self.FSID + ":old"]}])
+        d = self._both(lambda b: self._settle(b, 1, T0 + 120), lambda a: self._settle(a, 2, T0 + 100))
+        self.assertEqual([(x["t"], x["top"]) for x in d["seams"]],
+                         [(T0 + 5, self._nid(9)), (T0 + 100, self._nid(2)), (T0 + 120, self._nid(1))], "each once, the shared one too")
+
+    def test_seams_of_another_shape_refuse_no_save(self):
+        """A file edited by hand: a raise in the merge would refuse every save that rebases until the file is repaired."""
+        good = {"top": self._nid(1), "t": T0 + 9, "segs": ["a"]}
+        for theirs, ours, want in ((7, [good], [good]), ({"x": 1}, [good], [good]), ([good, "x", {"t": "abc"}], [], ["x", {"t": "abc"}, good]),
+                                   ([good], 7, [good]), ("text", None, None)):
+            with self.subTest(theirs=theirs, ours=ours):
+                jd._rebind_state(Path(tempfile.mkdtemp(dir=self.td.name)))
+                self._seed()
+
+                def put(v):
+                    return lambda st: (st.pop("seams", None) if v is None else st.__setitem__("seams", v), self._touch(st, at=T0 + 60 + (v is ours)))
+                self.assertEqual(self._both(put(theirs), put(ours)).get("seams"), want)
+
+    def test_a_seam_the_cap_dropped_does_not_come_back(self):
+        cap = jd.SEAM_CAP
+        self._seed(seams=[{"t": T0 + i, "top": "old%d" % i, "text": "", "segs": ["s%d" % i]} for i in range(cap)])
+        d = self._both(lambda b: self._settle(b, 1, T0 + 500), lambda a: self._settle(a, 2, T0 + 501))
+        self.assertEqual([x["t"] for x in d["seams"]], [T0 + i for i in range(2, cap)] + [T0 + 500, T0 + 501], "the newest %d" % cap)
+
+    # ── keys only one side knows ──
+    def test_a_key_only_one_side_knows_is_kept_in_both_directions(self):
+        self._seed()
+        d = self._both(lambda b: b.update(theirKey={"a": [1, 2]}) or self._touch(b, 2), lambda a: a.update(ourKey="x"))
+        self.assertEqual((d.get("theirKey"), d.get("ourKey")), ({"a": [1, 2]}, "x"))
+        d = self._both(lambda b: b.update(theirKey={"a": [3]}), self._touch)
+        self.assertEqual(d["theirKey"], {"a": [3]}, "a key both hold: the writer that moved it wins over the one that did not")
+        d = self._both(lambda b: b.update(theirKey="theirs"), lambda a: a.update(theirKey="ours"))
+        self.assertEqual(d["theirKey"], "ours", "both moved it: the incoming writer's, as for a node's field")
+
+    def test_a_key_the_holder_deleted_on_purpose_stays_deleted(self):
+        self._seed(aKey=1, groupFails=2, groupFailSig=["g1"])
+        d = self._both(self._touch, lambda a: (a.pop("aKey"), jd._sig_fail_clear(a, "group"), self._touch(a, 2)))
+        self.assertEqual({"aKey", "groupFails", "groupFailSig"} & set(d), set(), "the base had them and the holder does not: a deletion")
+
+    def test_a_fresh_holder_and_one_without_its_base_take_the_keys_they_never_saw(self):
+        fresh = jd.load_goals(self.FSID)             # no file yet
+        self._seed(aKey=1, closeFails={"t1": 1})
+        fresh["closeFails"] = {"t9": 1}
+        jd.save_goals(self.FSID, fresh)
+        self.assertEqual((self._disk().get("aKey"), self._disk().get("closeFails")), (1, {"t9": 1, "t1": 1}), "the fresh store never saw them")
+        holder = json.loads(json.dumps(jd.load_goals(self.FSID)))   # rebuilt from JSON: no reference to its base
+        for i in range(jd._RAW_HISTORY_KEEP + 2):    # loop-ok: bounded by the history's depth
+            w = jd.load_goals(self.FSID)
+            w["aKey"], w["newKey"], w["closeFails"] = 10 + i, i, {"t1": 1, "t2": 1}
+            jd.save_goals(self.FSID, w)
+        self._touch(holder)
+        n0 = jd._GOAL_IO["carryNoBase"]
+        jd.save_goals(self.FSID, holder)
+        self.assertEqual(jd._GOAL_IO["carryNoBase"], n0 + 1, "premise: the base is gone")
+        d = self._disk()
+        self.assertEqual((d["aKey"], d["newKey"], d["closeFails"]), (1, i, {"t9": 1, "t1": 1}), "the key it never had is taken; where it holds one, its own stands")
+
+    # ── the judges' own keys ──
+    def test_strikes_merge_per_record_and_a_retired_strike_stays_retired(self):
+        for key in self.RECORDS:                     # loop-ok: the four maps
+            with self.subTest(key):
+                self._seed(**{key: {"t1": 1, "t2": 1, "t3": 1}})
+                d = self._both(lambda b: (b[key].update(t2=2, t4=1), b[key].pop("t3")),   # they strike two and retire one
+                               lambda a: (a[key].pop("t1"), a[key].update(t5=1)))          # we retire one and strike one
+                self.assertEqual(d[key], {"t2": 2, "t4": 1, "t5": 1})
+                d = self._both(lambda b: b[key].update(t2=3), lambda a: a[key].pop("t2"))
+                self.assertNotIn("t2", d[key], "retired by the holder while the other writer struck it again: the holder's word")
+
+    def test_a_grouper_strike_count_stays_with_the_set_it_counts(self):
+        self._seed(groupFails=1, groupFailSig=["g1"])
+        d = self._both(lambda b: jd._sig_fail(b, "group", ["g1", "g2"], "grouper", self.FSID, ""),   # one strike on another set
+                       lambda a: jd._sig_fail(a, "group", ["g1"], "grouper", self.FSID, ""))         # a second one on the first
+        self.assertEqual((d["groupFails"], d["groupFailSig"]), (2, ["g1"]), "never two strikes against a set struck once")
+        d = self._both(lambda b: jd._sig_fail_clear(b, "group"), self._touch)
+        self.assertNotIn("groupFails", d, "a count the grouper retired does not come back with a stale copy")
+
+    def test_the_focus_the_signatures_and_the_identity_version_the_other_writer_moved_are_carried(self):
+        self._seed(cards=3, groupedSig=["a"], placementsV=jd.PLACEMENTS_V - 1)
+        def plan(b):                                 # the planner files the next segment under card 1 and seals the store at the current version
+            b["lastNode"], b["groupedSig"], b["placementsV"] = self._nid(1), ["b"], jd.PLACEMENTS_V
+            jd.record_verdict(b, b["nodes"][self._nid(1)], "closer", "done", T0 + 60, why="done, not settled: still the focus")
+            jd.rollup_status(b, session_closed=False)
+        d = self._both(plan, lambda a: self._touch(a, 2))
+        self.assertEqual((d["lastNode"], d["groupedSig"], d["placementsV"]), (self._nid(1), ["b"], jd.PLACEMENTS_V))
+        self.assertEqual((d["status"][self._nid(1)], d["confirming"]), ("working", [self._nid(1)]),
+                         "the card in focus keeps its settle gate (the stale focus completed it at once)")
+        d = self._both(lambda b: b.update(lastNode=self._nid(2)), lambda a: a.update(lastNode=self._nid(3)))
+        self.assertEqual(d["lastNode"], self._nid(3), "both placed: the incoming writer's, as before")
+
+    def test_a_rewind_sweep_between_the_load_and_the_save(self):
+        self._seed(cards=3)
+        s = jd.load_goals(self.FSID)
+        self._settle(s, 3, T0 + 90)
+        s["aKey"], s["lastNode"] = 1, self._nid(3)
+        jd.save_goals(self.FSID, s)
+        old = jd.load_goals(self.FSID)               # holds card 3
+        self.assertEqual(jd.drop_goals_after(self.FSID, T0 + 2), 1, "premise: the rewind takes card 3")
+        w = jd.load_goals(self.FSID)
+        w["aKey"] = 2
+        self._settle(w, 1, T0 + 95)
+        jd.save_goals(self.FSID, w)
+        self._touch(old, 2)
+        jd.save_goals(self.FSID, old)
+        d = self._disk()
+        self.assertEqual(sorted(d["nodes"]), [self._nid(1), self._nid(2)], "the swept card stays in the archive")
+        self.assertEqual((sorted(d["rewindSwept"]), d["lastNode"], d["aKey"]), ([self._nid(3)], self._nid(2), 2))
+        self.assertEqual([(x["t"], x["top"]) for x in d["seams"]], [(T0 + 90, self._nid(3)), (T0 + 95, self._nid(1))],
+                         "both seams stand, the swept card's too: an undo brings the card back, and its split with it")
+
+    def test_a_second_rebase_iteration_keeps_both_other_writers_keys(self):
+        self._seed(closeFails={"t1": 1})
+        a = jd.load_goals(self.FSID)
+        b = jd.load_goals(self.FSID)
+        self._settle(b, 1, T0 + 100); b["aKey"] = 1; b["closeFails"]["t1"] = 2
+        jd.save_goals(self.FSID, b)
+        real, calls = jd._rebase_onto_disk, []
+
+        def rebase_then_third(fsid, store):
+            real(fsid, store)
+            calls.append(1)
+            if len(calls) == 1:                      # a third writer publishes between the first rebase and the loop's re-check
+                c = jd.load_goals(self.FSID)
+                self._settle(c, 2, T0 + 110); c["aKey"] = 2; c["closeFails"].pop("t1")
+                jd.save_goals(self.FSID, c)
+        self._touch(a)
+        with mock.patch.object(jd, "_rebase_onto_disk", rebase_then_third):
+            jd.save_goals(self.FSID, a)
+        d = self._disk()
+        self.assertEqual(len(calls), 2, "premise: two rebase iterations")
+        self.assertEqual(([x["t"] for x in d["seams"]], d["aKey"], d["closeFails"]), ([T0 + 100, T0 + 110], 2, {}))
+
+    # ── two writers at random ──
+    def test_two_writers_interleaving_at_random_lose_nothing_published(self):
+        """Every key and record has ONE owner here, so what the file must hold is known without restating the merge: the owner's
+        last published word, whatever the other writer's copy said. Diary rows and cards are never lost, a card the rewind took
+        never comes back, and the seams are the newest SEAM_CAP of all that were published. (A whole unknown key the OTHER
+        writer deleted is outside this: the rebase keeps the holder's copy, _merge_top_keys says why.)"""
+        saves = rebases = 0
+        for seed in range(40):                       # loop-ok: made-up stores of a few cards
+            rnd = random.Random(seed)
+            if (jd.GOALDIR / (self.FSID + ".json")).exists():
+                (jd.GOALDIR / (self.FSID + ".json")).unlink()
+                jd.save_goal_archive(self.FSID, {"rompUuid": self.FSID, "nodes": {}, "status": {}})
+            self._seed(cards=3)
+            owner = {k: rnd.randrange(2) for k in ("lastNode", "groupedSig", "consolidatedSig", "unblockFails", "strange", "groupPair")}
+            held, words, want = [None, None], [{}, {}], {}   # words: what each writer said and has not published; want: the file's due
+            seams, pend, rows, swept, clock = [], [[], []], [], set(), T0 + 100
+            for step in range(30):                   # loop-ok
+                w, clock = rnd.randrange(2), clock + 1
+                if held[w] is None or rnd.random() < .15:
+                    held[w], words[w], pend[w] = jd.load_goals(self.FSID), {}, []
+                s, say = held[w], words[w]
+                for op in rnd.sample(("key", "record", "pair", "seam", "row", "mint"), rnd.randint(1, 3)):   # loop-ok
+                    live = [n for n in s["nodes"] if n not in swept]
+                    if op == "key":
+                        k = rnd.choice([k for k in owner if k != "groupPair"])
+                        if owner[k] == w and live:
+                            v = rnd.choice(live) if k == "lastNode" else clock if k == "unblockFails" else [clock]
+                            s[k] = v; say[(k,)] = v
+                    elif op == "record":
+                        k, r = rnd.choice(self.RECORDS), "w%d-%d" % (w, rnd.randrange(3))
+                        m = s.setdefault(k, {})
+                        if r in m and rnd.random() < .5:
+                            m.pop(r); say[(k, r)] = None
+                        else:
+                            m[r] = clock; say[(k, r)] = clock
+                    elif op == "pair" and owner["groupPair"] == w:
+                        if rnd.random() < .7:
+                            jd._sig_fail(s, "group", [str(rnd.randrange(3))], "grouper", self.FSID, "")
+                        else:
+                            jd._sig_fail_clear(s, "group")
+                        say[("groupFails",)], say[("groupFailSig",)] = s.get("groupFails"), s.get("groupFailSig")
+                    elif op == "seam" and live:
+                        jd._stamp_seam(s, rnd.choice(live), clock); pend[w].append(clock)
+                    elif op == "row" and live:
+                        n = rnd.choice(live)
+                        jd.record_verdict(s, s["nodes"][n], "unblocker", "note", clock, why="row %d" % clock); pend[w].append((n, clock))
+                    elif op == "mint":
+                        jd.apply_plan(s, "%s:%d:m%07d" % (self.FSID, clock, clock), clock, [{"do": "mint", "why": "x", "text": "Card %d" % clock}], [])
+                        if owner["lastNode"] == w:
+                            say[("lastNode",)] = s["lastNode"]
+                        else:                        # not this writer's to move: back to what its copy had
+                            s["lastNode"] = jd._base_store("", None, s["_baseSrc"]).get("lastNode")
+                if rnd.random() < .6:
+                    n0 = jd._GOAL_IO["carryBase"]
+                    jd.save_goals(self.FSID, s)
+                    saves += 1
+                    rebases += jd._GOAL_IO["carryBase"] - n0
+                    if ("lastNode",) in words[w]:    # the card's id as published: a twin mint renames the holder's
+                        words[w][("lastNode",)] = s["lastNode"]
+                    want.update(words[w])
+                    seams += [x for x in pend[w] if isinstance(x, int)]
+                    rows += [x for x in pend[w] if not isinstance(x, int)]
+                    words[w], pend[w] = {}, []
+                    self._check(seed, step, want, seams, rows, swept)
+                if rnd.random() < .05:               # a rewind takes the newest card, straight on the file
+                    d = self._disk()
+                    top = max(d["nodes"], key=lambda n: d["nodes"][n]["t"])
+                    if len(d["nodes"]) > 2 and d["lastNode"] != top:
+                        jd.drop_goals_after(self.FSID, d["nodes"][top]["t"])
+                        swept |= set(d["nodes"]) - set(self._disk()["nodes"])
+                        self._check(seed, step, want, seams, rows, swept)
+        self.assertGreater(rebases, saves // 3, "premise: the writers did collide (%d of %d saves)" % (rebases, saves))
+
+    def _check(self, seed, step, want, seams, rows, swept):
+        d, at = self._disk(), "seed %d step %d: " % (seed, step)
+        for path, v in want.items():
+            got = d.get(path[0]) if len(path) == 1 else (d.get(path[0]) or {}).get(path[1])
+            if path == ("lastNode",) and v in swept:
+                continue                             # the sweep moved the focus off a card it took
+            self.assertEqual(got, v, at + "%s is its owner's last published word" % (path,))
+        self.assertEqual([x["t"] for x in d.get("seams") or []], sorted(seams)[-jd.SEAM_CAP:], at + "every published seam, up to the cap")
+        self.assertFalse(swept & set(d["nodes"]), at + "a swept card came back")
+        have = {e["ev_t"] for nd in d["nodes"].values() for e in nd["log"] if e["kind"] == "note"}
+        self.assertEqual({t for n, t in rows if n not in swept} - have, set(), at + "a published diary row is gone")
+
+    def test_the_key_order_after_a_rebase_is_the_same_in_every_process(self):
+        """The carried node fields used to be appended in the hash order of a set of strings, another order in every process."""
+        prog = """if True:
+            import json, os, sys, tempfile
+            from pathlib import Path
+            os.environ["XDG_STATE_HOME"] = tempfile.mkdtemp(); os.environ.pop("ROMP_STATE_DIR", None)
+            sys.path.insert(0, %r)
+            from romp_load import load_source
+            jd = load_source("romp_judge", %r)
+            sid = %r
+            s = jd.load_goals(sid)
+            jd.apply_plan(s, "s1", %d, [{"do": "mint", "why": "x", "text": "A goal"}], [])
+            jd.rollup_status(s, session_closed=False); jd.save_goals(sid, s)
+            a, b = jd.load_goals(sid), jd.load_goals(sid)
+            for k in ("zeta", "alpha", "mid", "beta", "omega", "nu"):
+                b[k] = 1; next(iter(b["nodes"].values()))[k] = 1; b.setdefault("closeFails", {})[k] = 1
+            a["ours"] = 1
+            jd.save_goals(sid, b); jd.save_goals(sid, a)
+            d = json.loads((jd.GOALDIR / (sid + ".json")).read_text())
+            print(json.dumps([list(d), list(next(iter(d["nodes"].values()))), list(d["closeFails"])]))
+            """ % (os.path.dirname(os.path.realpath(__file__)), os.path.join(BIN, "romp-judge"), self.FSID, T0)
+        got = [json.loads(subprocess.run([sys.executable, "-c", prog], env=dict(os.environ, PYTHONHASHSEED=str(i)), check=True,
+                                         capture_output=True, text=True, timeout=60).stdout) for i in (1, 2)]
+        self.assertEqual(got[0], got[1])
+        order = ["zeta", "alpha", "mid", "beta", "omega", "nu"]
+        for keys in got[0]:                          # loop-ok: three lists
+            self.assertEqual([k for k in keys if k in order], order, "the order the other writer published them in")
+
+
+class OneSessionsTrouble(unittest.TestCase):
+    """The index pass reads each session's store for its caption tasks. A journal row of a shape no reader takes raised there, and no
+    session was captioned while it stood (2026-12-25)."""
+
+    def test_the_other_sessions_are_captioned_and_it_is_said_once(self):
+        asked, rows, bad = [], [], [True]
+
+        def tasks(fsid, leaf, files, now, done=None):
+            asked.append(fsid)
+            if fsid == "a" and bad[0]:
+                raise AttributeError("'list' object has no attribute 'get'")
+            return []
+        with mock.patch.multiple(jd, discover=lambda now: [("a", "/a", None, "a"), ("b", "/b", None, "b")], by_recency=list, tasks_for=tasks,
+                                 captioned_ids=lambda f: set(), _live_natoms=lambda f: {}, session_turn_captions=lambda f: [], _INDEX_CRASHED={},
+                                 _log_judge_error=lambda *a, **k: rows.append((a, k))):
+            for _ in range(3):
+                self.assertEqual(jd._run_index(now=T0), {"captions": 0, "archives": 0})
+            self.assertEqual((asked, [r[0] for r in rows]), (["a", "b"] * 3, [("captioner", "a", "pass-crash")]))
+            bad[0] = False; jd._run_index(now=T0)
+            bad[0] = True; jd._run_index(now=T0)
+        self.assertEqual(len(rows), 2, "mended and broken again, it is said again")
+
+
+class SaveLock(unittest.TestCase):
+    """Overlapping saves from threads of one process (2026-12-25).
+
+    save_goals looks at the file's revision, serializes and renames, and nothing held another thread off in between: a publish
+    that landed there was overwritten, with no merge and no trace. The gap is held open here on purpose, at _publish_tmp, the
+    step between the check and the rename.
+
+    Mints goals, so it uses PRIVATE synthetic sids (CLAUDE.md, 2026-08-24) and cleans their override journals in tearDown."""
+    A = "c1e83f5a-2b96-4d07-b5a8-60f4d9e7a312"
+    B = "f7a20d64-918e-4b3c-9c51-2e6b80d5f4a9"
+
+    def setUp(self):
+        self._saved = jd.STATE
+        self.td = tempfile.TemporaryDirectory()
+        jd._rebind_state(Path(self.td.name))
+        for sid in (self.A, self.B):                 # loop-ok: the two sessions, three cards each
+            s = jd.load_goals(sid)
+            for i in range(3):                       # loop-ok
+                jd.apply_plan(s, "%s:%d:seg%05d" % (sid, T0 + i, i), T0 + i, [{"do": "mint", "why": "x", "text": "Ask number %d" % (i + 1)}], [])
+            jd.rollup_status(s, session_closed=False)
+            jd.save_goals(sid, s)
+
+    def tearDown(self):
+        jd._rebind_state(self._saved)
+        for sid in (self.A, self.B):                 # loop-ok: nothing here writes a journal; the live root must hold none in any case
+            (jd._overrides_dir() / (sid + ".jsonl")).unlink(missing_ok=True)
+        self.td.cleanup()
+
+    def _disk(self, sid):
+        return json.loads((jd.GOALDIR / (sid + ".json")).read_text())
+
+    def _noted(self, sid, n, at):
+        """A holder of `sid`'s store with a note of its own on card `n`, not yet saved."""
+        s = jd.load_goals(sid)
+        jd.record_verdict(s, s["nodes"]["%s:g%d" % (sid, n)], "unblocker", "note", at, why="note %d" % at)
+        return s
+
+    def _notes(self, sid):
+        return sorted(e["ev_t"] for nd in self._disk(sid)["nodes"].values() for e in nd["log"] if e["kind"] == "note")
+
+    def _overlap(self, first, second, wait):
+        """Run `first` on a thread and hold it between its check and its rename while `second` runs on another, until that one is
+        done or `wait` seconds have passed. True when the second save finished inside the first one's gap."""
+        real, in_gap, done, inside, errs = jd._publish_tmp, threading.Event(), threading.Event(), [], []
+
+        def held(dirpath, fsid):
+            if dirpath == jd.GOALDIR and threading.current_thread() is t1 and not in_gap.is_set():
+                in_gap.set()
+                inside.append(done.wait(wait))
+            return real(dirpath, fsid)
+
+        def run(fn, then):
+            try:
+                fn()
+            except Exception as e:                   # a thread's raise would pass unseen
+                errs.append(e)
+            finally:
+                then.set()
+        t1 = threading.Thread(target=run, args=(first, in_gap))
+        t2 = threading.Thread(target=run, args=(second, done))
+        with mock.patch.object(jd, "_publish_tmp", held):
+            t1.start()
+            self.assertTrue(in_gap.wait(20))
+            t2.start()
+            t1.join(20)
+            t2.join(20)
+        self.assertEqual((errs, t1.is_alive(), t2.is_alive()), ([], False, False))
+        self.assertEqual(len(inside), 1, "premise: the first save was held in its gap")
+        return inside[0]
+
+    def test_a_save_that_lands_in_anothers_gap_waits_and_both_changes_are_there(self):
+        a, b = self._noted(self.A, 1, T0 + 40), self._noted(self.A, 2, T0 + 41)
+        self.assertFalse(self._overlap(lambda: jd.save_goals(self.A, a), lambda: jd.save_goals(self.A, b), .3), "the second save waited")
+        self.assertEqual(self._notes(self.A), [T0 + 40, T0 + 41])
+        self.assertEqual(self._disk(self.A)["rev"], b["rev"], "the later writer merged onto the earlier one's publish")
+        self.assertEqual(b["rev"], a["rev"] + 1, "and no revision was used twice")
+
+    def test_the_saves_of_two_sessions_do_not_wait_for_each_other(self):
+        a, b = self._noted(self.A, 1, T0 + 40), self._noted(self.B, 1, T0 + 41)
+        self.assertTrue(self._overlap(lambda: jd.save_goals(self.A, a), lambda: jd.save_goals(self.B, b), 10),
+                        "the other session's save finished while this one stood in its gap")
+        self.assertEqual((self._notes(self.A), self._notes(self.B)), ([T0 + 40], [T0 + 41]))
+
+    def test_an_archiving_sweep_and_a_save_that_overlap_keep_both(self):
+        """The sweep holds the archive's lock and takes the store's inside it; the save takes the store's alone."""
+        for sweep_first in (True, False):            # loop-ok: both orders
+            with self.subTest(sweep_first=sweep_first):
+                sid, t = (self.A, T0 + 40) if sweep_first else (self.B, T0 + 41)
+                b = self._noted(sid, 1, t)
+                two = [lambda: jd.drop_goals_after(sid, T0 + 2), lambda: jd.save_goals(sid, b)]
+                self.assertFalse(self._overlap(*(two if sweep_first else two[::-1]), .3))
+                self.assertEqual((sorted(self._disk(sid)["nodes"]), self._notes(sid)), (["%s:g1" % sid, "%s:g2" % sid], [t]))
+                self.assertEqual(list(jd.load_goal_archive(sid)["nodes"]), ["%s:g3" % sid], "the swept card is in the archive, once")
+
+    def test_many_threads_saving_one_store_lose_nothing(self):
+        errs, was = [], sys.getswitchinterval()
+
+        def work(w):
+            try:
+                for i in range(6):                   # loop-ok
+                    jd.save_goals(self.A, self._noted(self.A, 1 + w % 3, T0 + 100 + 10 * w + i))
+            except Exception as e:
+                errs.append(e)
+        ts = [threading.Thread(target=work, args=(w,)) for w in range(6)]
+        rev0 = self._disk(self.A)["rev"]
+        sys.setswitchinterval(1e-5)                  # threads change over inside every save
+        try:
+            for t in ts:                             # loop-ok
+                t.start()
+            for t in ts:                             # loop-ok
+                t.join(60)
+        finally:
+            sys.setswitchinterval(was)
+        self.assertEqual(errs, [])
+        self.assertEqual(self._notes(self.A), [T0 + 100 + 10 * w + i for w in range(6) for i in range(6)])
+        self.assertEqual(self._disk(self.A)["rev"], rev0 + 36, "36 publishes, 36 revisions")
 
 
 if __name__ == "__main__":

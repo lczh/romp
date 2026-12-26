@@ -523,8 +523,15 @@ class TriagePassBoundary(_World):
         self.assertEqual(list(b["nodes"]), [B + ":g1"], "no recipient top was minted off an unresolved walk")
         self.assertEqual(b["placements"], {}, "the message stays pending for the next pass")
 
+    @contextlib.contextmanager
+    def _views_seen(self):
+        """The pass reads through the shared view (2026-12-25): record its reads beside the writer's, as the courier's are."""
+        o_view = jd.load_goals_shared
+        with mock.patch.object(jd, "load_goals_shared", lambda fsid: (self.seen.append(fsid), o_view(fsid))[1]):
+            yield
+
     def test_run_propagate_continues_past_a_faulting_session(self):
-        with _fault_on(self.a_file):
+        with _fault_on(self.a_file), self._views_seen():
             jd.run_propagate(now=NOW)
         self.assertEqual(self.seen.count(B), 1, "the healthy session is read once per pass, shared by both arms")
         self.assertGreaterEqual(self.seen.count(A), 2,
@@ -537,7 +544,7 @@ class TriagePassBoundary(_World):
     def test_run_propagate_leaves_a_faulting_senders_tracker_for_the_next_pass(self):
         # B finished a goal it was handed by A; checking A's tracker off needs A's store, which faults
         self._write(B, _store(B, "the delegated piece", nodeComplete=True, origin={"peer": A, "goalId": A + ":g1"}))
-        with _fault_on(self.a_file):
+        with _fault_on(self.a_file), self._views_seen():
             jd.run_propagate(now=NOW)
         crashes = self._crashes("propagate")
         self.assertIn((B, "sender %s store" % A[:8]), crashes, "the recipient's row names the sender it could not read")

@@ -245,7 +245,7 @@ class TickJobsKeyOnAChange(unittest.TestCase):
             skip, st = km._tick_job_check("interrupt-block", r); km._tick_job_done("interrupt-block", r, st)
             blocker.mkdir(); self.assertFalse(km._persist_tick_seen()); blocker.rmdir()      # episode one
             self.assertTrue(km._persist_tick_seen(), "a clean write")
-            km._tick_job_done("interrupt-block", r, st)
+            km._tick_job_done("interrupt-block", r, (*st[:-1], "moved"))     # another value: the same one again owes no write
             blocker.mkdir(); self.assertFalse(km._persist_tick_seen()); blocker.rmdir()      # episode two, hours later
         self.assertEqual(err.getvalue().count("tick-seen memo: not written"), 2, "each episode said once: %r" % err.getvalue())
 

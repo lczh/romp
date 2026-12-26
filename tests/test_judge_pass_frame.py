@@ -560,5 +560,59 @@ class PlannerSkipsCaptioned(PassFrame):
             jd._unit_text, jd._prompt_text = saved
         self.assertEqual(calls, [], "no unit text was built for a captioned unit")
 
+    def _tail_store(self):
+        """A session at rest whose one segment went on working after T0 + 30, and its published store: the card, no seam yet."""
+        self._append({"type": "assistant", "timestamp": iso(T0 + 40), "uuid": "a2", "parentUuid": "a1",
+                      "message": {"role": "assistant", "stop_reason": "tool_use",
+                                  "content": [{"type": "tool_use", "id": "tu1", "name": "Bash", "input": {"command": "true"}}]}})
+        self._append(aline(T0 + 60, "The second thing is done too.", "a3", "a2", stop="end_turn"))
+        self._states_row(T0 + 61, "idle")
+        turn = jd.parsed_session(SID, [str(self.path)], T0 + 100)["turns"][0]
+        store = jd.load_goals(SID)
+        jd.apply_plan(store, jd.em.segments(turn)[0]["id"], T0, [{"do": "mint", "why": "x", "text": "Start the work"}], [])
+        jd.rollup_status(store, session_closed=False)
+        jd.save_goals(SID, store)
+        return turn
+
+    def _units(self):
+        return [w["id"] for t in jd.tasks_for(SID, str(self.path), [str(self.path)], T0 + 100) if t["kind"] == "work" for w in t["writes"]]
+
+    def test_a_seam_published_with_the_transcript_at_rest_plans_the_tail(self):
+        """2026-12-25: the tasks split at the store's seams, but the memo keyed on the transcript and the captions file only, so a
+        seam published later (a judge pass, a click) left it serving the unsplit units until one of the two files next moved."""
+        turn = self._tail_store()
+        v1 = self._units()
+        self.assertEqual(v1, [jd.em.segments(turn)[0]["id"], turn["id"]], "premise: one unit, the whole turn")
+        memo = jd.PCACHE / (SID + ".json")
+        o1 = json.loads(memo.read_text())
+        store = jd.load_goals(SID)
+        nid = next(iter(store["nodes"]))
+        jd.record_verdict(store, store["nodes"][nid], "closer", "done", T0 + 30, why="shipped")
+        jd.rollup_status(store, session_closed=True, now=T0 + 30)
+        jd.save_goals(SID, store)
+        self.assertEqual(len(store["seams"]), 1, "premise: the settle published a seam")
+        head, tail = jd._segs(turn, store)
+        self.assertEqual(self._units(), [head["id"], tail["id"], turn["id"]], "the work after the settle is a unit of its own")
+        o2 = json.loads(memo.read_text())
+        self.assertEqual((o2["key"], o2["capKey"]), (o1["key"], o1["capKey"]), "neither file the memo keyed on moved")
+
+    def test_a_store_write_that_leaves_the_seams_alone_serves_the_memo(self):
+        self._tail_store()
+        v1 = self._units()
+        memo = jd.PCACHE / (SID + ".json")
+        o = json.loads(memo.read_text())
+        self.assertIsNone(o.pop("seamKey", None), "no seam")
+        memo.write_text(json.dumps(o))                             # an entry from before the field, for a store with no seam
+        store = jd.load_goals(SID)
+        next(iter(store["nodes"].values()))["text"] = "Start the work, retitled"
+        jd.save_goals(SID, store)
+        real, calls = jd._ready_tasks, []
+        jd._ready_tasks = lambda *a, **k: calls.append(1) or real(*a, **k)
+        try:
+            self.assertEqual(self._units(), v1)
+        finally:
+            jd._ready_tasks = real
+        self.assertEqual(calls, [], "served: nothing the tasks read has moved")
+
 if __name__ == "__main__":
     unittest.main()

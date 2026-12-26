@@ -600,7 +600,9 @@ class _PerfStats:
                                    (_goals_memo_report: hit, miss, fail, evict, punch, skip, entries,
                                    bytes, unowned), the pusher's shared read-only store cache
                                    (judge.shared_store_stats) and the write-moment chain memo
-                                   (judge.chain_memo_stats); intrMarks / statesOverlay: the
+                                   (judge.chain_memo_stats); leafRewind: the rewind check's leaf
+                                   answered from those verdicts, its checks and differences
+                                   (judge.leaf_rewind_stats); intrMarks / statesOverlay: the
                                    interrupt-marks memo (_intr_marks_memo_report: hit, miss, evict,
                                    entries) and the awaiting overlay's states-log fold
                                    (_states_overlay_report: hit, append, refold, fail, evict,
@@ -1463,7 +1465,8 @@ class _PerfStats:
         # interrupt-marks memo and the awaiting overlay's states-log fold, each with its counters and occupancy.
         memos = {}
         for key, read in (("pass", _goals_memo_report), ("shared", jd.shared_store_stats),
-                          ("chain", jd.chain_memo_stats), ("courierSkip", jd.courier_skip_stats),
+                          ("chain", jd.chain_memo_stats), ("leafRewind", jd.leaf_rewind_stats),   # the rewind check's leaf answered from the chain's verdicts (2026-12-25)
+                          ("courierSkip", jd.courier_skip_stats),
                           ("backref", jd.backref_memo_stats), ("captions", jd.captions_memo_stats),
                           ("goalArchive", jd.goal_archive_memo_stats), ("plannerSkip", jd.planner_skip_stats),
                           ("liftGate", _lift_gate_report), ("bgTops", _bg_tops_report),
@@ -14399,9 +14402,17 @@ def _tick_job_done(job, s, st):
     if st is None:
         return                                # no key could be taken (an unproved ledger): nothing is recorded (T401 (3) round two)
     _jobs_gate_key(s.get("sid"), True)        # (the jobs pass's gate: the evaluation is on record)
-    key = (job, str(s.get("sid") or ""))
+    _tick_seen_keep((job, str(s.get("sid") or "")), st)
+
+
+def _tick_seen_keep(key, value):
+    """The memo's entry, and the file due for a write, when the value is another one than it holds. A session that waits on an agent
+    is looked at on every pass and said the same each time, and the file was written again on nearly every pass (1,774 of 1,799,
+    2026-12-25), each write moving the state directory's stamp under those who watch it."""
     with _TICK_SEEN_LOCK:
-        _TICK_SEEN[key] = st
+        if key in _TICK_SEEN and tuple(_TICK_SEEN[key]) == tuple(value):
+            return
+        _TICK_SEEN[key] = value
         _TICK_SEEN_DIRTY[0] = True
         if len(_TICK_SEEN) > 4096:            # bounded by jobs × sessions; never unbounded
             _TICK_SEEN.clear()
@@ -14594,12 +14605,7 @@ def _nudge_look_done(s, st, notes, verdict):
     _jobs_gate_flip(flip)                             #  due (None, or a flip already passed: the memo refuses to serve, as it does a
     if verdict == "closer-unsettled" and not getattr(jd, "CLOSER_ON", True):
         _jobs_gate_owe("closer")                      #  verdict recorded under the closer toggle read with it off)
-    key = ("auto-nudge", str(s.get("sid") or ""))
-    with _TICK_SEEN_LOCK:
-        _TICK_SEEN[key] = tuple(st) + (flip, verdict if isinstance(verdict, str) else None)
-        _TICK_SEEN_DIRTY[0] = True
-        if len(_TICK_SEEN) > 4096:
-            _TICK_SEEN.clear()
+    _tick_seen_keep(("auto-nudge", str(s.get("sid") or "")), tuple(st) + (flip, verdict if isinstance(verdict, str) else None))
 
 
 _load_tick_seen()               # the previous kernel's last evaluations, if it left them
@@ -38190,13 +38196,29 @@ def _bg_service_descs(sid, path):
     return [t["desc"] or "background task" for t in services]
 
 
-_task_seg_cache = {}          # (fsid, toolUseId) -> seg id — a launch's segment never changes (positives only)
+_task_seg_cache = {}          # (fsid, toolUseId) -> (seg id, its turn's id, _launch_turn_face of that turn): positives only
 
 
-def _seg_of_tool_uses(ps, store, tool_ids):
+def _launch_turn_face(turn, store):
+    """What moves the segment ids of one turn: how many atoms it holds and which is the last, and the seams that fall inside it (the
+    count alone can stand while a first message replaces another, or an idle span drops out as one comes in). A launch does not
+    keep its segment for good (2026-12-25): a turn that began without a prompt (work going on after a compaction) is one
+    segment named after its first record, and takes the name of the first input that reaches it, a message sent into the
+    running turn; and a seam stamped later cuts a launch after it off into a tail with a name of its own. The judge places
+    the segment under its new name, so an id remembered from before was found nowhere and the launch read as never placed
+    until the kernel restarted: its card, tab and lane counted an agent that had just ended, or waited on a service."""
+    t0, end, atoms = turn.get("t") or 0, turn.get("end") or 0, turn["atoms"]
+    uuids = turn.get("uuids") if turn.get("pre") else None          # a restored turn's, read without building an atom
+    last = uuids[-1] if uuids else atoms[-1].get("uuid") if len(atoms) else None
+    return (len(atoms), last, tuple(s.get("t") for s in (store or {}).get("seams") or ()
+                                      if isinstance(s, dict) and t0 < (s.get("t") or 0) < end))
+
+
+def _seg_of_tool_uses(ps, store, tool_ids, turns=None):
     """{tool_use id: segment id} for the assistant tool_use blocks in `tool_ids` — which SEGMENT launched
     each one. Newest turns first (a live task's launch is almost always recent) with an early exit once
-    every id is found; seam-aware (_segs_seam) so the ids match the judge's placement keys."""
+    every id is found; seam-aware (_segs_seam) so the ids match the judge's placement keys. `turns`, when given,
+    takes the turn each was found in."""
     found, want = {}, set(tool_ids)
     for turn in reversed(ps.get("turns") or []):
         if not want:
@@ -38214,6 +38236,8 @@ def _seg_of_tool_uses(ps, store, tool_ids):
                         #                                    hydrated every prose-only answer the walk met)
                         found[tid] = seg["id"]
                         want.discard(tid)
+                        if turns is not None:
+                            turns[tid] = turn
     return found
 
 
@@ -38262,8 +38286,8 @@ def _placed_via_index(placements, idx, seg_id):
 
 def _bg_placed_tops(sid, path, tids, store=None):
     """{tid: owning top node id} for the live background-task launches the JUDGE has PLACED: launch
-    tool_use id -> the transcript segment holding it (_seg_of_tool_uses via _task_seg_cache: a launch's
-    segment never changes) -> the store's placement for that segment, under the four suffixes
+    tool_use id -> the transcript segment holding it (_seg_of_tool_uses via _task_seg_cache, for as long as
+    the launch's turn is as it was then: _launch_turn_face) -> the store's placement for that segment, under the four suffixes
     jd._placement_of accepts, read from a per-store index (_placement_index) -> the placed node's top
     ancestor.
 
@@ -38271,9 +38295,8 @@ def _bg_placed_tops(sid, path, tids, store=None):
     unplaced, no goal store, unreadable evidence): the AWAITED-conservative default every consumer
     keys on.
 
-    The answer is a function of (the parse object, the store object, the _task_seg_cache positives, which
-    rest on the standing "a launch's segment never changes" assumption), and the memo is keyed on exactly
-    those two objects: _BG_TOPS_CACHE[sid] = (ps, store, {tid: top or None}) holds every tid asked so far
+    The answer is a function of the parse object and the store object (but for a launch no longer in the tree,
+    which keeps the segment it was last seen in), and the memo is keyed on exactly those two objects: _BG_TOPS_CACHE[sid] = (ps, store, {tid: top or None}) holds every tid asked so far
     under one (parse, store) pair, a hit iff both objects in hand ARE the entry's. Identity, not a stat: the
     awaiting lift asks with every task id the transcript records and the feed with the live ids, a subset
     that is often empty, so one map answers both and the feed's ask never evicts the lift's fill; and a
@@ -38350,18 +38373,23 @@ def _bg_placed_tops(sid, path, tids, store=None):
             if shared:
                 _PLACEMENT_IDX[sid] = (store, idx)
         todo = tids if known is None else tuple(t for t in tids if t not in known)
-        need = [t for t in todo if (sid, t) not in _task_seg_cache]
+        held = {t: got for t in todo if (got := _task_seg_cache.get((sid, t))) is not None}
+        by_id = {t["id"]: t for t in ps.get("turns") or []} if held and ps else {}
+        # looked up: a launch not seen yet, and one whose turn has grown or been cut since (one no longer in the tree keeps
+        # the segment it had)
+        need = [t for t in todo if t not in held or (turn := by_id.get(held[t][1])) is None or _launch_turn_face(turn, store) != held[t][2]]
         if need and ps and nodes:
-            found = _seg_of_tool_uses(ps, store, need)
+            at = {}
+            found = _seg_of_tool_uses(ps, store, need, at)
             for tid, sgid in found.items():
-                _task_seg_cache[(sid, tid)] = sgid
+                held[tid] = _task_seg_cache[(sid, tid)] = (sgid, at[tid]["id"], _launch_turn_face(at[tid], store))
             _bg_tops_bump("walk")
             if len(found) < len(need):
                 _bg_tops_bump("walk_neg")
         fill = dict(known) if known is not None else {}
         for tid in todo:
             fill[tid] = None
-            sgid = _task_seg_cache.get((sid, tid))
+            sgid = (held.get(tid) or ("",))[0]
             if not sgid:
                 continue                             # unresolvable launch -> unplaced (see docstring)
             nid = None
@@ -45608,6 +45636,15 @@ def _compacting_optimistic(sid, session, now):
     return True
 
 
+def _compacting_word(sid):
+    """The session's own backend's word on whether it is compacting: True, False, or None where it has none."""
+    try:
+        be = Sessions.backend_for(sid)
+        return be.compacting(sid) if be is not None else None
+    except Exception:
+        return None
+
+
 def _compacting(sid, st, session, now, since):
     """Whether the session is REALLY compacting — corroborating the live row's compacting state / the
     optimistic flag against the EVENT MODEL. The rule comes from the tmux backend's hook (removed 2026-09-11),
@@ -45621,11 +45658,7 @@ def _compacting(sid, st, session, now, since):
     # /compact-delivery → boundary/settle events) is the ground truth — no optimistic 180s cap that stranded
     # parked ops when /compact found nothing to compact. None → this backend has no such signal → the
     # row-state + optimistic corroboration below, unchanged.
-    try:
-        be = Sessions.backend_for(sid)
-        bc = be.compacting(sid) if be is not None else None
-    except Exception:
-        bc = None
+    bc = _compacting_word(sid)
     if bc is not None:
         return bc
     if not (st == "compacting" or _compacting_optimistic(sid, session, now)):
@@ -45790,6 +45823,9 @@ def _compacting_now(sid, tm=None, path=_PATH_UNRESOLVED):
     threads). A caller holding a listing-wide sid→path map passes the row's path; None means "no
     transcript", exactly _path_of's miss."""
     sid = str(sid)
+    bc = _compacting_word(sid)                # it settles the matter wherever there is one (_compacting), and the path and the
+    if bc is not None:                        # parse behind the other answer were looked up all the same, some twelve times a
+        return bc                             # push and a pass (2026-12-25)
     if tm is None:
         tm = _live_map().get(sid)
     if path is _PATH_UNRESOLVED:

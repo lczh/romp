@@ -13,7 +13,7 @@ The month-long port was not started. The staged path at the end of this doc was,
 | The feed's parts | the per-session derivation in `build_feed` | compared on the live kernel; can serve (`rust-shadow`) | M2.5, M2.6 |
 | Timeline lanes, chat rows, judge units | parts of `build_timeline`, `build_session`, `judge.py` | compared on the live kernel | M2.7 to M2.13 |
 | The parsed transcript | about 3,500 lines of `event_model.py` | compared on the live kernel (`rust-tree`) | M3.1 |
-| Mail service | `postal_service.py`, but for mail between hosts | written, off (`rust-mail`) | P1 |
+| Mail service | `postal_service.py`, but for mail between hosts | the commands and hooks run since 2026-12-25 (`rust-mail`: `clients`); a session's server and the bus written, off | P1 |
 | Server, pusher, drivers, judges, jobs | most of `kernel.py`, `sdk_backend.py`, `judge.py`, `codex_backend.py` | not begun | |
 
 **What was learned.**
@@ -22,12 +22,12 @@ The month-long port was not started. The staged path at the end of this doc was,
 - Rust pays where a whole process becomes Rust: a session's host 1.4 MB against 25, a turn-end mail check 52 ms against 156, the list of agents 268 ms against 790.
 - Comparing finds faults in both. Each piece had an independent review after its own tests were clean, and each review found something. Several of the faults were in Python and were fixed there first.
 
-**The order from here, recommended and not yet decided by the owner.** Whole processes before more pieces inside the kernel:
+**What comes next, after both candidates were measured (2026-12-25).** Neither is worth building for speed:
 
-1. Turn on what is written, one word at a time, each after a clean day: the feed's parts, then mail (`clients`, `mcp`, `bus`).
-2. The judges. They can already run as a process of their own (`judges-process`, off by default), 22,000 lines with prompts as their output, so the two can be compared by hash without a model call. In that process they hold a second copy of the transcripts, which Rust would not.
-3. The read side as a server: the page's feed, timeline and chat sent from the Rust process itself, with the kernel giving it only what is live. That is what takes the exchange out of the path. It needs the parsed transcript (M3.1) served first.
-4. The drivers, the pusher and the jobs, last: the largest part, and the one where a fault costs a session's turn.
+- **The judges** ([measured](rust-judges.md)): all of them together take 1.4% of a core on a quiet board and up to 3.7% on a busy one, and two thirds of the quiet part was the same files read again at every pass. Five small Python changes take that. A port would be up to 15,000 lines and leave 3,800 of the Python ones in both languages while the kernel is Python, since the kernel writes the same goal stores at 17 places.
+- **The pages sent by Rust** ([design and review](rust-page-server.md)): most of the wait it was meant to remove was a sleep that ran past its end, fixed in Python. What is left does not come with its first steps.
+
+So: turn on what is written, one word at a time, each after a clean day (the feed's parts, once the difference of 2026-12-25 is explained; mail). Look for work the kernel does twice, in Python. Go on with Rust where a whole process can become Rust, or once a kernel without Python is decided on for its own sake; then the goal store changes hands once, late, together with the kernel's own writers.
 
 The estimate below, a month with 10 to 15 lanes, is not confirmed by this: at most three lanes ran.
 

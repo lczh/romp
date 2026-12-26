@@ -676,7 +676,9 @@ permission/API-error floors: one interrupt at a time, the present event first.
   unroll-heal: a top left rolled up with settle rows and no done in its
   diary, given one reopen row so it can be judged again, gate-stamp: the
   evidence gate could not write a tier's stamp after a complete run, so the
-  session stays due, and the eight `*-unreadable` kinds of the gate's side
+  session stays due, leaf-rewind-differs: the rewind check's two readings of
+  one transcript disagreed, counts only, once per process, after which each
+  transcript is walked as before, and the eight `*-unreadable` kinds of the gate's side
   files, states-unreadable, cleared-unreadable, stall-unreadable,
   captions-unreadable, episodes-unreadable, marker-unreadable,
   archive-unreadable and reg-unreadable: a file the gate stat'd or read by

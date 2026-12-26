@@ -278,6 +278,86 @@ class PlacedTops(unittest.TestCase):
         self.assertEqual(km._bg_placed_tops(SID, self.path, ["t1"]), {"t1": TOP_B})
         self.assertEqual(self._delta("sh", "compare_miss"), 1, "the shared cache saw the bytes move")
 
+    # ---- a launch's segment takes another name: the remembered one is not used (2026-12-25) ----
+    def _reads(self, ids):
+        """What the memo answers, and what it answers with nothing remembered: they must be the same."""
+        got = km._bg_placed_tops(SID, self.path, ids)
+        kept = dict(km._task_seg_cache)
+        km._task_seg_cache.clear(); km._BG_TOPS_CACHE.clear()
+        fresh = km._bg_placed_tops(SID, self.path, ids)
+        km._BG_TOPS_CACHE.clear(); km._task_seg_cache.update(kept)
+        return got, fresh
+
+    def test_a_turn_without_a_prompt_takes_the_name_of_the_first_message_sent_into_it(self):
+        """Work that goes on after a compaction is a turn with no prompt, whose one segment is named after its first record until a
+        message reaches the running turn. Two agents launched before the message were asked about under the first name; the judge
+        placed them under the second. When one ended, in the instant between its stop and its task's end, its launch still read as
+        never placed, and the card, the tab and the lane counted it: "2 background agents still working"."""
+        a1, a2 = "a" + "1" * 16, "a" + "2" * 16
+        recs = [_prompt("p1", T0, "start"), dict(_dispatch("t0", T0 + 5)), _ack("t0", T0 + 6),
+                {"type": "system", "subtype": "compact_boundary", "timestamp": _iso(T0 + 50), "uuid": "cut", "parentUuid": None,
+                 "content": "Conversation compacted", "compactMetadata": {"trigger": "auto", "preTokens": 9}},
+                _dispatch("t1", T0 + 60), _ack("t1", T0 + 61), _dispatch("t2", T0 + 70), _ack("t2", T0 + 71)]
+        self._transcript(recs)
+        self._save({})
+        self.assertEqual(km._bg_placed_tops(SID, self.path, ["t1", "t2"]), {}, "the judge has not spoken")
+        first = km._seg_of_tool_uses(km._parse(self.path, SID, NOW), {}, ["t1", "t2"])
+        recs.append({"type": "attachment", "timestamp": _iso(T0 + 80), "uuid": "q1", "parentUuid": None,
+                     "attachment": {"type": "queued_command", "prompt": "look at this as well", "commandMode": "prompt"}})
+        self._transcript(recs)
+        then = km._seg_of_tool_uses(km._parse(self.path, SID, NOW), {}, ["t1", "t2"])
+        self.assertNotEqual(jd._seg_key(first["t1"]), jd._seg_key(then["t1"]), "precondition: the same launch, another name")
+        self._save({then["t1"]: SUB_A})
+        self.assertEqual(self._reads(["t1", "t2"]), ({"t1": TOP_A, "t2": TOP_A},) * 2)
+        row = {"state": "waiting", "subagents": [{"type": "x", "since": T0 + 70, "agentId": a2}],      # the first has stopped...
+               "bgTasks": [{"desc": "one", "type": "local_agent", "since": T0 + 60, "toolUseId": "t1", "taskId": a1},    # ...its task not yet
+                           {"desc": "two", "type": "local_agent", "since": T0 + 70, "toolUseId": "t2", "taskId": a2}]}
+        saved = km._live_map
+        km._live_map = lambda: {SID: row}
+        try:
+            self.assertEqual(km._session_awaiting(SID, self.path, True)["why"], "1 background agent still working")
+        finally:
+            km._live_map = saved
+
+    def test_a_first_message_that_replaces_another_renames_it_too(self):
+        """The turn then holds as many atoms as before (the review of 2026-12-25): which is the last says so."""
+        def sent(uid, words, t):
+            return {"type": "attachment", "timestamp": _iso(t), "uuid": uid, "parentUuid": None,
+                    "attachment": {"type": "queued_command", "prompt": words, "commandMode": "prompt"}}
+        recs = [_prompt("p1", T0, "start"), _dispatch("t0", T0 + 5), _ack("t0", T0 + 6),
+                {"type": "system", "subtype": "compact_boundary", "timestamp": _iso(T0 + 50), "uuid": "cut", "parentUuid": None,
+                 "content": "Conversation compacted", "compactMetadata": {"trigger": "auto", "preTokens": 9}},
+                _dispatch("t1", T0 + 60), _ack("t1", T0 + 61)]
+        names, counts = [], []
+        for uid, words, t in (("q1", "look at this", T0 + 80), ("q2", "no, at that", T0 + 90)):
+            self._transcript(recs + [sent(uid, words, t)])
+            ps = km._parse(self.path, SID, NOW)
+            names.append(km._seg_of_tool_uses(ps, {}, ["t1"])["t1"]); counts.append(len(ps["turns"][-1]["atoms"]))
+            self._save({names[-1]: SUB_A})
+            self.assertEqual(self._reads(["t1"]), ({"t1": TOP_A},) * 2, uid)
+        self.assertEqual((counts[0] == counts[1], jd._seg_key(names[0]) == jd._seg_key(names[1])), (True, False), "precondition")
+
+    def test_a_seam_stamped_later_moves_the_launches_after_it_to_a_segment_of_their_own(self):
+        self.assertEqual(km._bg_placed_tops(SID, self.path, ["t2", "t3"]), {"t2": TOP_B, "t3": TOP_B})
+        store = jd.load_goals(SID)
+        store["seams"] = [{"t": T0 + 115, "top": TOP_B, "text": "", "segs": [jd._seg_key(self.seg2)]}]   # settled between the two
+        tail = km._seg_of_tool_uses(km._parse(self.path, SID, NOW), store, ["t3"])["t3"]
+        self.assertNotEqual(jd._seg_key(tail), jd._seg_key(self.seg2), "precondition: the later launch is in the tail")
+        store["placements"][tail] = SUB_A
+        jd.save_goals(SID, store)
+        self.assertEqual(self._reads(["t1", "t2", "t3"]), ({"t1": TOP_A, "t2": TOP_B, "t3": TOP_A},) * 2)
+
+    def test_a_launch_of_a_turn_that_stands_is_not_looked_for_again(self):
+        def add(rec):
+            with open(self.path, "a") as f:
+                f.write(json.dumps(rec) + "\n")
+        add({"type": "assistant", "timestamp": _iso(T0 + 130), "uuid": "done", "parentUuid": "ut3",
+             "message": {"role": "assistant", "stop_reason": "end_turn", "content": [{"type": "text", "text": "Both are out."}]}})
+        km._bg_placed_tops(SID, self.path, ["t1", "t2"])
+        add(dict(_prompt("p3", T0 + 200, "one more thing"), parentUuid="done"))
+        self.assertEqual(km._bg_placed_tops(SID, self.path, ["t1", "t2"]), {"t1": TOP_A, "t2": TOP_B})
+        self.assertEqual((self._delta("bg", "miss"), self._delta("bg", "walk")), (2, 1), "another parse, the same turns: one walk")
+
     # ---- what is never published ----
     def test_a_writer_copy_is_computed_on_and_never_published(self):
         w = jd.load_goals(SID)
