@@ -38193,13 +38193,26 @@ def _bg_service_descs(sid, path):
     return [t["desc"] or "background task" for t in services]
 
 
-_task_seg_cache = {}          # (fsid, toolUseId) -> seg id — a launch's segment never changes (positives only)
+_task_seg_cache = {}          # (fsid, toolUseId) -> (seg id, its turn's id, _launch_turn_face of that turn): positives only
 
 
-def _seg_of_tool_uses(ps, store, tool_ids):
+def _launch_turn_face(turn, store):
+    """What moves the segment ids of one turn: how many atoms it holds, and the seams that fall inside it. A launch does not
+    keep its segment for good (2026-12-25): a turn that began without a prompt (work going on after a compaction) is one
+    segment named after its first record, and takes the name of the first input that reaches it, a message sent into the
+    running turn; and a seam stamped later cuts a launch after it off into a tail with a name of its own. The judge places
+    the segment under its new name, so an id remembered from before was found nowhere and the launch read as never placed
+    until the kernel restarted: its card, tab and lane counted an agent that had just ended, or waited on a service."""
+    t0, end = turn.get("t") or 0, turn.get("end") or 0
+    return (len(turn["atoms"]), tuple(s.get("t") for s in (store or {}).get("seams") or ()
+                                      if isinstance(s, dict) and t0 < (s.get("t") or 0) < end))
+
+
+def _seg_of_tool_uses(ps, store, tool_ids, turns=None):
     """{tool_use id: segment id} for the assistant tool_use blocks in `tool_ids` — which SEGMENT launched
     each one. Newest turns first (a live task's launch is almost always recent) with an early exit once
-    every id is found; seam-aware (_segs_seam) so the ids match the judge's placement keys."""
+    every id is found; seam-aware (_segs_seam) so the ids match the judge's placement keys. `turns`, when given,
+    takes the turn each was found in."""
     found, want = {}, set(tool_ids)
     for turn in reversed(ps.get("turns") or []):
         if not want:
@@ -38217,6 +38230,8 @@ def _seg_of_tool_uses(ps, store, tool_ids):
                         #                                    hydrated every prose-only answer the walk met)
                         found[tid] = seg["id"]
                         want.discard(tid)
+                        if turns is not None:
+                            turns[tid] = turn
     return found
 
 
@@ -38265,8 +38280,8 @@ def _placed_via_index(placements, idx, seg_id):
 
 def _bg_placed_tops(sid, path, tids, store=None):
     """{tid: owning top node id} for the live background-task launches the JUDGE has PLACED: launch
-    tool_use id -> the transcript segment holding it (_seg_of_tool_uses via _task_seg_cache: a launch's
-    segment never changes) -> the store's placement for that segment, under the four suffixes
+    tool_use id -> the transcript segment holding it (_seg_of_tool_uses via _task_seg_cache, for as long as
+    the launch's turn is as it was then: _launch_turn_face) -> the store's placement for that segment, under the four suffixes
     jd._placement_of accepts, read from a per-store index (_placement_index) -> the placed node's top
     ancestor.
 
@@ -38274,9 +38289,8 @@ def _bg_placed_tops(sid, path, tids, store=None):
     unplaced, no goal store, unreadable evidence): the AWAITED-conservative default every consumer
     keys on.
 
-    The answer is a function of (the parse object, the store object, the _task_seg_cache positives, which
-    rest on the standing "a launch's segment never changes" assumption), and the memo is keyed on exactly
-    those two objects: _BG_TOPS_CACHE[sid] = (ps, store, {tid: top or None}) holds every tid asked so far
+    The answer is a function of the parse object and the store object (but for a launch no longer in the tree,
+    which keeps the segment it was last seen in), and the memo is keyed on exactly those two objects: _BG_TOPS_CACHE[sid] = (ps, store, {tid: top or None}) holds every tid asked so far
     under one (parse, store) pair, a hit iff both objects in hand ARE the entry's. Identity, not a stat: the
     awaiting lift asks with every task id the transcript records and the feed with the live ids, a subset
     that is often empty, so one map answers both and the feed's ask never evicts the lift's fill; and a
@@ -38353,18 +38367,23 @@ def _bg_placed_tops(sid, path, tids, store=None):
             if shared:
                 _PLACEMENT_IDX[sid] = (store, idx)
         todo = tids if known is None else tuple(t for t in tids if t not in known)
-        need = [t for t in todo if (sid, t) not in _task_seg_cache]
+        held = {t: got for t in todo if (got := _task_seg_cache.get((sid, t))) is not None}
+        by_id = {t["id"]: t for t in ps.get("turns") or []} if held and ps else {}
+        # looked up: a launch not seen yet, and one whose turn has grown or been cut since (one no longer in the tree keeps
+        # the segment it had)
+        need = [t for t in todo if t not in held or (turn := by_id.get(held[t][1])) is None or _launch_turn_face(turn, store) != held[t][2]]
         if need and ps and nodes:
-            found = _seg_of_tool_uses(ps, store, need)
+            at = {}
+            found = _seg_of_tool_uses(ps, store, need, at)
             for tid, sgid in found.items():
-                _task_seg_cache[(sid, tid)] = sgid
+                held[tid] = _task_seg_cache[(sid, tid)] = (sgid, at[tid]["id"], _launch_turn_face(at[tid], store))
             _bg_tops_bump("walk")
             if len(found) < len(need):
                 _bg_tops_bump("walk_neg")
         fill = dict(known) if known is not None else {}
         for tid in todo:
             fill[tid] = None
-            sgid = _task_seg_cache.get((sid, tid))
+            sgid = (held.get(tid) or ("",))[0]
             if not sgid:
                 continue                             # unresolvable launch -> unplaced (see docstring)
             nid = None
