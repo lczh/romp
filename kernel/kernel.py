@@ -38200,14 +38200,17 @@ _task_seg_cache = {}          # (fsid, toolUseId) -> (seg id, its turn's id, _la
 
 
 def _launch_turn_face(turn, store):
-    """What moves the segment ids of one turn: how many atoms it holds, and the seams that fall inside it. A launch does not
+    """What moves the segment ids of one turn: how many atoms it holds and which is the last, and the seams that fall inside it (the
+    count alone can stand while a first message replaces another, or an idle span drops out as one comes in). A launch does not
     keep its segment for good (2026-12-25): a turn that began without a prompt (work going on after a compaction) is one
     segment named after its first record, and takes the name of the first input that reaches it, a message sent into the
     running turn; and a seam stamped later cuts a launch after it off into a tail with a name of its own. The judge places
     the segment under its new name, so an id remembered from before was found nowhere and the launch read as never placed
     until the kernel restarted: its card, tab and lane counted an agent that had just ended, or waited on a service."""
-    t0, end = turn.get("t") or 0, turn.get("end") or 0
-    return (len(turn["atoms"]), tuple(s.get("t") for s in (store or {}).get("seams") or ()
+    t0, end, atoms = turn.get("t") or 0, turn.get("end") or 0, turn["atoms"]
+    uuids = turn.get("uuids") if turn.get("pre") else None          # a restored turn's, read without building an atom
+    last = uuids[-1] if uuids else atoms[-1].get("uuid") if len(atoms) else None
+    return (len(atoms), last, tuple(s.get("t") for s in (store or {}).get("seams") or ()
                                       if isinstance(s, dict) and t0 < (s.get("t") or 0) < end))
 
 

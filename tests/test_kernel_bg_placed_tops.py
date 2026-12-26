@@ -319,6 +319,24 @@ class PlacedTops(unittest.TestCase):
         finally:
             km._live_map = saved
 
+    def test_a_first_message_that_replaces_another_renames_it_too(self):
+        """The turn then holds as many atoms as before (the review of 2026-12-25): which is the last says so."""
+        def sent(uid, words, t):
+            return {"type": "attachment", "timestamp": _iso(t), "uuid": uid, "parentUuid": None,
+                    "attachment": {"type": "queued_command", "prompt": words, "commandMode": "prompt"}}
+        recs = [_prompt("p1", T0, "start"), _dispatch("t0", T0 + 5), _ack("t0", T0 + 6),
+                {"type": "system", "subtype": "compact_boundary", "timestamp": _iso(T0 + 50), "uuid": "cut", "parentUuid": None,
+                 "content": "Conversation compacted", "compactMetadata": {"trigger": "auto", "preTokens": 9}},
+                _dispatch("t1", T0 + 60), _ack("t1", T0 + 61)]
+        names, counts = [], []
+        for uid, words, t in (("q1", "look at this", T0 + 80), ("q2", "no, at that", T0 + 90)):
+            self._transcript(recs + [sent(uid, words, t)])
+            ps = km._parse(self.path, SID, NOW)
+            names.append(km._seg_of_tool_uses(ps, {}, ["t1"])["t1"]); counts.append(len(ps["turns"][-1]["atoms"]))
+            self._save({names[-1]: SUB_A})
+            self.assertEqual(self._reads(["t1"]), ({"t1": TOP_A},) * 2, uid)
+        self.assertEqual((counts[0] == counts[1], jd._seg_key(names[0]) == jd._seg_key(names[1])), (True, False), "precondition")
+
     def test_a_seam_stamped_later_moves_the_launches_after_it_to_a_segment_of_their_own(self):
         self.assertEqual(km._bg_placed_tops(SID, self.path, ["t2", "t3"]), {"t2": TOP_B, "t3": TOP_B})
         store = jd.load_goals(SID)

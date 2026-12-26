@@ -3509,7 +3509,7 @@ def _launch_error_of(state_dir: Path, sid: str) -> dict | None:
     p = _reg_path(state_dir, sid)
     try:
         st = p.stat()
-    except OSError:
+    except (OSError, ValueError):                       # ValueError: a name no file can have
         return None
     key, held = (st.st_mtime_ns, st.st_size, st.st_ino, st.st_ctime_ns), _LAUNCH_ERRORS.get(str(p))
     if held is not None and held[0] == key:
