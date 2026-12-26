@@ -231,6 +231,17 @@ class RestoreServesTheDocumentFromMemory(_Documented):
         self.assertSameConversation(got, self.cold())
 
 
+class TheMemoIsForTheBoot(_Documented):
+    def test_once_closed_it_is_empty_and_a_restore_reads_the_document_itself(self):
+        self.addCleanup(em._ASM_DOC_MEMO_CLOSED.__setitem__, 0, False)
+        em._asm_doc_memo_put("a-document", (10, 1), {"atoms": []})
+        self.assertIn("a-document", em._ASM_DOC_MEMO)
+        em.asm_doc_memo_close()
+        self.assertEqual((em._ASM_DOC_MEMO, em._ASM_DOC_MEMO_BYTES[0]), ({}, 0))
+        em._asm_doc_memo_put("a-document", (10, 1), {"atoms": []})
+        self.assertEqual((em._ASM_DOC_MEMO, em._ASM_DOC_MEMO_BYTES[0]), ({}, 0), "and takes no more")
+
+
 class AMemoizedDocumentIsStillVerified(_Documented):
     def test_a_leaf_rewritten_under_the_cut_refuses_the_memoized_document(self):
         """The memo serves the decode alone: the load's checks run on a memoized document as on a fresh one. A byte of a

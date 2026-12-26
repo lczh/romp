@@ -111,6 +111,46 @@ class ListSurface(Restored):
         self.assertEqual(em.asm_index_stats()["materialized"], sum(len(s["atoms"]) for i in range(tree["cutTurn"]) for s in em.segments(tree["turns"][i])) and em.asm_index_stats()["materialized"], "segments build their slices only")
 
 
+class Passing(Restored):
+    """A reader that looks at each atom once and keeps a result of its own (em.passing): what it looked at does not stay (2026-12-26:
+    the feed's first build left 87,000 atoms, about 150 MB, in a live kernel)."""
+
+    def _turn(self, tree):
+        return max((tree["turns"][i] for i in range(tree["cutTurn"])), key=lambda t: len(t["atoms"]))
+
+    def test_the_atoms_are_the_lists_own_and_none_is_kept(self):
+        _, _, tree = self.restored_tree()
+        atoms = self._turn(tree)["atoms"]
+        looked = [dict(a) for a in em.passing(atoms)]
+        self.assertGreater(len(looked), 1)
+        self.assertEqual(em.asm_index_stats()["materialized"], 0, "nothing built stays")
+        self.assertEqual(em.asm_index_stats()["resident"], 0)
+        built = atoms[0]
+        self.assertIs(next(em.passing(atoms)), built, "one the list holds is that one")
+        self.assertEqual([dict(a) for a in atoms], looked)
+        self.assertEqual(list(em.passing([1, 2])), [1, 2], "a plain list is read as it is")
+
+    def test_a_segments_view_keeps_what_it_read_for_its_next_readers_and_the_turn_keeps_nothing(self):
+        _, _, tree = self.restored_tree()
+        atoms = self._turn(tree)["atoms"]
+        view = atoms[0:len(atoms)]
+        first = list(em.passing(view))
+        decodes = em.asm_index_stats()["rowDecodes"]
+        self.assertTrue(all(a is b for a, b in zip(view, first)), "the view's own")
+        self.assertTrue(all(a is b for a, b in zip(em.passing(view), first)))
+        self.assertEqual(em.asm_index_stats()["rowDecodes"], decodes, "read once")
+        self.assertEqual(em.asm_index_stats()["materialized"], 0)
+
+    def test_the_interrupt_tally_decodes_a_row_that_is_no_users_once(self):
+        _, _, tree = self.restored_tree()
+        turns = [tree["turns"][i]["atoms"] for i in range(tree["cutTurn"])]
+        first = [t.user_facts() for t in turns]
+        decodes = em.asm_index_stats()["rowDecodes"]
+        self.assertGreater(decodes, 0)
+        self.assertEqual([t.user_facts() for t in turns], first)
+        self.assertEqual(em.asm_index_stats()["rowDecodes"], decodes, "the second tally decodes nothing")
+
+
 class Eviction(Restored):
     def test_eviction_drops_the_memo_and_a_rebuilt_atom_equals_the_first(self):
         path, whole, tree = self.restored_tree("author_kinds")

@@ -7868,6 +7868,16 @@ def _mat_trim():
             # reference counting when the slot drops it, frozen or not, so an unfreeze reclaim would collect nothing.
 
 
+def passing(atoms):
+    """Iterate `atoms` for a reader that looks at each once and keeps a result of its own (a uuid, a flag, a time): a pre-cut atom
+    not built yet is built for the look and dropped, where the list itself would keep it for the life of the process. The feed's
+    first build looked at every atom of every restored session for its anchors, and the 87,000 dicts it left were about 150 MB of
+    a live kernel (2026-12-26). Freed later they gave little back, scattered among what stayed: they are not kept to begin with.
+    The atom is as the list gives it; one the reader holds or writes to is not the list's."""
+    peek = getattr(atoms, "_peek", None)
+    return iter(atoms) if peek is None else map(peek, range(len(atoms)))
+
+
 class LazyIndex:
     """One restored session's pre-cut rows (T323 stage 4c): the document's atom rows kept as BYTES, decoded one at a time
     when a consumer reaches for an atom, through a process-wide LRU (_MAT_CAP). The record rows (identity, time, file,
@@ -7893,6 +7903,7 @@ class LazyIndex:
         files = doc.get("files")
         self.source_files = None if files is None else _source_files(files)   # the held view's own document, not the last
         #                                                                         restore's (_restore_prefix_atoms, 2026-09-17)
+        self._not_user = bytearray(len(self.rowb))        # 1 per row user_facts found to be no user record's: not decoded again for it
         self._user_facts = {}                             # the interrupt-marks tally's light facts by row (user_facts), bounded by _USER_FACTS_CAP
         self._built = 0                                   # the atoms of this index's lists the LRU registers, kept under _MAT_LOCK (_mat_count):
         #                                                   the heap block's live atoms, where the LRU's length also counts the dead slots of
@@ -7994,11 +8005,12 @@ class LazyIndex:
         type, uuid, t, author (the recorded scalars applied over the record row's fields, exactly as the build applies them)
         and lazy.ir (the interrupt flag), as a light dict that is never stored in the slot or the LRU; None for a row that
         is not a user record. What is cached: the USER rows' facts, per index in self._user_facts, cleared whole past
-        _USER_FACTS_CAP; a non-user row is re-decoded on every tally (a broken row refuses the document, see _row), so a
-        second tally over the same index decodes every non-user row again. That second tally is rare: the
-        kernel's identity memo answers a repeated tally over the same parse before this method runs, and a changed
-        transcript restores a new index. The gauge asmIndex.userFacts is the sum of the live indexes' caches, taken at
+        _USER_FACTS_CAP, and of every other row that it is none (a byte a row; a broken row refuses the document, see _row).
+        Until 2026-12-26 such a row was decoded again at every tally over the index, 2,750 an update on a replay of real
+        records, where no reader had built the atoms. The gauge asmIndex.userFacts is the sum of the live indexes' caches, taken at
         report time (asm_index_stats), so this hot path takes no lock but the row-decode counter's."""
+        if self._not_user[k]:
+            return None
         cache = self._user_facts
         f = cache.get(k)
         if f is not None:
@@ -8008,7 +8020,8 @@ class LazyIndex:
         tname = {"u": "user", "a": "assistant", "s": "system"}
         typ = sc.get("type") or (tname.get(self.records[ri][2], "user") if ri is not None else None)
         if typ != "user":
-            return None                                # not cached: only USER rows are kept (the bound below is over them)
+            self._not_user[k] = 1
+            return None
         rr = self.records[ri] if ri is not None else None
         lz = row.get("lz")
         facts = {"type": "user", "uuid": rr[0] if rr else None, "t": rr[5] if rr else 0,
@@ -8069,6 +8082,11 @@ class LazyAtoms(list):
                 minted.append(weakref.ref(self))          #  (a stand-in index in tests may carry no list of its own)
 
     # ── the build ──
+    def _peek(self, i):
+        """The atom at i as _at gives it, not kept when it is built here (passing)."""
+        a = list.__getitem__(self, i)
+        return a if a is not _UNMAT else self._index.build(self._rows[i])
+
     def _at(self, i):
         a = list.__getitem__(self, i)
         if a is not _UNMAT:
@@ -8273,6 +8291,15 @@ class _LazyView(LazyAtoms):
         list.__init__(self, [_UNMAT] * (stop - start))
         self._parent, self._off = parent, start
         self._index, self._rows = parent._index, parent._rows[start:stop]
+    def _peek(self, i):
+        """As the parent's, and kept in the view's own slot: the view goes with its build, and its next readers (the jump after
+        the anchors, the last text after both) find the atom there, whoever they are."""
+        a = list.__getitem__(self, i)
+        if a is _UNMAT:
+            a = self._parent._peek(self._off + i)
+            list.__setitem__(self, i, a)
+        return a
+
     def _at(self, i):
         a = list.__getitem__(self, i)
         if a is not _UNMAT:
@@ -8789,11 +8816,25 @@ def _asm_doc_memo_drop(key):
         _ASM_DOC_MEMO_BYTES[0] -= _asm_doc_memo_weight(old[0][0])
 
 
+_ASM_DOC_MEMO_CLOSED = [False]     # asm_doc_memo_close: the process is past its boot
+
+
+def asm_doc_memo_close():
+    """The process is past its boot: the memo is emptied and takes no more. It exists for the boot, where the seeded walk and the
+    restore each want every session's document within seconds. Later a document is asked for a few times an hour and its decode
+    costs 10 to 25 ms, while the three a live kernel had come to hold after two hours were 78 MB, used eight times (2026-12-26)."""
+    with _ASM_CKPT_LOCK:
+        _ASM_DOC_MEMO_CLOSED[0] = True
+        _ASM_DOC_MEMO.clear(); _ASM_DOC_MEMO_BYTES[0] = 0
+
+
 def _asm_doc_memo_put(key, mkey, doc):
     """Memoize a VERIFIED document under its file's (size, mtime_ns); the oldest entries leave until the resident total fits the
-    cap (the newest stays, it is the one the caller is using)."""
+    cap (the newest stays, it is the one the caller is using). Nothing once the memo is closed."""
     with _ASM_CKPT_LOCK:
         _asm_doc_memo_drop(key)
+        if _ASM_DOC_MEMO_CLOSED[0]:
+            return
         _ASM_DOC_MEMO[key] = (mkey, doc); _ASM_DOC_MEMO_BYTES[0] += _asm_doc_memo_weight(mkey[0])
         for k_ in list(_ASM_DOC_MEMO):
             if _ASM_DOC_MEMO_BYTES[0] <= _ASM_DOC_MEMO_CAP or len(_ASM_DOC_MEMO) <= 1:
