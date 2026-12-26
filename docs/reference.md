@@ -4542,7 +4542,9 @@ The snapshot's fields, all plain numbers (`ms` is milliseconds of wall time):
   thread's own read or hit counted the body.
 - `asmIndex`: the lazy index (T323 stage 4c) a restored session's pre-cut turns
   come from: `materialized` atoms built from the document's rows since boot,
-  `materializedBy` (per consumer), `materializedByStage` (the same builds
+  `passed` (those built for one look and not kept, under
+  `<stage>:passing` below), `materializedBy` (per consumer),
+  `materializedByStage` (the same builds
   under the calling thread's stage mark beside the consumer, as
   `hydratedByStage` does for bodies: `push`, `connect`, `push.session`
   (the backend's targeted one-session push, on a thread of the
