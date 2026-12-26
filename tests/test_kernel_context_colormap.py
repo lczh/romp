@@ -24,7 +24,7 @@ km = load_source("romp_kernel", os.path.join(BIN, "romp-kernel"))
 class ContextColormap(unittest.TestCase):
     def test_build_timeline_colors_the_lane_context_bar_server_side(self):
         src = inspect.getsource(km.build_timeline)
-        self.assertIn("ctx_stops = cm.stops_for(_colormap())", src, "the global colormap still drives the compaction sweep")
+        self.assertRegex(src, r"\n    cmap = _colormap\(\) .*\n    ctx_stops = cm\.stops_for\(cmap\) ", "the global colormap still drives the compaction sweep, read once a build")
         self.assertIn('"ctxColor"', src, "each lane carries a server-computed context color")
         self.assertIn('cm.ramp((tm["context"] or 0) / 100.0, ctx_stops)', src,
                       "classic ctxColor stays the recency-colormap sample, byte-identical to main (PR #763 item 1)")

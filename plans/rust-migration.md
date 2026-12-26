@@ -12,6 +12,7 @@ The month-long port was not started. The staged path at the end of this doc was,
 | Session host | `session_host.py` after the CLI is up | runs since 2026-12-24 (`rust-host`) | H1 |
 | The feed's parts | the per-session derivation in `build_feed` | serve since 2026-12-26 (`rust-shadow`: `serve`) | M2.5, M2.6 |
 | The feed's whole frame | `build_feed` around the parts: fold, ages, bells, joins | compared on the live kernel | S4.7 |
+| The timeline's whole frame | `build_timeline` around the lanes: arrows, their ends, the judges' band | compared, not live yet | M2.15 |
 | Timeline lanes, chat rows, judge units | parts of `build_timeline`, `build_session`, `judge.py` | compared on the live kernel | M2.7 to M2.13 |
 | The parsed transcript | about 3,500 lines of `event_model.py` | compared on the live kernel (`rust-tree`) | M3.1 |
 | Mail service | `postal_service.py`, but for mail between hosts | the commands and hooks run since 2026-12-25, a session's server since 2026-12-26 (`rust-mail`: `clients mcp`); the bus written, off | P1 |
@@ -32,7 +33,7 @@ So: turn on what is written, one word at a time, each after a clean day (the bus
 
 **The way on (2026-12-26).** The owner wants the kernel itself in Rust in the end. Three things decide the order.
 
-- **Pages before state.** A page's making can be held against Python's to the byte with everything it reads handed over, so nothing races and nothing is at stake. The feed's whole frame is there; the timeline's is next, then the chat's. What decides that a card is out of date (`_feed_session_key`) reads some thirty facts of the running kernel, so it moves with those facts, not before them.
+- **Pages before state.** A page's making can be held against Python's to the byte with everything it reads handed over, so nothing races and nothing is at stake. The feed's and the timeline's whole frames are there; the chat's is next. What decides that a card is out of date (`_feed_session_key`) reads some thirty facts of the running kernel, so it moves with those facts, not before them.
 - **No lane, row or unit is served one by one.** A question costs about 20 ms there and back, and Python makes a lane's changed end in under 1. Such a piece pays only when the page around it is made in Rust too.
 - **The connection is handed over, not the port.** A Rust process in front of the kernel was mapped and dropped: with the kernel on a second port that port leaks into every session, hook and tunnel, a port that is always open hides a dead kernel from everything that takes "open" for "alive", and an error made by the front turns "maybe delivered" into "refused", so mail goes twice. Python keeps accepting and checking, and gives the open socket of a page to the process that makes it.
 

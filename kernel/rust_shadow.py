@@ -31,9 +31,10 @@ SINCE_S = 5.0
 SERVE_S = 0.25
 CHECK = 16
 LANE_S = 1.0
-BOARD_S = 10.0              # between two whole feed frames compared
+BOARD_S = 10.0              # between two whole feed frames compared, and two whole timeline frames
 UNITS_S = 1.0
 ROWS_S, ROWS_MOST, ROWS_BYTES = 1.0, 400, 2 << 20
+FRAME_CHARS = 4 << 20       # a timeline whose prompts are longer is not written down: it would hold the building thread
 WHILE_SERVING = 10          # so many times rarer are lanes and rows compared while parts are served, by the same process
 # what the kernel adds to a chat row from the disk or from its backend: no part of what the other side makes
 ROW_EXTRAS = frozenset(("spacePaths", "pathLinks", "pathPreview", "pathPreviewWhy", "pathPins", "taskOutputs", "pending", "qid", "qids"))
@@ -154,7 +155,7 @@ class Shadow:
         self.distrust = False                               # a difference was found: no more is served
         self.given = set()                                  # the sessions whose kept part may be a served one
         self.busy = False
-        self.laned = self.rowed = self.cut = self.boarded = -9.0   # when a timeline lane, a chat's rows, a judge's units, a whole frame were last asked about
+        self.laned = self.rowed = self.cut = self.boarded = self.framed = -9.0   # when a timeline lane, a chat's rows, a judge's units, a whole frame were last asked about
         self.turn = 0
         self.waited = [0, 0.0, 0.0]                         # the parts served, the time waited for them, the longest
         self.trees = km.rtr.Trees(self)                     # the parsed transcript itself (rust_tree.py), behind a setting of its own
@@ -523,6 +524,41 @@ class Shadow:
         except Exception as e:                              # noqa: BLE001 - counted, never the feed's problem
             self.reasons["board unsent: %s" % type(e).__name__] += 1
 
+    def timeline_begin(self):
+        """Whether it is time to have the timeline's whole frame made by the other side too: build_timeline then notes what it reads."""
+        if not self.enabled() or self.busy or not self.q.empty():
+            return False
+        now = time.monotonic()
+        if now - self.framed < BOARD_S * (WHILE_SERVING if self.mode == "serve" else 1):
+            return False
+        self.framed = now
+        return True
+
+    def timeline(self, frame, t0, cmap, lanes, note, marks, prompts):
+        """The timeline's frame as Python made it, over the very bars it drew. `note`: how far it had read the postal and the usage log,
+        which the other side reads itself, up to there; the rest it read goes along. Compared, never sent to a page."""
+        if not self.on:
+            return                                          # turned off since timeline_begin: nobody reads the queue
+        if not {"mail", "usage", "clock"} <= note.keys():
+            self.n["timeline skipped"] += 1                 # a log moved under it: nothing to hold it against
+            return
+        try:
+            # a prompt is read for the bars that began with a message or after it, and none is older than the horizon
+            near = (b["id"] for bars in frame["turns"].values() for b in bars if b["start"] >= t0 - 5)
+            prompts = {i: prompts[i] for i in near if i in prompts}
+            if sum(map(len, prompts.values())) > FRAME_CHARS:
+                self.n["timeline long"] += 1
+                return
+            made = ("now", "turns", "messages", "judging", "cmapGrad")
+            ask = {**note, "now": frame["now"], "t0": t0, "cmap": cmap, "lanes": lanes, "marks": marks, "prompts": prompts, "turns": frame["turns"],
+                   "keys": list(frame), "frame": {k: v for k, v in frame.items() if k not in made}}
+            n = next(self.ids)
+            self.q.put_nowait((n, "", None, json.dumps({"id": n, "timeline": ask}, default=str), _Made("timeline", json.dumps(frame, default=str))))
+        except queue.Full:
+            self.n["timeline dropped"] += 1
+        except Exception as e:                              # noqa: BLE001 - counted, never the timeline's problem
+            self.reasons["timeline unsent: %s" % type(e).__name__] += 1
+
     def turn_for(self, sid, last, every):
         """Whether it is time to compare a lane or a chat's rows. While parts are served the same process has those to make: rarely then, only
         of a session it holds already, and not while it has a question."""
@@ -788,7 +824,7 @@ class Shadow:
     def report(self):
         n, all_s, worst = self.waited
         return {"on": self.on, "mode": self.mode, "serveMs": [round(all_s / n * 1e3, 1), round(worst * 1e3, 1)] if n else None, "why": self.why, "queued": self.q.qsize(), "parseMs": round(self.ms[0], 1), "deriveMs": round(self.ms[1], 1),
-                "laneMs": round(self.made_ms["lane"], 1), "rowsMs": round(self.made_ms["rows"], 1), "unitsMs": round(self.made_ms["units"], 1), "boardMs": round(self.made_ms["board"], 1), "tree": self.trees.report(), "heldBytes": self.held, "counts": dict(self.n), "reasons": dict(self.reasons.most_common(12))}
+                "laneMs": round(self.made_ms["lane"], 1), "rowsMs": round(self.made_ms["rows"], 1), "unitsMs": round(self.made_ms["units"], 1), "boardMs": round(self.made_ms["board"], 1), "timelineMs": round(self.made_ms["timeline"], 1), "tree": self.trees.report(), "heldBytes": self.held, "counts": dict(self.n), "reasons": dict(self.reasons.most_common(12))}
 
 
 def differ(a, b, at):
