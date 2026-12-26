@@ -692,7 +692,11 @@ fn answer(msg: &Value, sessions: &mut HashMap<String, Session>, mail: &mut Mail,
             Err(e) => return refuse(a, e),
         };
         let since = num(get(get(msg, "own"), "since"));
-        if since.is_some_and(|t| moved(&own_.store_files(&sid), t.as_f64())) {
+        let state = Path::new(text(get(get(msg, "mem"), "state")).unwrap_or(""));
+        let [goals, journal] = own_.store_files(&sid);
+        let read = [goals, journal, state.join("comments").join(format!("{sid}.json")), state.join("episodes").join(format!("{sid}.jsonl")),
+                    Path::new(text(get(msg, "postal")).unwrap_or("")).to_path_buf()];
+        if since.is_some_and(|t| moved(&read, t.as_f64())) {
             a.entry = "raced";
             return a;
         }
@@ -1061,7 +1065,16 @@ fn main() {
                 // the whole timeline page from what only the kernel knows: every session's bars and row are made here
                 let t0 = Instant::now();
                 let got = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    page::page(get(&msg, "page"), &mut logs, &mut |m| answer(m, &mut sessions, &mut mail, &mut files, &mut shared, tick as u64)).map(|v| dumps(&v))
+                    page::page(get(&msg, "page"), &mut logs, &mut |m| {
+                        // a page looks at all of them: none is parsed for it, and which was asked about longest ago stays so
+                        let sid = text(get(m, "sid")).unwrap_or("").to_string();
+                        let Some(used) = sessions.get(&sid).map(|x| x.used) else { return Answer::refused("a session not held".into()) };
+                        let a = answer(m, &mut sessions, &mut mail, &mut files, &mut shared, tick as u64);
+                        if let Some(x) = sessions.get_mut(&sid) {
+                            x.used = used;
+                        }
+                        a
+                    }).map(|v| dumps(&v))
                 }));
                 let a = match got {
                     Ok(Ok(part)) => Answer { part: Some(part), entry: "given", ms: [0.0, t0.elapsed().as_secs_f64() * 1e3], ..Answer::none() },
@@ -1139,6 +1152,7 @@ fn main() {
             ("why", s(&a.why)),
             ("ms", Value::Array(a.ms.iter().map(|m| Value::Float((m * 100.0).round() / 100.0)).collect())),
             ("held", Value::Int(held(&sessions) as i64)),
+            ("holds", Value::Array(sessions.keys().map(|x| s(x)).collect())),
         ]);
         let said = writeln!(out, "{}", dumps(&row)).and_then(|()| part.map_or(Ok(()), |p| writeln!(out, "{p}"))).and_then(|()| out.write_all(rows.as_bytes())).and_then(|()| out.flush());
         if said.is_err() {

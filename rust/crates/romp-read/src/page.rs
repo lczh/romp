@@ -19,14 +19,14 @@ fn no(why: &str) -> Not {
     Not::Refused(why.to_string())
 }
 
-/// The part one question to a session is answered with.
-fn part(a: Answer) -> Result<Value, Not> {
+/// The part one question to a session is answered with; a refusal says whose.
+fn part(sid: &str, a: Answer) -> Result<Value, Not> {
     match (a.entry, a.part) {
-        _ if a.tree == "diff" => Err(Not::Refused(format!("another tree: {}", a.why))),
+        _ if a.tree == "diff" => Err(Not::Refused(format!("{sid}: another tree: {}", a.why))),
         ("given", Some(t)) => romp_transcript::decode(t.as_bytes()).map_err(|e| no(e.reason())),
         ("raced", _) => Err(Not::Raced),
         _ if a.tree == "raced" => Err(Not::Raced),
-        _ => Err(Not::Refused(a.why)),
+        _ => Err(Not::Refused(format!("{sid}: {}", a.why))),
     }
 }
 
@@ -43,7 +43,7 @@ fn with(base: &Value, more: Vec<(&str, Value)>) -> Value {
 
 /// `ask`: what `frame::compose` is asked with, but for the lanes' rows, bars, marks and prompts; `sessions`, one each in the page's
 /// order: `{"sid", "about", "lane", "row"}` of a living one, the questions `answer` takes with `lastT` and `compactions` left out of the
-/// row's, or `{"sid", "kept": {"row", "bars", "marks", "prompts"}}`.
+/// row's, or `{"sid", "kept": {"row", "bars", "marks", "prompts"}}`, for one that has ended or cannot be asked about.
 pub fn page(ask: &Value, logs: &mut frame::Logs, answer: &mut dyn FnMut(&Value) -> Answer) -> Result<Value, Not> {
     let t0 = num(get(ask, "t0")).ok_or(no("no horizon"))?;
     let since = |t: &Value| num(t).is_some_and(|t: Num| !t.py_lt(t0));
@@ -61,11 +61,11 @@ pub fn page(ask: &Value, logs: &mut frame::Logs, answer: &mut dyn FnMut(&Value) 
             continue;
         }
         let about = get(one, "about");
-        let made = part(answer(&with(about, vec![("lane", get(one, "lane").clone())])))?;
+        let made = part(sid, answer(&with(about, vec![("lane", get(one, "lane").clone())])))?;
         let [bars, _ends, last_t, compactions, captions, others, said] = list(&made) else { return Err(no("a lane of another shape")) };
         let fields = with(get(get(one, "row"), "row"), vec![("compactions", compactions.clone())]);
         let row = with(get(one, "row"), vec![("lastT", last_t.clone()), ("row", fields)]);
-        rows.push(part(answer(&with(about, vec![("row", row)])))?);
+        rows.push(part(sid, answer(&with(about, vec![("row", row)])))?);
         turns.push((sid.to_string(), bars.clone()));
         // kernel._judging_assemble
         let captions: Vec<&Value> = list(captions).iter().filter(|m| since(get(m, "t"))).collect();

@@ -158,7 +158,8 @@ class Shadow:
         self.distrust = False                               # a difference was found: no more is served
         self.given = set()                                  # the sessions whose kept part may be a served one
         self.busy = False
-        self.laned = self.rowed = self.cut = self.boarded = self.framed = self.lined = self.paged = -9.0; self.last_row = ""   # when a timeline lane, a chat's rows, a judge's units, a whole frame were last asked about
+        self.laned = self.rowed = self.cut = self.boarded = self.framed = self.lined = self.paged = -9.0; self.last_row = ""
+        self.holds, self.said = frozenset(), {}             # the sessions the process holds now; the refusal of each kind last written down   # when a timeline lane, a chat's rows, a judge's units, a whole frame were last asked about
         self.turn = 0
         self.waited = [0, 0.0, 0.0]                         # the parts served, the time waited for them, the longest
         self.trees = km.rtr.Trees(self)                     # the parsed transcript itself (rust_tree.py), behind a setting of its own
@@ -533,12 +534,13 @@ class Shadow:
         if not self.enabled():
             return None
         at = sids.index(self.last_row) + 1 if self.last_row in sids else 0
-        return next((x for x in sids[at:] + sids[:at] if self.turn_for(x, self.lined, ROW_S)), None)
+        due = next((x for x in sids[at:] + sids[:at] if self.turn_for(x, self.lined, ROW_S)), None)
+        self.last_row = due or self.last_row
+        return due
 
     def row_begin(self, sid):
         """What only the kernel's memory says of a session, before its timeline row is made: the clicks not yet answered (making the row
         settles them) and what its backend says of a compaction or a clear."""
-        self.last_row = sid
         km = self.km
         return {"since": time.time(), "clicked": km._compact_clicked.get(sid), "interrupt": km._interrupt_clicked.get(sid),
                 "word": km._compacting_word(sid), "clearing": km._clearing_now(sid)}
@@ -587,8 +589,8 @@ class Shadow:
 
     def page_begin(self, sids):
         """A list for build_timeline to fill with what only the kernel knows of each lane, when it is time to have the other side make the
-        whole page from that; None otherwise. While parts are served only where the process holds every one of the living sessions (`sids`)."""
-        if not self.enabled() or self.busy or not self.q.empty() or self.mode == "serve" and not self.warm.issuperset(sids):
+        whole page from that; None otherwise, and where the process holds none of the living sessions (`sids`) yet."""
+        if not self.enabled() or self.busy or not self.q.empty() or self.holds.isdisjoint(sids):
             return None
         now = time.monotonic()
         if now - self.paged < BOARD_S * (WHILE_SERVING if self.mode == "serve" else 1):
@@ -597,30 +599,36 @@ class Shadow:
         return []
 
     def page_lane(self, page, note, sid, path, ps, tm, now, cmap, branch, since, row, bars, marks, prompts):
-        """One lane for the page: a living session by reference, an ended one as it is kept (its parse is gone)."""
-        if page and isinstance(page[-1], str):
-            return                                          # an earlier lane could not be asked about: no page this time
+        """One lane for the page: a living session by reference; as it is kept here one that has ended, whose parse is gone, one the process
+        does not hold, which is not read again for this, and one that cannot be asked about (no message yet, a click meanwhile)."""
         try:
-            if tm is None:
-                page.append({"sid": sid, "kept": {"row": row, "bars": bars, "marks": marks, "prompts": {b["id"]: prompts[b["id"]] for b in bars if b["id"] in prompts}}})
-                return
-            msg = self.asks_row(dict(note, since=since), sid, path, ps, tm, now, cmap, None, row) if ps is not None else "no parse"
-            if isinstance(msg, dict):
-                ask = msg.pop("row")
-                msg = {"sid": sid, "about": msg, "row": ask, "lane": {"live": True, "branch": branch, "naps": ask["naps"], "state": str(self.jd.STATE)}}
-            page.append(msg)
+            msg = "ended" if tm is None else "not held" if sid not in self.holds or ps is None else self.asks_row(dict(note, since=since), sid, path, ps, tm, now, cmap, None, row)
         except Exception as e:                              # noqa: BLE001 - counted, never the timeline's problem
-            page.append("raised %s" % type(e).__name__)
+            msg = "raised %s" % type(e).__name__
+        if isinstance(msg, dict):
+            ask = msg.pop("row")
+            page.append({"sid": sid, "about": msg, "row": ask, "lane": {"live": True, "branch": branch, "naps": ask["naps"], "state": str(self.jd.STATE)}})
+            return
+        if tm is not None:
+            self.n["page lanes kept"] += 1
+            self.reasons["page lane kept: " + msg] += 1
+        near = now - self.km.TL_HORIZON - 5                 # a prompt is read for the bars a message can have begun
+        page.append({"sid": sid, "kept": {"row": row, "bars": bars, "marks": marks, "prompts": {b["id"]: prompts[b["id"]] for b in bars if b["id"] in prompts and b["start"] >= near}}})
 
     def page(self, page, frame, t0, cmap, note):
         """The timeline's page as Python made it, for the other side to make from `page` and the two logs: compared, never sent."""
-        why = page[-1] if page and isinstance(page[-1], str) else None if {"mail", "usage", "clock"} <= note.keys() else "raced"
-        if not self.on or why:
-            self.n["page raced" if why == "raced" else "page skipped"] += 1
-            if why not in (None, "raced"):
-                self.reasons["page skipped: " + why] += 1
+        if not self.on:
+            return
+        if not {"mail", "usage", "clock"} <= note.keys():
+            self.n["page raced"] += 1                       # a log moved under it
+            return
+        if not any("about" in x for x in page):
+            self.n["page skipped"] += 1                     # every lane as kept here: nothing to learn
             return
         try:
+            if sum(sum(map(len, x["kept"]["prompts"].values())) if "kept" in x else weight(m for t in x["about"]["shown"] or () if isinstance(t, dict) for a in t["atoms"] if isinstance(a, dict) and isinstance(m := a.get("message"), dict)) for x in page) > FRAME_CHARS:
+                self.n["page long"] += 1
+                return
             made = ("now", "turns", "messages", "judging", "cmapGrad", "sessions")
             n = next(self.ids)
             ask = {**note, "now": frame["now"], "t0": t0, "cmap": cmap, "sessions": page, "keys": list(frame), "frame": {k: v for k, v in frame.items() if k not in made}}
@@ -808,6 +816,7 @@ class Shadow:
                         if self.q is not q:
                             break
                         self.warm.clear()                   # it knows no session yet
+                        self.holds = frozenset()
                         proc, told = self.spawn(), None
                     watch = threading.Timer(ANSWER_S, proc.kill)       # an answer that never comes ends the process, not this thread
                     watch.start()
@@ -831,6 +840,7 @@ class Shadow:
                         raise ValueError("an answer to another question")
                     if self.q is not q:
                         break                               # the setting changed meanwhile: nobody asks any more
+                    self.holds = frozenset(a.get("holds") or ())
                     if isinstance(want, _Wait):
                         want.answer = a
                     elif isinstance(want, _Made):
@@ -867,8 +877,10 @@ class Shadow:
                 why = differ(json.loads(want), json.loads(a["part"]), kind) or kind + ": the text alone"
         self.n["%s %s" % (kind, verdict)] += 1
         self.made_ms[kind] += (a.get("ms") or [0, 0])[1]
-        if verdict in ("diff", "refused"):
+        if verdict == "diff" or verdict == "refused" and self.said.get(kind) != (sid, why):    # one that lasts is written down once
             self.log(sid, {kind: verdict}, why)
+        if verdict == "refused":
+            self.said[kind] = (sid, why)
 
     def take(self, sid, a, want=None):
         self.n["answered"] += 1

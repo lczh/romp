@@ -4586,5 +4586,7 @@ The converted atom was 1,032 bytes before any text: seven fields few have, each 
 
 **What it showed.** A replayed night: 21 of 21 pages of 1.15 MB the kernel's to the byte, 12 ms to note the eleven sessions there and 36 ms to make the page anew here (Python, which keeps what has not changed, takes 9). Random sessions with ended ones among them, letters in their transcripts and both logs growing: 100 pages a run, all the same; six mistakes planted in what joins the parts, all found.
 
+**The review** put it to copies of eleven real transcripts: every page the kernel's. What it found was about when a page is compared: one living session with no message yet stopped all of them, a page took the rows' turns from the later sessions, on a board past the reader's 400 MB each page read sessions again and put out ones in use, and mail, a comment or a /clear that came during the build was a difference. A lane that cannot be asked about goes along as made now; the reader says which sessions it holds and reads none for a page; what moved meanwhile is `raced`.
+
 **What is left before a page is sent.** What has not changed has to be kept here too, so that a page costs what changed. The hand-over has to say only what moved. And the connection.
 

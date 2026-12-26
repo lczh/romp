@@ -40,6 +40,12 @@ class Pages(rr.Rows):
             (jd.CAPDIR / (sid + ".jsonl")).write_text("".join(json.dumps({"id": g + r.choice(("", "", "#p")), "grain": "segment", "t": NOW - r.choice((r.randrange(900), r.randrange(900), km.TL_HORIZON + r.randrange(-90, 900))), "caption": r.choice(("did it", "")), "live": False}) + "\n"
                                                               for g in [*segs, *("gone:%d" % i for i in range(r.choice((0, 0, 200))))] if r.random() < 0.95))
 
+    def warm_up(self):
+        """The process holds the living sessions, as the feed's parts leave it."""
+        with mock.patch.object(rsh, "BOARD_S", 1e12):
+            self.feed(); self.rest()
+        self.assertTrue(rr.until(lambda: self.sh.holds >= set(self.live)), (self.sh.holds, self.sh.report()))
+
     def round(self, r):
         super().round(r)
         self.logs(r)
@@ -47,9 +53,12 @@ class Pages(rr.Rows):
             if r.random() < 0.15:
                 self.live.pop(sid, None)                     # ended a moment ago: its lane stands, struck
         for again in range(2):                             # and once more: an ended lane from what is kept of it
+            if not again:
+                self.warm_up()
             with mock.patch.object(rsh, "BOARD_S", -1.0):
                 frame = km.build_timeline(NOW + 7 + again, self.live)
             self.rest()
+            self.had["none living"] += not self.live
             self.had["ended"] += sum(not s["live"] for s in frame["sessions"]); self.had["arrows"] += len(frame["messages"])
             self.had["calls"] += sum(map(len, frame["judging"].values())); self.had["bars"] += sum(map(len, frame["turns"].values()))
             self.had["letters"] += sum(1 for v in frame["turns"].values() for b in v if b.get("d"))
@@ -64,18 +73,23 @@ class Pages(rr.Rows):
         n = self.count()
         log = (jd.STATE / rsh.LOG).read_text()[-900:] if (jd.STATE / rsh.LOG).exists() else ""
         refused = n.pop("page refused", 0)                 # a transcript written anew in place, as no session's is
-        self.assertEqual(n, {"page same": 2 * ROUNDS - refused}, "%s %s" % (dict(self.sh.reasons), log))
+        kept = n.pop("page lanes kept", 0)
+        self.assertEqual(n, {"page same": 2 * ROUNDS - refused - self.had["none living"]}, "%s %s" % (dict(self.sh.reasons), log))
+        self.assertLessEqual(kept, ROUNDS // 5, dict(self.sh.reasons))
         self.assertLessEqual(refused, ROUNDS // 10)
         for k in ("ended", "arrows", "calls", "bars", "words", "letters"):
             self.assertGreater(self.had[k], ROUNDS // 3, dict(self.had))
 
-    def test_a_page_is_asked_about_in_place_of_the_parts_and_not_when_a_lane_cannot_be(self):
-        self.begin()
+    def test_a_lane_that_cannot_be_asked_about_goes_along_as_made_and_the_others_are_compared(self):
+        self.begin(); self.warm_up()
         with mock.patch.object(rsh, "BOARD_S", -1.0):
-            self.sh.enabled()
+            before = dict(self.sh.n)
             km.build_timeline(NOW, self.live); self.rest()
-            self.assertEqual({k: v for k, v in self.sh.n.items() if k.split()[0] in ("page", "timeline", "row")}, {"page same": 1}, self.sh.report())
-            with mock.patch.object(self.sh, "tree", lambda *a: "a parse no longer held"):
+            self.assertEqual({k: v for k, v in self.sh.n.items() if k.split()[0] in ("page", "timeline", "row") and v != before.get(k)}, {"page same": 1}, self.sh.report())
+            real_tree, other = self.sh.tree, fm.SIDS[1]
+            with mock.patch.object(self.sh, "tree", lambda sid, *a: "a parse no longer held" if sid == other else real_tree(sid, *a)):
+                km.build_timeline(NOW + 1, self.live); self.rest()
+            with mock.patch.object(self.sh, "tree", lambda *a: "a parse no longer held"):      # none to ask about: nothing to learn
                 km.build_timeline(NOW + 1, self.live); self.rest()
             real = km._merge_live_atoms
 
@@ -84,18 +98,68 @@ class Pages(rr.Rows):
                 return real(p, sid, *a, **k)
             with mock.patch.object(km, "_merge_live_atoms", merge):
                 km.build_timeline(NOW + 2, self.live); self.rest()
-        self.assertEqual(self.count(), {"page same": 1, "page skipped": 1, "page raced": 1})
-        self.assertEqual(dict(self.sh.reasons), {"page skipped: a parse no longer held": 1})
+        # every lane met a compaction that began meanwhile in the last build: none was asked about
+        self.assertEqual(self.count(), {"page same": 2, "page skipped": 2, "page lanes kept": 7})
+        self.assertEqual(dict(self.sh.reasons), {"page lane kept: a parse no longer held": 4, "page lane kept: raced": 3})
 
-    def test_while_parts_are_served_only_of_sessions_the_process_holds(self):
-        self.begin("serve")
+    def test_no_session_is_read_for_a_page_and_none_kept_in_use_by_one(self):
+        """In both modes: a page is asked about once the process holds a session, of those it holds."""
+        for word in ("on", "serve"):
+            self.begin(word); self.sh.enabled()
+            with mock.patch.object(rsh, "BOARD_S", -1.0), mock.patch.object(rsh, "ROW_S", 1e12):
+                n = self.sh.n["page same"]
+                self.sh.holds = frozenset()
+                km.build_timeline(NOW, self.live); self.rest()
+                self.assertEqual(self.sh.n["page same"], n, word)
+                self.warm_up()
+                self.sh.holds = frozenset(self.live) - {fm.API}     # let go of since: its lane goes along as made
+                k = self.sh.n["page lanes kept"]
+                with mock.patch.object(rsh, "LANE_S", 1e12):
+                    km.build_timeline(NOW + 1, self.live); self.rest()
+                self.assertEqual((self.sh.n["page same"], self.sh.n["page lanes kept"]), (n + 1, k + 1), self.sh.report())
+
+    def test_the_rows_keep_their_turn_from_page_to_page(self):
+        """At the paces it ships with, over more than one page's interval: no session's row is left out."""
+        got, clock = self.asked(), [1000.0]
+        self.begin(); self.warm_up()
+        with mock.patch.object(rsh, "ROW_S", 1.0), mock.patch.object(rsh, "BOARD_S", 10.0), mock.patch.object(rsh.time, "monotonic", lambda: clock[0]):
+            self.sh.paged = self.sh.framed = self.sh.lined = 990.0
+            del got[:]
+            for _ in range(30):
+                clock[0] += 5.05
+                km.build_timeline(NOW, self.live); self.rest()
+        turns = collections.Counter(got)
+        self.assertEqual(set(turns), set(fm.SIDS))
+        self.assertLessEqual(max(turns.values()) - min(turns.values()), 1, turns)
+        self.assertGreater(self.sh.n["page same"], 5, self.sh.report())
+
+    def test_mail_a_comment_or_a_clear_that_comes_meanwhile_is_raced(self):
+        self.begin(); self.warm_up()
+        real = km._judge_usage_rows
+        for path in (jd.STATE / "timeline" / "messages.jsonl", jd.STATE / "comments" / (fm.WEB + ".json"), jd.STATE / "episodes" / (fm.WEB + ".jsonl")):
+            def later():
+                path.write_text("{}\n")                    # after the lanes were made, before the page is asked about
+                return real()
+            with mock.patch.object(rsh, "BOARD_S", -1.0), mock.patch.object(km, "_judge_usage_rows", later):
+                km.build_timeline(NOW, self.live); self.rest()
+        n = self.count()
+        self.assertEqual((n.get("page raced"), n.get("page diff")), (3, None), self.sh.report())
+
+    def test_too_much_to_write_down_is_not_and_a_refusal_that_lasts_is_logged_once(self):
+        self.begin(); self.warm_up()
         with mock.patch.object(rsh, "BOARD_S", -1.0):
-            self.sh.enabled()
-            km.build_timeline(NOW, self.live); self.rest()
-            self.assertEqual(self.count(), {})
-            self.feed(); self.assertTrue(rr.until(lambda: len(self.sh.warm) == 3), self.sh.report()); self.rest()
-            km.build_timeline(NOW + 1, self.live); self.rest()
-        self.assertEqual(self.count(), {"page same": 1}, self.sh.report())
+            with mock.patch.object(rsh, "FRAME_CHARS", -1):
+                km.build_timeline(NOW, self.live); self.rest()
+            self.assertEqual(self.count(), {"page long": 1})
+            self._publish_raw(fm.WEB, "wire it", blocked=False)
+            jd._overrides_dir().mkdir(exist_ok=True)
+            (jd._overrides_dir() / (fm.WEB + ".jsonl")).write_text(json.dumps({"t": NOW, "op": "restore", "nodes": {fm.WEB + ":gone": {"id": fm.WEB + ":gone"}}}) + "\n")
+            for i in range(3):
+                km.build_timeline(NOW + i, self.live); self.rest()
+        self.assertEqual(self.count(), {"page long": 1, "page refused": 3}, self.sh.report())
+        rows = [json.loads(x) for x in (jd.STATE / rsh.LOG).read_text().splitlines()]
+        self.assertEqual([r["page"] for r in rows if "page" in r], ["refused"])
+        self.assertIn(fm.WEB, rows[-1]["why"])
 
 
 if __name__ == "__main__":
