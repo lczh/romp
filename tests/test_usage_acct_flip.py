@@ -84,8 +84,9 @@ class AcctFlip(unittest.TestCase):
         base = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
         src = open(os.path.join(base, "kernel", "sdk_backend.py")).read()
         self.assertIn("def acct_digest() -> str:", src)
-        self.assertEqual(src.count('"acct": acct_digest()'), 2,
-                         "the get_usage snapshot writer AND the RateLimitEvent merge writer both stamp")
+        self.assertEqual((src.count("acct = acct_digest()"), src.count('"acct": acct,'), src.count('"acct": acct_digest()')),
+                         (1, 1, 1), "the get_usage snapshot writer (which compares it with the file's first) AND the "
+                                    "RateLimitEvent merge writer both stamp")
 
 
 if __name__ == "__main__":

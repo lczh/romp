@@ -305,13 +305,33 @@ class NumbersFromBefore(unittest.TestCase):
         self.assertEqual(self._file()["seven_day"]["pct"], 99)
         self.assertEqual(self._answer(self.idle, _remembered(100))[0], 99, "a limit remembered from before it")
 
-    def test_another_accounts_times_do_not_count(self):
-        self._answer(self.busy, _served(100))
+    def _login(self, digest):
         real = sb.acct_digest
         self.addCleanup(setattr, sb, "acct_digest", real)
-        sb.acct_digest = lambda: "another"
-        self.assertEqual(self._answer(self.idle, _saved(5)), (5, 0), "the new login's first word, though an hour old")
-        self.assertEqual(self._answer(self.busy, _served(6)), (6, 0))
+        sb.acct_digest = lambda: digest
+
+    def test_after_a_change_of_login_the_old_ones_numbers_stay_out(self):
+        self._login("one")
+        self._reply(self.idle)
+        self._answer(self.busy, _served(97))
+        self._login("two")
+        self.assertEqual(self._answer(self.idle, _remembered(100)), (97, 0), "a reply under the first login")
+        self.assertEqual(self._file()["acct"], "one", "the page drops these bars: they are not the new login's")
+        self.assertEqual(self._answer(self.busy, _saved(5)), (5, 0), "a saved body is the login's own")
+        self.assertEqual((self._file()["acct"], self._file()["t"] < self.clock), ("two", True))
+        self.assertEqual(self._answer(self.idle, _remembered(100)), (5, 0), "still the first login's")
+        self._reply(self.idle)
+        self.assertEqual(self._answer(self.idle, _remembered(6)), (6, 0))
+
+    def test_an_account_that_cannot_be_read_just_now_is_not_another_one(self):
+        self._login("one")
+        self._reply(self.idle)
+        self._answer(self.busy, _served(24))
+        self._login("")
+        self._event(self.busy, None)
+        self.assertEqual(self._answer(self.busy, _saved(57)), (24, 0))
+        self._login("one")
+        self.assertEqual(self._answer(self.idle, _remembered(100)), (24, 0))
 
     def test_only_what_is_on_file_counts_as_known(self):
         self._answer(self.busy, _served(100))
@@ -327,6 +347,14 @@ class NumbersFromBefore(unittest.TestCase):
         finally:
             sb.os.replace = real
         self.assertEqual(self._answer(self.idle, _remembered(2)), (2, 0), "newer than the reading that is on file")
+        self._reply(self.idle)
+        self.clock += 60
+        sb.os.replace = full
+        try:
+            self._event(self.busy, 0.9)
+        finally:
+            sb.os.replace = real
+        self.assertEqual(self._answer(self.idle, _remembered(3)), (3, 0), "an event's number that was not written either")
 
     def test_a_reading_confirmed_later_is_as_new_as_its_confirmation(self):
         self._answer(self.busy, _served(20))

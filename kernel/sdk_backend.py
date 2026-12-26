@@ -19274,10 +19274,10 @@ class SdkBackend:
         if not isinstance(rl, dict):
             return False
         served = "limits" in rl
+        saved = not served and not set(rl) <= {"five_hour", "seven_day", "model_scoped"}
         # how old the numbers are: None = the endpoint's, now (and any caller that does not say who answered)
         asof = (None if served or heard_at is None
-                else heard_at if set(rl) <= {"five_hour", "seven_day", "model_scoped"}
-                else time.time() - USAGE_SAVED_MAX_AGE_S)
+                else time.time() - USAGE_SAVED_MAX_AGE_S if saved else heard_at)
         lims = rl.get("limits") if isinstance(rl.get("limits"), list) else []
 
         def _epoch(v):
@@ -19328,16 +19328,20 @@ class SdkBackend:
             now = int(time.time())
             ct = cur.get("t") if isinstance(cur.get("t"), (int, float)) else 0
             known = self._usage_known_at(cur)
+            acct = acct_digest()                      # "" = signed out, or not to be read just now
             if none:
                 asof = None
             elif asof is not None:
-                out = {k: v for k, v in out.items() if asof >= known[k]}
+                # When the file holds another login's reading, any saved body is better: the CLI gives one only to the login
+                # it is of. Numbers from memory are not checked so: from before that reading, they are the old login's too.
+                other = saved and bool(acct) and bool(cur.get("acct")) and cur["acct"] != acct
+                out = {k: v for k, v in out.items() if other or asof >= known[k]}
                 if not out:
                     return served                     # nothing here is newer than the reading on file
                 now = max(int(asof), int(max(known.values()))) or now  # the reading's own moment
-            heard = dict.fromkeys(known if none else out, time.time() if asof is None else asof)
+            heard = {k: time.time() if asof is None else max(asof, known[k]) for k in (known if none else out)}
             data = {"t": now,
-                    "acct": acct_digest(),   # whose reading this is — the kernel drops the bars the moment that login is gone
+                    "acct": acct,            # whose reading this is — the kernel drops the bars the moment that login is gone
                     "five_hour": None if none else out.get("five_hour", cur.get("five_hour")),
                     "seven_day": None if none else out.get("seven_day", cur.get("seven_day")),
                     "fable": None if none else out.get("fable", cur.get("fable"))}
@@ -19366,13 +19370,11 @@ class SdkBackend:
     def _usage_known_at(self, cur):
         """When each usage window of the file `cur` was last heard of: {window: epoch seconds}, kept for this kernel's life.
         Per window, because one answer may name the week alone and must not make another session's Fable number look old.
-        It starts from the file's own time, and starts again when the file is gone or holds another account's reading,
-        whose times say nothing about this one's. Caller holds _rl_lock."""
-        other = bool(cur.get("acct")) and cur["acct"] != acct_digest()
-        if self._usage_at is None or not cur or other:
+        It starts from the file's own time, and starts again when the file is gone. Caller holds _rl_lock."""
+        if self._usage_at is None or not cur:
             t = cur.get("t")
-            t = min(t, time.time()) if isinstance(t, (int, float)) and not other else 0
-            self._usage_at = dict.fromkeys(("five_hour", "seven_day", "fable"), t)
+            self._usage_at = dict.fromkeys(("five_hour", "seven_day", "fable"),
+                                           min(t, time.time()) if isinstance(t, (int, float)) else 0)
         return self._usage_at
 
     def _record_usage_history(self, data, now=None) -> None:
@@ -19491,10 +19493,11 @@ class SdkBackend:
             if status == "allowed" and (new.get("pct") or 0) >= 100:
                 new["pct"] = 99                       # the CLI says allowed → we are provably NOT limited
             known = self._usage_known_at(cur)
-            if new != seg or (pct is not None and new["pct"] == pct):
-                known[key] = time.time() - 1          # what this event says is on file: news of this moment (the second: the
-                #                                       same reply dates the session's own memory just before)
+            heard = time.time() - 1                   # news of this moment, once it is on file (the second: the same reply
+            #                                           dates the session's own memory just before)
             if new == seg:
+                if pct is not None and new["pct"] == pct:
+                    known[key] = heard
                 return                                # no change → keep t honest (the tooltip's "updated … ago")
             cur[key] = new
             data = {"t": int(time.time()), "acct": acct_digest(),   # whose reading — see the snapshot writer
@@ -19507,6 +19510,7 @@ class SdkBackend:
             except Exception:
                 self._log("usage.json write failed: %s" % traceback.format_exc())   # never silent (the user 2026-07-02)
                 return
+            known[key] = heard
             self._record_usage_history(data)
         self._poke()   # nudge the producer so the rail re-reads usage.json promptly, not on the next backstop
 
