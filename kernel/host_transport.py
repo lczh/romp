@@ -644,12 +644,20 @@ class HostTransport(_Base):
         else:
             w.discard(rid)
 
+    _reply_ts = ""                    # the timestamp of the last API reply handed over (_tag)
+
     def _tag(self, offset, data, replay=None) -> None:
         """A RESULT record's own offset, queued for the spend fold (T354): the consumer pops one per result it handles,
         in order, so it reads the record's position, never the transport's current offset (a buffered reader runs a
         record ahead). `replay` is decided against the hello's journal.next unless the caller knows (an orphan journal
-        replays only)."""
-        if not isinstance(data, dict) or data.get("type") != "result":
+        replays only). A replayed result also names when the reply before it was written (`replied`, the record's own
+        timestamp): it is handed over now, and its usage numbers are from then (SdkSession._usage_heard_at)."""
+        if not isinstance(data, dict):
+            return
+        m = data.get("message") if data.get("type") == "assistant" else None
+        if isinstance(m, dict) and m.get("model") != "<synthetic>":
+            self._reply_ts = str(data.get("timestamp") or "")
+        if data.get("type") != "result":
             return
         try:
             off = int(offset)
@@ -658,7 +666,10 @@ class HostTransport(_Base):
         if replay is None:
             replay = off is not None and self.replay_end is not None and off < self.replay_end   # unknown position: live,
             #                                                                                       never a replay that folds nothing
-        self.result_tags.append({"offset": off if off is not None else -1, "replay": bool(replay)})
+        tag = {"offset": off if off is not None else -1, "replay": bool(replay)}
+        if replay and self._reply_ts:
+            tag["replied"] = self._reply_ts
+        self.result_tags.append(tag)
 
     def _answers_mine(self, data) -> bool:
         if not isinstance(data, dict) or data.get("type") != "control_response":
