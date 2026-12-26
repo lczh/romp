@@ -4428,9 +4428,18 @@ def tasks_for(fsid, leaf, files, now, done=None):
         return []                                      #  captions proceed (arm low 3: loud, and counted, never silent)
     cap_key = list(cap_key) if cap_key else None
     cf = PCACHE / (fsid + ".json")
+    # The store's SEAMS, the one thing the tasks read from it (_ready_tasks: a seam's tail is a unit of its own). A seam is published
+    # by a judge pass or a gesture, often with the transcript at rest, and the memo went on serving the tasks from before the split
+    # until the transcript or the captions file next moved (2026-12-25). The key and the tasks come from one read of the store.
+    store, fault = load_goals_shared_or_fault(fsid)
+    if fault is not None:
+        return []                                      # its row is filed; this session captions nothing this
+    #                                                    pass and the other sessions' captions proceed
+    seams = store.get("seams")                         # none: None, which an entry from before the field answers too
+    seam_key = hashlib.sha1(json.dumps(seams, sort_keys=True).encode("utf-8")).hexdigest() if seams else None
     try:
         o = json.loads(cf.read_text())
-        if o.get("key") == key and o.get("capKey") == cap_key and o.get("v") == 13:   # v13 = a salvaged reply a far turn matched parses out, so its segment grows (2026-10-25; with PLACEMENTS_V 18);
+        if o.get("key") == key and o.get("seamKey") == seam_key and o.get("capKey") == cap_key and o.get("v") == 13:   # v13 = a salvaged reply a far turn matched parses out, so its segment grows (2026-10-25; with PLACEMENTS_V 18);
             #                                             v12 = a stop before the parse's first atom no longer leads the first turn, so its segment starts at the prompt (2026-10-25; with PLACEMENTS_V 17);
             #                                             v11 = a repeated prompt after a stop in the restore window parses out, so it opens a segment (2026-10-22; with PLACEMENTS_V 16);
             #                                             v10 = a parallel tool batch's results parse out, so the segments holding one grow (2026-09-23; with PLACEMENTS_V 15);
@@ -4442,10 +4451,7 @@ def tasks_for(fsid, leaf, files, now, done=None):
     except Exception:
         pass
     session = parsed_session(fsid, files, now)
-    store, fault = load_goals_or_fault(fsid)
-    if fault is not None:
-        return []                                      # its row is filed; this session captions nothing this
-    tasks = []                                         # pass and the other sessions' captions proceed
+    tasks = []
     if done is None:
         done = captioned_ids(fsid)
     for t in _ready_tasks(session, store, done):       # captioned units are skipped before their bodies are read (T358)
@@ -4458,7 +4464,7 @@ def tasks_for(fsid, leaf, files, now, done=None):
     try:
         PCACHE.mkdir(parents=True, exist_ok=True)
         tmp = cf.with_suffix(".tmp.%d" % os.getpid())
-        tmp.write_text(json.dumps({"key": key, "capKey": cap_key, "v": 13, "tasks": tasks}))
+        tmp.write_text(json.dumps({"key": key, "seamKey": seam_key, "capKey": cap_key, "v": 13, "tasks": tasks}))
         tmp.rename(cf)
     except Exception:
         pass
@@ -5164,6 +5170,13 @@ _DISTILL_FAMILIES = (("distilledMt", ("summary", "summaryParts", "background", "
                      ("stalledMt", ("stallSummary", "stallFails")))   # the ONE table the family merge and the carry's exclusion read
 _FAMILY_KEYS = frozenset(k for stamp, fields in _DISTILL_FAMILIES for k in (stamp,) + tuple(fields))
 
+# THE TOP LEVEL (2026-12-25): the keys beside `nodes` that _rebase_onto_disk or save_goals merges or re-derives by a rule of its own.
+# Every other key of the store, one this code does not know included, takes the field carry's rule in _merge_top_keys.
+_TOP_OWN_RULE = frozenset(("rompUuid", "nodes", "placements", "seq", "status", "confirming", "seams", "closedTurns", "closedSig",
+                           "closedContent", "rewindSwept", "rewindRestored"))
+_TOP_RECORDS = frozenset(("closeFails", "parseFails", "courierFails", "courierDeferred"))   # maps of one record per turn or segment: merged per record
+_TOP_PAIRS = (("groupFails", "groupFailSig"), ("consolidateFails", "consolidateFailSig"))   # a strike count and the set it counts (_sig_fail): one unit
+
 
 def _guard_nodes(store):
     """Wrap every node of a freshly loaded store in GuardedNode (idempotent)."""
@@ -5768,6 +5781,60 @@ def _merge_closer_turns(store, disk, base):
             store[key] = vals
 
 
+def _carry_moved(mine, disk, base, unit):
+    """The field carry's rule for the keys `unit` of one map, taken as one value: the disk's where it moved them since `base` and
+    `mine` did not (a key it removed goes); else `mine` stands."""
+    m, d, b = ([side.get(k, _NOFIELD) for k in unit] for side in (mine, disk, base))
+    if d != b and m == b:
+        for k, v in zip(unit, d):
+            if v is _NOFIELD:
+                mine.pop(k, None)
+            else:
+                mine[k] = v
+
+
+def _seam_time(s):
+    t = s.get("t") if isinstance(s, dict) else 0
+    return t if isinstance(t, (int, float)) else 0
+
+
+def _merge_top_keys(store, disk, base):
+    """The store's top-level keys that have no rule of their own in the rebase, and its seams, merged into `store` (2026-12-25).
+    Until then each was the holder's copy, so what another writer published after the holder's load was gone with the holder's save:
+    a seam (its top is settled already, so nothing stamps it again, and the work after it joins the finished segment), a strike
+    count, the focus a newer placement moved, a key this code does not know. `base`: the version the holder stands on, {} for a
+    fresh store, None for a holder whose version left the caches.
+
+    SEAMS are append-only (_stamp_seam) and only the cap drops one, so both sides' stand: the union in stamp order, capped again,
+    which drops what a cap on either side had dropped. Two writers that settled one top each leave a seam; the earlier one splits.
+
+    THE REST takes the field carry's rule: the disk's value where the holder left the key as the base had it, the holder's where it
+    moved it, a key the holder deleted since its base stays deleted. A key the DISK lacks is kept: nothing deletes one except the
+    strike pairs (_sig_fail_clear), and a file started afresh after a quarantine lacks them all. With no base to compare, a key only
+    the disk has is taken and the holder's stand, as before. The rule sees a value that moved, not one confirmed: a holder that filed
+    new work on the card already in focus loses `lastNode` to a writer that moved it meanwhile. Within one process no two writers move
+    the focus at a time (the planner, then the courier); a second judges' process could."""
+    seams, own = disk.get("seams"), store.get("seams")
+    if seams and isinstance(seams, list):                # another shape (a file edited by hand) is left alone: a raise here refused every save
+        seams = seams + [s for s in own if s not in seams] if isinstance(own, list) else list(seams)
+        seams.sort(key=_seam_time)
+        store["seams"] = seams[-SEAM_CAP:]
+    b = base or {}
+    pairs = {k for pair in _TOP_PAIRS for k in pair}
+    for key in disk:                                 # the disk's order, so a key the holder lacked lands in the same place every time
+        if key in _TOP_OWN_RULE or key in _NONCONTENT_KEYS or key in pairs:
+            continue
+        mine, theirs = store.get(key), disk[key]
+        if key in _TOP_RECORDS and base is not None and isinstance(mine, dict) and isinstance(theirs, dict):
+            was = b.get(key) if isinstance(b.get(key), dict) else {}
+            for k in dict.fromkeys([*mine, *theirs]):
+                _carry_moved(mine, theirs, was, (k,))
+        else:
+            _carry_moved(store, disk, b, (key,))
+    for pair in _TOP_PAIRS:
+        _carry_moved(store, disk, b, pair)
+
+
 def _rekey_twin_mints(store, disk, held):
     """Rename the nodes this holder minted under an id the disk's writer also minted, before the rebase merges by id.
 
@@ -5995,7 +6062,7 @@ def _rebase_onto_disk(fsid, store):
         # carry copied a family's stamp and fields one by one and the merge never fired, pairing one episode's line with another's parts).
         bnd = base_nodes.get(nid) if base_nodes else None
         if isinstance(bnd, dict):
-            for k in set(dnd) | set(mnd):
+            for k in dict.fromkeys([*mnd, *dnd]):    # never a set: the carried fields landed in hash order, another one per process
                 if k in _FIELD_CARRY_SKIP or k in PROTECTED or k in _FAMILY_KEYS:
                     continue
                 dv, mv, bv = dnd.get(k, _NOFIELD), mnd.get(k, _NOFIELD), bnd.get(k, _NOFIELD)
@@ -6038,6 +6105,7 @@ def _rebase_onto_disk(fsid, store):
     store["placements"] = pl                         # union: neither writer's dedup bookkeeping is lost
     store["seq"] = max(int(store.get("seq") or 0), int(disk.get("seq") or 0))   # never reuse a gid
     _merge_closer_turns(store, disk, base)           # closedTurns with its sizes and contents, one record per turn
+    _merge_top_keys(store, disk, base if bident else {})   # the seams and every top-level key with no rule here; before the focus repair below
     if store.get("lastNode") in tomb:
         store["lastNode"] = tomb[store["lastNode"]]
     if store.get("lastNode") not in (store.get("nodes") or {}):
@@ -7076,6 +7144,23 @@ def load_goals_shared(fsid):
     return frozen
 
 
+# THE SAVE LOCK (2026-12-25): one per store path, held by save_goals from its check of the file's revision to the rename. Judge
+# workers, the jobs thread, the backends' hooks and the click handlers are threads of one process that save the same stores, and a
+# publish that landed between another save's check and its rename was gone without a trace (of 22 overlapping saves of made-up
+# stores 15 lost one side's change). The merge and the serializing stay inside: a writer that waits must merge onto what the
+# holder publishes in any case. On a 3 MB store it is held 18 ms, 90 with a merge.
+# ORDER: a caller may hold a lock of its own (_GOAL_ARCH_LOCK in the three archivers, the kernel's _NUDGE_LOCK). Under this one
+# only locks that guard one memo or counter are taken and nothing saves, so no thread holds it for two sessions. Reentrant, so a
+# save entered again on the thread that holds it goes through instead of hanging (only tests do, standing in for another process).
+# NOT COVERED: a writer in another process (romp-judge by hand, the judges' child with judges-process on), for which the check and
+# the merge are all there is, as before; and the archive file, whose own lock covers every load-change-save of it.
+_STORE_LOCKS = {}                        # store path -> its lock; never dropped (a dropped one could be held), one small entry per store saved
+
+
+def _store_lock(path_s):
+    return _STORE_LOCKS.get(path_s) or _STORE_LOCKS.setdefault(path_s, threading.RLock())   # setdefault: two first savers get one lock
+
+
 def save_goals(fsid, store):
     """Publish the store, REBASING first if anyone else published while we held it (the user 2026-07-22).
 
@@ -7100,8 +7185,9 @@ def save_goals(fsid, store):
     writer of a brief does. Before this a brief edited in place on a node a judge pass also held was published over by the pass's
     save, since the rebase adopted a node the holder lacked but not a field the holder had.
 
-    Bounded retries, and no file lock (this codebase takes none), so a vanishingly small TOCTOU window
-    remains between the last check and the rename — but a merged publish beats an unconditional stomp, and
+    Bounded retries under the store's lock (_store_lock, 2026-12-25), which keeps this process's other threads
+    out from the check to the rename. No file lock (this codebase takes none), so between those two a writer in
+    ANOTHER process can still slip in — but a merged publish beats an unconditional stomp, and
     the override journal still backstops the state. Stores built without load_goals carry no `_baseRev`
     and keep the old unconditional behavior (nothing to rebase onto).
 
@@ -7165,36 +7251,37 @@ def save_goals(fsid, store):
     pending = store.pop("_relayPending", None)       # likewise: the relay entries this publish carries (_relay_enqueue)
     rebased = published = False
     try:
-        if base is not None:
-            disk = 0
-            for _ in range(4):                       # a busy store settles in a pass or two
-                disk, dident = _disk_rev_ident(fsid)
-                if disk == base and dident == ident0:
-                    break                            # nobody published since we loaded → ours is current: the revision AND the file's
-                #                                      identity stand where the load read them. A rewrite that left `rev` alone (an editor
-                #                                      outside this module: a hand edit, the box lab's driver) moved the identity and is a
-                #                                      publication too; on the revision alone this save published over it (the CI red of
-                #                                      2026-09-23: a judge pass's save erased the node the lab had just written)
-                _rebase_onto_disk(fsid, store)       # fold their events in, then re-check
-                rebased = True
-                base, ident0, src0 = disk, store.get("_baseIdent"), store.get("_baseSrc")   # the rebase moved the identity (and the reference) to the version it rebased onto: the next
-                #                                                iteration's CAS and field base stand on that state, not the load's (the
-                #                                                round-one verifier of the field carry: a second iteration published the
-                #                                                first's carried values over a newer third writer's)
-            store["rev"] = disk + 1                  # the revision the loop settled on; no second parse
-        else:
-            store["rev"] = int(store.get("rev") or 0) + 1
-        _goal_io_bump("writes")
-        store.pop("_baseIdent", None); store.pop("_baseSrc", None)   # transient, never serialized; the finally re-stamps both
-        tmp = _publish_tmp(GOALDIR, fsid)
-        text = json.dumps(store)
-        tmp.write_text(text)
-        _st = os.stat(tmp)                           # one stat of the temp: the identity base below and the memo seed share it
-        written = (_st.st_ino, _st.st_mtime_ns, _st.st_size)   # the identity the rename carries to the path (the inode and mtime stand)
-        if mine is not None and not rebased:         # a rebase changed the content `mine` describes
-            _disk_seed(GOALDIR / (fsid + ".json"), tmp, mine, st=_st)
-        tmp.rename(GOALDIR / (fsid + ".json"))        # atomic publish
-        published = True
+        with _store_lock(str(GOALDIR / (fsid + ".json"))):   # no other thread's publish between the check and the rename
+            if base is not None:
+                disk = 0
+                for _ in range(4):                       # a busy store settles in a pass or two
+                    disk, dident = _disk_rev_ident(fsid)
+                    if disk == base and dident == ident0:
+                        break                            # nobody published since we loaded → ours is current: the revision AND the file's
+                    #                                      identity stand where the load read them. A rewrite that left `rev` alone (an editor
+                    #                                      outside this module: a hand edit, the box lab's driver) moved the identity and is a
+                    #                                      publication too; on the revision alone this save published over it (the CI red of
+                    #                                      2026-09-23: a judge pass's save erased the node the lab had just written)
+                    _rebase_onto_disk(fsid, store)       # fold their events in, then re-check
+                    rebased = True
+                    base, ident0, src0 = disk, store.get("_baseIdent"), store.get("_baseSrc")   # the rebase moved the identity (and the reference) to the version it rebased onto: the next
+                    #                                                iteration's CAS and field base stand on that state, not the load's (the
+                    #                                                round-one verifier of the field carry: a second iteration published the
+                    #                                                first's carried values over a newer third writer's)
+                store["rev"] = disk + 1                  # the revision the loop settled on; no second parse
+            else:
+                store["rev"] = int(store.get("rev") or 0) + 1
+            _goal_io_bump("writes")
+            store.pop("_baseIdent", None); store.pop("_baseSrc", None)   # transient, never serialized; the finally re-stamps both
+            tmp = _publish_tmp(GOALDIR, fsid)
+            text = json.dumps(store)
+            tmp.write_text(text)
+            _st = os.stat(tmp)                           # one stat of the temp: the identity base below and the memo seed share it
+            written = (_st.st_ino, _st.st_mtime_ns, _st.st_size)   # the identity the rename carries to the path (the inode and mtime stand)
+            if mine is not None and not rebased:         # a rebase changed the content `mine` describes
+                _disk_seed(GOALDIR / (fsid + ".json"), tmp, mine, st=_st)
+            tmp.rename(GOALDIR / (fsid + ".json"))        # atomic publish
+            published = True
         with _RAW_STORE_LOCK:
             _raw_history_push(_RAW_PUBLISHED, str(GOALDIR / (fsid + ".json")), written, text, _RAW_PUBLISHED_KEEP)   # the version just
             #                                                  written, under the identity the rename carried: this holder's next field base.
@@ -10541,6 +10628,9 @@ def run_index(now=None, budget=BUDGET, fairness=FAIRNESS, concurrency=None, verb
         end_pass_frame(own)
 
 
+_INDEX_CRASHED = {}     # session -> the error its caption tasks last ended in, while they do
+
+
 def _run_index(now=None, budget=BUDGET, fairness=FAIRNESS, concurrency=None, verbose=False):
     if now is None:
         now = int(time.time())
@@ -10551,7 +10641,15 @@ def _run_index(now=None, budget=BUDGET, fairness=FAIRNESS, concurrency=None, ver
         yield_between_sessions()
         done = captioned_ids(fsid)
         live_n = _live_natoms(fsid)                       # the open segment's last live-caption sizes (cadence gate)
-        for task in tasks_for(fsid, str(path), [str(path)], now, done=done):
+        try:
+            tasks = tasks_for(fsid, str(path), [str(path)], now, done=done)
+        except Exception as e:                            # one session's trouble (a journal row of a shape no reader takes) is not the
+            if _INDEX_CRASHED.get(fsid) != repr(e):       # others': their captions go on, and it is said once (2026-12-25: it ended
+                _INDEX_CRASHED[fsid] = repr(e)            # the index pass for every session, at every pass)
+                _log_judge_error("captioner", fsid, "pass-crash", note=repr(e))
+            continue
+        _INDEX_CRASHED.pop(fsid, None)
+        for task in tasks:
             undone = [w for w in task["writes"] if w["id"] not in done]
             if task.get("live"):                          # re-caption the OPEN segment only every CHUNK new atoms
                 undone = [w for w in undone
