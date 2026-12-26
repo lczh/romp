@@ -61,6 +61,7 @@ def threads():
 class _Shadowed(fm._Board):
     def setUp(self):
         super().setUp()
+        q = mock.patch.object(rsh, "BOARD_S", 1e12); q.start(); self.addCleanup(q.stop)   # whole frames only where a test asks for them
         self.addCleanup(super().tearDown)
         self.addCleanup(self.off)
         km._RUST_SHADOW[0] = None

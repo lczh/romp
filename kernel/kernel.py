@@ -57495,6 +57495,7 @@ def build_feed(now, live_map=None):
     _fold_tally = {k: 0 for k in _FEED_FOLD_STATS}   # this build's kept / re-stamped / fresh cards and decodes, added once
     ctx = {"now": now, "live_map": live_map, "cleared": cleared, "dbg_rows": dbg_rows, "wmap": wmap,
            "stalls": _stalls, "jauth_map": _jauth_map, "jactive": _jactive}
+    _rs_board = _rust_shadow().board_begin()         # each part as it is folded, when the Rust side is to make this frame too
     _feed_seg_build_begin()                          # past the bound, the held anchor aggregates this build's derivations have
     #                                                  used are not shed by its later stores (2026-10-06, the comment above
     #                                                  _FEED_SEG_HELD)
@@ -57559,6 +57560,8 @@ def build_feed(now, live_map=None):
             _rust_shadow().end()
             _feed_derive_complain(fsid, s["name"], e, prev is not None)
             if prev is None:
+                if _rs_board is not None:
+                    _rs_board.append((fsid, s["name"], None))
                 if ent is not None:
                     _feed_memo_drop(fsid)                # an entry that no longer decodes: gone, so the next build starts cold
                 absent_sids.append(fsid)                 # it did not render: the bells' diff keeps what it remembers of it
@@ -57566,6 +57569,8 @@ def build_feed(now, live_map=None):
             js = ent[1]                                  # the previous cards, served (prev was read from this string)
         else:
             _feed_derive_recovered(fsid)
+        if _rs_board is not None:
+            _rs_board.append((fsid, s["name"], js))
         _nw = len(working)                           # the fold adds the session's name when its dot is working
         _heal, _hid, _cold = _feed_fold_session(fsid, js, dec, now, cmap, _bells, s["name"], asks, working, awaiting,
                                                 bg_services, serving_folds, _fold_tally)
@@ -57664,6 +57669,7 @@ def build_feed(now, live_map=None):
     # PARKED HANDOFFS (the user 2026-06-22): a send to a DEAD session parks until revival — surface each as a
     # needs-you card so you can revive the recipient (deliver it) or dismiss it, instead of parking silently.
     # Not tied to a goal node; the itemId "parked:<msgId>" rides the same cleared.jsonl, so Clear dismisses it.
+    _n_joined = len(asks)                            # past here, the cards of no session's derivation
     for ph in _parked_handoffs(now, {s["sid"] for s in alive}):
         item_id = "parked:" + ph["msgId"]
         if item_id in cleared:
@@ -57694,12 +57700,13 @@ def build_feed(now, live_map=None):
     # byte-identical to pre-bell ones. The session cards (the first _n_folded, a join's copies among them) carry the pair
     # the fold stamped from the same read of the store (_feed_fold_bell, 2026-10-15); this pass stamps the rest, each an
     # object of this build's own: a serving card's copy, a parked handoff, a notice card.
+    _rs_after = [dict(_a) for _a in asks[_n_joined:]] if _rs_board is not None else None
     for _a in asks[_n_folded:]:
         _a["notify"] = True if _notify_card_effective(_ncards, _a["itemId"], str(_a.get("sid") or "")) else None
         # the override alone (card, else session; true/false/null), without this machine's master: a dashboard on
         # ANOTHER kernel resolves it against its own (bell-follow.ts; plans/federated-push.md, bells follow the dashboard)
         _a["notifyRaw"] = _push_explicit_bell(str(_a.get("sid") or ""), _a["itemId"], _ncards)
-    return {"type": "feed", "asks": asks, "now": now,
+    _frame = {"type": "feed", "asks": asks, "now": now,
             # the ids of the serving cards folded into their dispatch's card this build (the join above): no card of their
             # own, yet not gone, so the bells' diff keeps their told mark and their bell overrides (_feed_notifications_diff).
             # Only when a join happened, so a board without one ships the frame it always did
@@ -57755,6 +57762,9 @@ def build_feed(now, live_map=None):
             # local sid carries no host prefix, so the receiving end has no other way to name itself.
             "selfHost": _self_host(),
             "canUndoClear": len(_undo_stack_ids()) > 0}   # the owed ids head the kernel's stack: the button shows while any of it stands (the second contributor's review)
+    if _rs_board is not None:
+        _rust_shadow().board(_rs_board, now, cmap, _ncards, _bells[1], _rs_after, _frame)
+    return _frame
 
 
 # ───────────────────────── view-builder: segments → timeline (parity: timeline = ADAPT) ─────────────────────────

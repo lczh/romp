@@ -1002,6 +1002,17 @@ fn main() {
                 shared = Shared::new(get(&msg, "shared"));
                 continue;
             }
+            Ok(mut msg) if *get(&msg, "board") != Value::Null => {
+                // the whole feed frame over the parts the kernel has just folded: no session's own, and nothing read here
+                let (id, t0) = (get(&msg, "id").clone(), Instant::now());
+                let ask = member(&mut msg, "board").map_or(Value::Null, |v| std::mem::replace(v, Value::Null));
+                let got = std::panic::catch_unwind(|| romp_views::layer7::compose(ask).map(|v| dumps(&v))).unwrap_or_else(|_| Err("a panic".into()));
+                let a = match got {
+                    Ok(part) => Answer { part: Some(part), entry: "given", ms: [0.0, t0.elapsed().as_secs_f64() * 1e3], ..Answer::none() },
+                    Err(why) => Answer::refused(why),
+                };
+                (id, a)
+            }
             Ok(msg) => {
                 // a panic in one session's port ends that answer, not the process, and its session starts over
                 let got = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| answer(&msg, &mut sessions, &mut mail, &mut files, &mut shared, tick as u64)));

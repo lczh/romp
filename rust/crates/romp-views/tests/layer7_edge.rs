@@ -9,7 +9,8 @@
 //! fixture also carries Python's cm.age_rgb and cm.ramp over a table of ages and points, checked here point by point.
 
 use romp_json::Value as Out;
-use romp_views::layer7::{self, build_feed, load_case, Plant};
+use romp_views::layer7::{self, build_feed, compose, load_case, question, Plant};
+use romp_views::record::ToJson;
 use serde_json::Value as J;
 
 const BYTES: &[u8] = include_bytes!("fixtures/layer7_edge.json");
@@ -110,6 +111,10 @@ fn every_case_builds_pythons_feed_byte_for_byte() {
                         assert_eq!(member(expect, "canonSha1"), Some(&Out::Str(romp_views::sha1::hex(canon.as_bytes()))),
                                    "{name}: the SHA-1 of Python's canonical string");
                         cards += feed.cards;
+                        // the same frame over finished parts, read back from their text as the live kernel hands them over
+                        let ask = romp_json::dumps(&question(&romp_views::layer6::Build::new(&c.snapshot, &c.trees, None)));
+                        let made = compose(serde_json::from_str::<J>(&ask).expect("the question's text").to_json()).expect(name);
+                        assert_eq!(romp_json::dumps(&made), wire, "{name}: the frame over finished parts");
                     }
                     (Err(r), None) => {
                         assert_eq!(romp_json::dumps(&r.to_json()), romp_json::dumps(expect), "{name}: the raise");
