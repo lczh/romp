@@ -61390,7 +61390,7 @@ def _postal_log_step(state, o):
     return state
 
 
-def _postal_messages(now, alive_sids, id2name, live_sids=None):
+def _postal_messages(now, alive_sids, id2name, live_sids=None, note=None):
     """Inter-session connectors for the timeline, from the postal log (timeline/messages.jsonl): each
     'sent' row joined to its 'exec' by id → a [sent,exec] arrow between two lanes. File-based (the old
     romp-timeline-data.readMessages, trimmed): recent only, no self-messages, and AT LEAST ONE end a
@@ -61398,15 +61398,22 @@ def _postal_messages(now, alive_sids, id2name, live_sids=None):
     heard of — emit it anyway (one-sided): the browser's merge stitches the foreign endpoint onto that
     host's lane by bare sid, and a connector whose far end matches nothing is dropped by the view's
     lane lookup, exactly like before. `live_sids` = the TRUE live set for the pending flag's
-    recipient-liveness leg (alive_sids is the broader LANE set); None skips that leg."""
+    recipient-liveness leg (alive_sids is the broader LANE set); None skips that leg. `note`, a dict: how far the
+    log was read, the captions and the threads' places, for the comparison with the other side (rust_shadow.timeline)."""
     log = _fold_records(_postal_log_cache, jd.STATE / "timeline" / "messages.jsonl", _postal_log_fresh, _postal_log_step, ckpt="postalLog")
     sent, execd, ended = log["sent"], log["execd"], log["ended"]
+    if note is not None:
+        at = _postal_log_cache.get(str(jd.STATE / "timeline" / "messages.jsonl"))
+        if at is not None and at[2] is log:           # else a line is still being written, or another thread read on
+            note["mail"] = [str(jd.STATE / "timeline" / "messages.jsonl"), at[0]]
     if not sent:
         return []
     cutoff, out = now - TL_HORIZON, []
     msgsum = _msg_summaries_scoped()                    # {id: Haiku caption} → the timeline shows it over the raw body;
     #                                                     the pusher's cycle slot, shared with the chat builds (2026-09-09)
     tanchors = _thread_anchors(alive_sids)              # {tid: (parent sid, anchorT, name)} — thread mail's home
+    if note is not None:
+        note["captions"], note["anchors"] = msgsum, tanchors
     for mid, e in sent.items():
         f, t, st = e.get("from_id"), e.get("to_id"), e.get("t")
         # A relayed send's row addresses the RELAY ("peer:<host>") and, since 2026-09-08, names the recipient too:
@@ -63689,11 +63696,19 @@ _JUDGE_USAGE_RETAIN = 31 * 86400
 _JUDGE_USAGE_CACHE = {"path": None, "size": -1, "mtime": 0.0, "rows": [], "pruned": 0}
 
 
+_JUDGE_USAGE_LOCK = threading.RLock()     # two threads reading the log at once added its new rows twice (2026-12-26)
+
+
 def _judge_usage_rows():
     """Every parsed judge-usage row from the last ~31 days, incrementally maintained. Fully defensive —
     a missing or garbled log never breaks a build; a mid-append partial line is left for the next read.
     Keyed on the PATH too (a test repointing jd.STATE must never inherit another dir's offset — the
     overrides-sandbox lesson) and reset on a same-size mtime change (an in-place rewrite)."""
+    with _JUDGE_USAGE_LOCK:
+        return _judge_usage_read()
+
+
+def _judge_usage_read():
     p = jd.STATE / "judge-usage.jsonl"
     c = _JUDGE_USAGE_CACHE
     try:
@@ -64041,7 +64056,7 @@ def _judging_band_report():
     return out
 
 
-def _run_judging(t0, alive_sids, semantic):
+def _run_judging(t0, alive_sids, semantic, note=None):
     """The judging band built from the per-call LOG (judge-usage.jsonl) instead of back-placed onto the
     work: ONE span per API call, plotted at its real wall-clock [sent, recv] — so the band shows WHEN each
     judge actually RAN (the user 2026-06-19, g70), not the work it summarizes. This surfaces runs the
@@ -64070,7 +64085,8 @@ def _run_judging(t0, alive_sids, semantic):
     (an index loop over a length taken before it raised IndexError then, and the caller's guard blanked the band for
     a frame), and the memo records the boundary object the scan verified rather than an index into the live list, so
     a prune the scan did not see fails the object check next build, a reset. Open runs (t1 = the build clock) are
-    minted per build by design."""
+    minted per build by design. `note`, a dict: how far the log was read and which calls were running, for the comparison
+    with the other side (rust_shadow.timeline)."""
     global _judging_band
     t_start = time.perf_counter()
     by, byts = {}, {}
@@ -64096,8 +64112,12 @@ def _run_judging(t0, alive_sids, semantic):
     # the pusher then spent its cycles parsing telemetry while {type:"bars"} frames starved and
     # working sessions painted lanes with no bars. _judge_usage_rows already existed for exactly
     # this (the 2026-08-13 analytics freeze); the band just never adopted it.
-    rows = _judge_usage_rows()
-    pruned = _JUDGE_USAGE_CACHE.get("pruned", 0)
+    with _JUDGE_USAGE_LOCK:
+        rows = _judge_usage_rows()
+        pruned = _JUDGE_USAGE_CACHE.get("pruned", 0)
+        if note is not None:
+            note["usage"] = [str(jd.STATE / "judge-usage.jsonl"), max(0, _JUDGE_USAGE_CACHE["size"])]
+            held = (len(rows), _JUDGE_USAGE_CACHE["size"], pruned)
     mb = _judging_band                                # ONE read of the slot: every check below is against one snapshot
     prev = mb[5] if mb is not None else {}
     skip = 0
@@ -64112,6 +64132,8 @@ def _run_judging(t0, alive_sids, semantic):
             _JUDGING_BAND_STATS["resets"] += 1
     scan = rows[skip:]                                # a snapshot (~8.7k references on a live band): the reader's left prune runs
     #                                                   on whichever thread reads the log and can shrink the list under this scan
+    if note is not None and (skip + len(scan), _JUDGE_USAGE_CACHE["size"], _JUDGE_USAGE_CACHE.get("pruned", 0)) != held:
+        note.pop("usage")                             # another thread read on meanwhile: this build is not compared
     skip0, num, fam = skip, (int, float), _JUDGE_FAMILY
     cur, reused, minted = {}, 0, 0
     advancing = True                                  # still inside the leading run of rows that fail on their times alone
@@ -64150,8 +64172,10 @@ def _run_judging(t0, alive_sids, semantic):
     # bar would only appear — back-dated — once it ends. Draw it NOW as a span growing to the live edge
     # (open:True → the view extends it to nowS) so a judge bar appears WHEN it starts (the user 2026-06-23).
     # Dedup by (sid, judge, sent) against `done` so the brief log-then-deregister window can't double-draw.
-    now = time.time()
-    for run in jd.active_runs():
+    now, runs = time.time(), jd.active_runs()
+    if note is not None:
+        note["clock"], note["runs"] = now, runs
+    for run in runs:
         sid, judge, sent = run.get("fsid"), run.get("judge"), run.get("sent")
         judge = _JUDGE_FAMILY.get(judge, judge)
         if sid not in alive_sids or not isinstance(sent, (int, float)):
@@ -64243,7 +64267,8 @@ def build_timeline(now, live_map=None, with_bars=True, live_only=False):
     id2name = {s["sid"]: s["name"] for s in alive}
     sessions, turns, semantic = [], {}, []   # `semantic`: artifact-derived marks (for gloss text); the band's marks are RUN spans, below
     full_prompts = {}                        # bar id -> the whole prompt, for _bind_message_execs; the wire carries the first line (T278b)
-    ctx_stops = cm.stops_for(_colormap())    # the GLOBAL colormap (the user 2026-06-26): color the per-lane context bar server-side
+    cmap = _colormap()                       # once: a map picked while the build runs is the next build's
+    ctx_stops = cm.stops_for(cmap)           # the GLOBAL colormap (the user 2026-06-26): color the per-lane context bar server-side
     # BRANCH LINEAGE on the timeline (the user 2026-08-14: a fork drawn like a git graph). branch_of
     # maps a forked lane to its durable forkedFrom — only while the PARENT's lane is in this build:
     # that presence is also the CLIP condition below (a fork's transcript carries the parent history
@@ -64498,6 +64523,8 @@ def build_timeline(now, live_map=None, with_bars=True, live_only=False):
         _lanes_forget(set(id2name))
         _judging_floors_forget(set(id2name))   # the captioner's marks and the sorted states logs, on the same rule
     if with_bars:
+        _rs = _rust_shadow() if not live_only else None    # the whole frame made by the other side too, now and then
+        _noted = {"note": {}} if _rs is not None and _rs.timeline_begin() else {}
         # Each with_bars-only stage is guarded ALONE (2026-08-18): the pusher sends the cheap lane
         # SKELETON before this heavy build, and its shared try used to abort the WHOLE bars frame on
         # one malformed store row — every cycle re-sent fresh skeletons while {type:"bars"} never
@@ -64508,7 +64535,7 @@ def build_timeline(now, live_map=None, with_bars=True, live_only=False):
             # wrong for the pending flag's liveness leg, which needs the TRUE live set (a dead
             # recipient can never read its mail; a dead-lane sender still draws its old arrows)
             messages = _postal_messages(now, set(id2name), id2name,
-                                        {s for s in id2name if live_map.get(s) is not None})
+                                        {s for s in id2name if live_map.get(s) is not None}, **_noted)
             _bind_message_execs(messages, turns, full_prompts)   # connector exec → the recipient's process-start (real transit)
             # mids STAY on the wire (2026-08-17): the merged-view dmid join (romp-timeline-view.js) re-binds
             # a relayed connector's exec to the recipient turn by bar mids — the 2026-07-07 payload-audit pop
@@ -64518,27 +64545,31 @@ def build_timeline(now, live_map=None, with_bars=True, live_only=False):
                 _m.pop("fromOrig", None)
         except Exception as e:
             _bars_complain("*", "messages", e)
-            messages = []
+            messages, _noted = [], {}                    # nothing for the other side to be held against
         # The band's marks are the per-call RUN SPANS (g70): each judge call plotted at its real [sent, recv],
         # glossed by the nearest artifact mark — so a judge that ran shows up WHEN it ran (incl. distiller lag +
         # coordinating-courier classifications the artifact marks miss), not back-placed onto the work.
         try:
-            judging = _compact_judging(_run_judging(now - TL_HORIZON, set(id2name), semantic))   # per lane, compact (T278c)
+            judging = _compact_judging(_run_judging(now - TL_HORIZON, set(id2name), semantic, **_noted))   # per lane, compact (T278c)
         except Exception as e:
             _bars_complain("*", "judging", e)
-            judging = {}
+            judging, _noted = {}, {}
     else:                                                # SKELETON: the heavy time-plotted detail rides the {type:"bars"} message
         messages, judging = [], {}
     # compaction-sweep gradient (widest→narrowest): the timeline's scan-bar has no client-side colormap, so
     # ship the GLOBAL map sampled at the same scaleX stops the chat surface uses (render.ts applyCompactSweep),
     # letting the bar slide through the map's hues as it compresses — mirroring the context battery fill.
     cmap_grad = [list(cm.ramp(v, ctx_stops)) for v in (0.12, 0.34, 0.56, 0.78, 1.0)]
-    return {"type": "timeline", "now": now, "sessions": sessions, "turns": turns,
+    frame = {"type": "timeline", "now": now, "sessions": sessions, "turns": turns,
             **_views_payload(),
             "palette": pal.colors(_palette_name()),   # tag color choices — the same set sessions draw identity colors from
             "messages": messages, "judging": judging,
             "cmapGrad": cmap_grad,
             "activeChat": None, "focus": None, "hover": None, "usage": _usage_for_client()}
+    if with_bars and _noted:
+        _rs.timeline(frame, now - TL_HORIZON, cmap, [(sid, name, live_map.get(sid) is not None) for sid, name in id2name.items()],
+                     _noted["note"], semantic, full_prompts)
+    return frame
 
 
 # ───────────────────────── WebSocket (stdlib, hand-rolled) ─────────────────────────
