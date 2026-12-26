@@ -220,6 +220,11 @@ impl Packed {
         Packed(out.into_boxed_slice())
     }
 
+    /// Its size.
+    pub fn bytes(&self) -> usize {
+        self.0.len()
+    }
+
     pub fn all(&self) -> P<'_> {
         P(&self.0)
     }

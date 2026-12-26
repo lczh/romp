@@ -372,7 +372,7 @@ pub fn lane(a: &Ask) -> Result<Value, String> {
                 for (k, yes) in [
                     ("u", open && si + 1 == most && j + 1 == pieces && to.py_cmp(end) == Ordering::Equal),
                     ("t", j > 0),
-                    ("a", opener.is_some_and(|x| x.romp_auto.as_ref().is_some_and(romp_views::record::py_truthy))),
+                    ("a", opener.is_some_and(|x| x.romp_auto.as_deref().is_some_and(romp_views::record::py_truthy))),
                     ("o", matches!(author, Some(Author::Name(w)) if w == "romp")),
                 ] {
                     if yes {

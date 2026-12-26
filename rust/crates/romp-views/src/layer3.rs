@@ -185,7 +185,7 @@ pub fn session_working(turns: &[Turn], downtime: &[(Num, Num)]) -> bool {
     let Some(lt) = turns.last() else { return false };
     let atoms = lt.atoms.as_deref().unwrap_or_default();
     let mut i = atoms.len();
-    while i > 0 && atoms[i - 1].command.as_ref().is_some_and(py_truthy) {
+    while i > 0 && atoms[i - 1].command.as_deref().is_some_and(py_truthy) {
         i -= 1;
     }
     if lt.ended == Some(true) || (i > 0 && atoms[i - 1].kind() == "idle") {
@@ -239,7 +239,7 @@ fn last_plain_with(turns: &[Turn], plant: Option<Plant>) -> Num {
         // `x.get("uuid") == tuid`: with no trigger uuid, the first atom without one (an idle span) matches
         let Some(a) = atoms.iter().find(|x| x.uuid() == tuid).or(atoms.first()) else { continue };
         let human = matches!(&a.author, Some(Some(Author::Name(n))) if n == "human");
-        if !human || a.echo_text.as_ref().is_some_and(py_truthy) || turn.echo_turn.as_ref().is_some_and(py_truthy) {
+        if !human || a.echo_text.as_deref().is_some_and(py_truthy) || turn.echo_turn.as_ref().is_some_and(py_truthy) {
             continue;
         }
         if layer1::atom_user_text(a).is_some_and(|t| t.contains("romp-goal-id")) {

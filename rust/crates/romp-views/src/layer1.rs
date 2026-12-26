@@ -144,7 +144,7 @@ pub fn machine_written(atom: &Atom) -> bool {
     if romp_inject_search(&text) || scheduled_preamble_match(&text) {
         return true;
     }
-    match &atom.origin {
+    match atom.origin.as_deref() {
         Some(serde_json::Value::Object(o)) => {
             o.get("kind").and_then(serde_json::Value::as_str) == Some("task-notification")
                 && o.get("subkind").and_then(serde_json::Value::as_str) == Some("scheduled-trigger")

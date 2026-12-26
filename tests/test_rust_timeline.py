@@ -94,7 +94,9 @@ class WholeFrame(ho.HandOver):
     def setUp(self):
         super().setUp()
         self.real(); NEAR.clear()
-        p = mock.patch.object(rsh, "LANE_S", 1e12); p.start(); self.addCleanup(p.stop)      # a lane's question in the queue puts the frame's off
+        for p in (mock.patch.object(rsh, "LANE_S", 1e12),   # a lane's question in the queue puts the frame's off
+                  mock.patch.object(rsh.Shadow, "page_begin", lambda *_: None)):     # and the whole page, where it can be asked about, takes its place
+            p.start(); self.addCleanup(p.stop)
         self.mail, self.usage = jd.STATE / "timeline" / "messages.jsonl", jd.STATE / "judge-usage.jsonl"
         self.mail.parent.mkdir(exist_ok=True)
         km._postal_log_cache.clear(); self.fresh()

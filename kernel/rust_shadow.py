@@ -158,7 +158,9 @@ class Shadow:
         self.distrust = False                               # a difference was found: no more is served
         self.given = set()                                  # the sessions whose kept part may be a served one
         self.busy = False
-        self.laned = self.rowed = self.cut = self.boarded = self.framed = self.lined = -9.0; self.last_row = ""   # when a timeline lane, a chat's rows, a judge's units, a whole frame were last asked about
+        self.laned = self.rowed = self.cut = self.boarded = self.framed = self.lined = self.paged = -9.0; self.last_row = ""
+        # the sessions the process holds now; the refusal of each kind last written down; whom a page was refused for
+        self.holds, self.said, self.unfit = frozenset(), {}, set()   # when a timeline lane, a chat's rows, a judge's units, a whole frame were last asked about
         self.turn = 0
         self.waited = [0, 0.0, 0.0]                         # the parts served, the time waited for them, the longest
         self.trees = km.rtr.Trees(self)                     # the parsed transcript itself (rust_tree.py), behind a setting of its own
@@ -213,6 +215,7 @@ class Shadow:
 
     def install(self):
         km, jd, tl = self.km, self.jd, self.tl
+        self.holds, self.said, self.unfit = frozenset(), {}, set()
 
         def patch(mod, name, make):
             real = getattr(mod, name)
@@ -533,12 +536,13 @@ class Shadow:
         if not self.enabled():
             return None
         at = sids.index(self.last_row) + 1 if self.last_row in sids else 0
-        return next((x for x in sids[at:] + sids[:at] if self.turn_for(x, self.lined, ROW_S)), None)
+        due = next((x for x in sids[at:] + sids[:at] if self.turn_for(x, self.lined, ROW_S)), None)
+        self.last_row = due or self.last_row
+        return due
 
     def row_begin(self, sid):
         """What only the kernel's memory says of a session, before its timeline row is made: the clicks not yet answered (making the row
         settles them) and what its backend says of a compaction or a clear."""
-        self.last_row = sid
         km = self.km
         return {"since": time.time(), "clicked": km._compact_clicked.get(sid), "interrupt": km._interrupt_clicked.get(sid),
                 "word": km._compacting_word(sid), "clearing": km._clearing_now(sid)}
@@ -549,33 +553,92 @@ class Shadow:
         seen = self.km._task_seg_cache
         return {t: at[0] for x in (tm or {}).get("bgTasks") or () if isinstance(x, dict) and (t := x.get("toolUseId")) and (at := seen.get((sid, t)))}
 
+    def asks_row(self, note, sid, path, ps, tm, now, cmap, last_t, row):
+        """The question for a session's row, or a word for why there is none."""
+        km, jd = self.km, self.jd
+        clicks = (km._compact_clicked.get(sid), note["clicked"]), (km._interrupt_clicked.get(sid), note["interrupt"])
+        if (km._compacting_word(sid), km._clearing_now(sid)) != (note["word"], note["clearing"]) or any(a is not None and a != b for a, b in clicks):
+            return "raced"                                  # it came while the row was made: a click that is gone was settled by the row
+        msg = self.tree(sid, str(path or ""), ps)
+        if isinstance(msg, str):
+            return msg
+        full, _tops, handed = km._session_stamp_read(sid) if tm is not None else ((None,) * 4 + ((),), (), ())
+        return dict(msg, want=None, ask=True, own=self.files(note["since"]),
+                    mem={"clicked": note["interrupt"], "state": str(jd.STATE), "launched": self.launched(sid, tm), "watches": [dict(w) for w in list(km._watches) if str(w.get("sid")) == sid],
+                         "prWatches": [dict(w) for w in list(km._pr_watches) if str(w.get("sid")) == sid]},
+                    row={"now": now, "cmap": cmap, "naps": [list(x) for x in km._downtime], "live": tm, "lastT": last_t, "clicked": note["clicked"], "word": note["word"],
+                         "clearing": note["clearing"], "identities": {p: km._peer_identity(p) for p in {*full[4], *handed}}, "keys": list(row),
+                         "row": {k: v for k, v in row.items() if k in ROW_GIVEN}})
+
     def row(self, note, sid, path, ps, tm, now, cmap, last_t, row):
         """A session's row on the timeline as Python made it, for the other side to make too: compared, never sent to a page."""
         try:
-            km, jd = self.km, self.jd
-            clicks = (km._compact_clicked.get(sid), note["clicked"]), (km._interrupt_clicked.get(sid), note["interrupt"])
-            if (km._compacting_word(sid), km._clearing_now(sid)) != (note["word"], note["clearing"]) or any(a is not None and a != b for a, b in clicks):
-                self.n["row raced"] += 1                    # it came while the row was made: a click that is gone was settled by the row
+            msg = self.asks_row(note, sid, path, ps, tm, now, cmap, last_t, row)
+            if msg == "raced":
+                self.n["row raced"] += 1
                 return
-            msg = self.tree(sid, str(path or ""), ps)
             if isinstance(msg, str):
                 self.n["row skipped"] += 1
                 self.reasons["row skipped: " + msg] += 1
                 return
-            full, _tops, handed = km._session_stamp_read(sid) if tm is not None else ((None,) * 4 + ((),), (), ())
-            n = next(self.ids)
-            msg.update(id=n, want=None, ask=True, own=self.files(note["since"]),
-                       mem={"clicked": note["interrupt"], "state": str(jd.STATE), "launched": self.launched(sid, tm), "watches": [dict(w) for w in list(km._watches) if str(w.get("sid")) == sid],
-                            "prWatches": [dict(w) for w in list(km._pr_watches) if str(w.get("sid")) == sid]},
-                       row={"now": now, "cmap": cmap, "naps": [list(x) for x in km._downtime], "live": tm, "lastT": last_t, "clicked": note["clicked"], "word": note["word"],
-                            "clearing": note["clearing"], "identities": {p: km._peer_identity(p) for p in {*full[4], *handed}}, "keys": list(row),
-                            "row": {k: v for k, v in row.items() if k in ROW_GIVEN}})
+            n = msg["id"] = next(self.ids)
             self.q.put_nowait((n, sid, None, json.dumps(msg, default=_plain), _Made("row", json.dumps(row, default=str))))
             self.lined = time.monotonic()
         except queue.Full:
             self.n["row dropped"] += 1
         except Exception as e:                              # noqa: BLE001 - counted, never the timeline's problem
             self.reasons["row unsent: %s" % type(e).__name__] += 1
+
+    def page_begin(self, sids):
+        """A list for build_timeline to fill with what only the kernel knows of each lane, when it is time to have the other side make the
+        whole page from that; None otherwise, and where the process holds none of the living sessions (`sids`) yet."""
+        if not self.enabled() or self.busy or not self.q.empty() or self.holds.isdisjoint(sids):
+            return None
+        now = time.monotonic()
+        if now - self.paged < BOARD_S * (WHILE_SERVING if self.mode == "serve" else 1):
+            return None
+        self.paged = now
+        return []
+
+    def page_lane(self, page, note, sid, path, ps, tm, now, cmap, branch, since, row, bars, marks, prompts):
+        """One lane for the page: a living session by reference; as it is kept here one that has ended, whose parse is gone, one the process
+        does not hold, which is not read again for this, and one that cannot be asked about (no message yet, a click meanwhile)."""
+        try:
+            msg = "ended" if tm is None else "refused before" if sid in self.unfit else "not held" if sid not in self.holds or ps is None else self.asks_row(dict(note, since=since), sid, path, ps, tm, now, cmap, None, row)
+        except Exception as e:                              # noqa: BLE001 - counted, never the timeline's problem
+            msg = "raised %s" % type(e).__name__
+        if isinstance(msg, dict):
+            ask = msg.pop("row")
+            page.append({"sid": sid, "about": msg, "row": ask, "lane": {"live": True, "branch": branch, "naps": ask["naps"], "state": str(self.jd.STATE)}})
+            return
+        if tm is not None:
+            self.n["page lanes kept"] += 1
+            self.reasons["page lane kept: " + msg] += 1
+        near = now - self.km.TL_HORIZON - 5                 # a prompt is read for the bars a message can have begun
+        page.append({"sid": sid, "kept": {"row": row, "bars": bars, "marks": marks, "prompts": {b["id"]: prompts[b["id"]] for b in bars if b["id"] in prompts and b["start"] >= near}}})
+
+    def page(self, page, frame, t0, cmap, note):
+        """The timeline's page as Python made it, for the other side to make from `page` and the two logs: compared, never sent."""
+        if not self.on:
+            return
+        if not {"mail", "usage", "clock"} <= note.keys():
+            self.n["page raced"] += 1                       # a log moved under it
+            return
+        if not any("about" in x for x in page):
+            self.n["page skipped"] += 1                     # every lane as kept here: nothing to learn
+            return
+        try:
+            if sum(sum(map(len, x["kept"]["prompts"].values())) if "kept" in x else weight(m for t in x["about"]["shown"] or () if isinstance(t, dict) for a in t["atoms"] if isinstance(a, dict) and isinstance(m := a.get("message"), dict)) for x in page) > FRAME_CHARS:
+                self.n["page long"] += 1
+                return
+            made = ("now", "turns", "messages", "judging", "cmapGrad", "sessions")
+            n = next(self.ids)
+            ask = {**note, "now": frame["now"], "t0": t0, "cmap": cmap, "sessions": page, "keys": list(frame), "frame": {k: v for k, v in frame.items() if k not in made}}
+            self.q.put_nowait((n, "", None, json.dumps({"id": n, "page": ask}, default=_plain), _Made("page", json.dumps(frame, default=str))))
+        except queue.Full:
+            self.n["page dropped"] += 1
+        except Exception as e:                              # noqa: BLE001 - counted, never the timeline's problem
+            self.reasons["page unsent: %s" % type(e).__name__] += 1
 
     def timeline_begin(self):
         """Whether it is time to have the timeline's whole frame made by the other side too: build_timeline then notes what it reads."""
@@ -755,6 +818,7 @@ class Shadow:
                         if self.q is not q:
                             break
                         self.warm.clear()                   # it knows no session yet
+                        self.holds = frozenset()
                         proc, told = self.spawn(), None
                     watch = threading.Timer(ANSWER_S, proc.kill)       # an answer that never comes ends the process, not this thread
                     watch.start()
@@ -778,6 +842,9 @@ class Shadow:
                         raise ValueError("an answer to another question")
                     if self.q is not q:
                         break                               # the setting changed meanwhile: nobody asks any more
+                    self.holds = frozenset(a.get("holds") or ())
+                    if sid and a.get("entry") in ("same", "given"):
+                        self.unfit.discard(sid)             # asked about by itself it was answered
                     if isinstance(want, _Wait):
                         want.answer = a
                     elif isinstance(want, _Made):
@@ -790,7 +857,7 @@ class Shadow:
                     self.reasons["lost: %s" % type(e).__name__] += 1
                     if proc is not None:
                         proc.kill(); proc.wait()
-                    proc, fails = None, fails + 1
+                    proc, fails, self.holds = None, fails + 1, frozenset()
                     if fails >= 5:
                         self.why, self.stopped = "stopped after five failures in a row; write the setting again to retry", True
                         break
@@ -814,8 +881,18 @@ class Shadow:
                 why = differ(json.loads(want), json.loads(a["part"]), kind) or kind + ": the text alone"
         self.n["%s %s" % (kind, verdict)] += 1
         self.made_ms[kind] += (a.get("ms") or [0, 0])[1]
-        if verdict in ("diff", "refused"):
+        whose, _, rest = why.partition(": ")
+        if kind == "page" and verdict == "refused" and whose in self.holds:
+            sid, why = whose, rest
+            self.unfit.add(sid)                             # its lane goes along as made until it is answered about again
+        if verdict == "same":
+            self.said.pop(kind, None)
+        elif verdict == "refused" and self.said.get(kind) == (sid, why):
+            self.reasons[generic(why)] += 1                 # one that lasts is counted, and written down once
+        elif verdict in ("diff", "refused"):
             self.log(sid, {kind: verdict}, why)
+            if verdict == "refused":
+                self.said[kind] = (sid, why)
 
     def take(self, sid, a, want=None):
         self.n["answered"] += 1
@@ -877,7 +954,7 @@ class Shadow:
     def report(self):
         n, all_s, worst = self.waited
         return {"on": self.on, "mode": self.mode, "serveMs": [round(all_s / n * 1e3, 1), round(worst * 1e3, 1)] if n else None, "why": self.why, "queued": self.q.qsize(), "parseMs": round(self.ms[0], 1), "deriveMs": round(self.ms[1], 1),
-                "laneMs": round(self.made_ms["lane"], 1), "rowsMs": round(self.made_ms["rows"], 1), "unitsMs": round(self.made_ms["units"], 1), "boardMs": round(self.made_ms["board"], 1), "timelineMs": round(self.made_ms["timeline"], 1), "rowMs": round(self.made_ms["row"], 1), "tree": self.trees.report(), "heldBytes": self.held, "counts": dict(self.n), "reasons": dict(self.reasons.most_common(12))}
+                "laneMs": round(self.made_ms["lane"], 1), "rowsMs": round(self.made_ms["rows"], 1), "unitsMs": round(self.made_ms["units"], 1), "boardMs": round(self.made_ms["board"], 1), "timelineMs": round(self.made_ms["timeline"], 1), "rowMs": round(self.made_ms["row"], 1), "pageMs": round(self.made_ms["page"], 1), "tree": self.trees.report(), "heldBytes": self.held, "counts": dict(self.n), "reasons": dict(self.reasons.most_common(12))}
 
 
 def differ(a, b, at):

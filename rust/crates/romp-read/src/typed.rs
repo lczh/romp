@@ -46,14 +46,16 @@ fn atom(a: &Atom) -> Result<t::Atom, String> {
         a.tool_labels = Some(romp_events::text::tool_labels(c)).filter(|t| !t.is_empty());
     }
     lean!(a, t::Atom);
+    a.order = Vec::new(); // nobody asks an atom for its keys' order here, nor a block
     if let Some(Some(m)) = &mut a.message {
         lean!(m, t::Message);
         if let Some(t::Content::Blocks(blocks)) = &mut m.content {
-            for b in blocks {
+            for b in blocks.iter_mut() {
                 if let t::Block::Obj(o) = b {
-                    lean!(o, t::BlockObj);
+                    (o.extra, o.order) = (Vec::new(), Vec::new());
                 }
             }
+            blocks.shrink_to_fit(); // read one by one, a list has room for four: most have one
         }
     }
     Ok(a)

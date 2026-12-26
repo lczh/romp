@@ -130,7 +130,7 @@ fn is_human(a: &Atom) -> bool {
 }
 
 fn command_truthy(a: &Atom) -> bool {
-    a.command.as_ref().is_some_and(py_truthy)
+    a.command.as_deref().is_some_and(py_truthy)
 }
 
 /// `s[:n]` in code points.
@@ -172,7 +172,7 @@ fn message_or_empty(a: &Atom) -> Option<&crate::tree::Message> {
 
 /// `str(a.get("text") or "")`: a string as is, any falsy value "" (the loader refuses a truthy non-string).
 fn text_field(a: &Atom) -> &str {
-    match &a.text {
+    match a.text.as_deref() {
         Some(serde_json::Value::String(s)) => s,
         _ => "",
     }

@@ -98,7 +98,46 @@ pub struct Facts {
     skills: Box<[Box<str>]>,
 }
 
+/// The facts of all, by `Id`. Of twenty records nineteen have none, nor has any name that is no record's.
+#[derive(Default)]
+pub struct AllFacts(Vec<Option<Box<Facts>>>);
+
+impl AllFacts {
+    pub fn set(&mut self, u: Id, f: Facts) {
+        self.0[u as usize] = (!f.blank()).then(|| Box::new(f));
+    }
+
+    /// Room for `n` names.
+    pub fn cover(&mut self, n: usize) {
+        cover(&mut self.0, n);
+    }
+}
+
+impl std::ops::Index<usize> for AllFacts {
+    type Output = Facts;
+
+    fn index(&self, i: usize) -> &Facts {
+        static NONE: std::sync::LazyLock<Facts> = std::sync::LazyLock::new(Facts::default);
+        self.0[i].as_deref().unwrap_or(&NONE)
+    }
+}
+
+/// `resize_with` to `n`, with an eighth of room beside and not as much again: these tables are as long as a transcript.
+pub fn cover<T: Default>(v: &mut Vec<T>, n: usize) {
+    if n > v.capacity() {
+        v.reserve_exact(n - v.len() + n / 8);
+    }
+    if n > v.len() {
+        v.resize_with(n, T::default);
+    }
+}
+
 impl Facts {
+    fn blank(&self) -> bool {
+        let Facts { said, stop, is_summary, summary, load, command, mail, prompt, link, skills } = self;
+        !(*stop || *is_summary || *mail) && said.is_none() && summary.is_none() && load.is_none() && command.is_none() && prompt.is_none() && link.is_none() && skills.is_empty()
+    }
+
     pub fn of(g: &Graph, u: Id, r: &Rec) -> Result<Facts, Refused> {
         let mut f = Facts::default();
         match g.kind(u) {
@@ -170,7 +209,7 @@ pub struct Emit<'a> {
     g: &'a Graph,
     ask: &'a Ask<'a>,
     /// By `Id`.
-    facts: &'a [Facts],
+    facts: &'a AllFacts,
     plant: Option<Plant>,
     pub st: Carry,
 }
@@ -239,7 +278,11 @@ pub fn kept_order(g: &Graph) -> (Vec<Id>, Vec<bool>) {
 pub fn atoms(g: &Graph, mut records: Vec<Rec>, ask: &Ask, plant: Option<Plant>) -> Result<(Vec<Value>, Carry), Refused> {
     let (order, kept) = kept_order(g);
     records.resize_with(g.names(), Vec::new);
-    let facts = (0..g.names() as Id).map(|u| Facts::of(g, u, &records[u as usize])).collect::<Result<Vec<_>, _>>()?;
+    let mut facts = AllFacts::default();
+    facts.cover(g.names());
+    for u in 0..g.names() as Id {
+        facts.set(u, Facts::of(g, u, &records[u as usize])?);
+    }
     let mut e = Emit::new(g, ask, &facts, plant);
     e.prepass(&order);
     let mut out = Vec::with_capacity(order.len());
@@ -270,7 +313,7 @@ pub fn splice_key(q: &Splice) -> Option<(i64, Th)> {
 }
 
 impl<'a> Emit<'a> {
-    pub fn new(g: &'a Graph, ask: &'a Ask<'a>, facts: &'a [Facts], plant: Option<Plant>) -> Emit<'a> {
+    pub fn new(g: &'a Graph, ask: &'a Ask<'a>, facts: &'a AllFacts, plant: Option<Plant>) -> Emit<'a> {
         Emit { g, ask, facts, plant, st: Carry::default() }
     }
 

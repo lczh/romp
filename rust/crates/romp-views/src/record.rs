@@ -175,6 +175,12 @@ impl ToJson for bool {
     }
 }
 
+impl<T: ToJson> ToJson for Box<T> {
+    fn to_json(&self) -> Out {
+        (**self).to_json()
+    }
+}
+
 impl<T: ToJson> ToJson for std::rc::Rc<T> {
     fn to_json(&self) -> Out {
         (**self).to_json()

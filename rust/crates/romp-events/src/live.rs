@@ -10,7 +10,7 @@
 //! It starts over when that is not enough to be sure: a file other than the leaf moved, the leaf was not merely appended to (the
 //! store's generation says so), a uuid was written twice, the file set or the session changed, or anything was refused.
 
-use crate::atoms::{Ask, Emit, Facts, Made, Th, kept_order, splice_key};
+use crate::atoms::{AllFacts, Ask, Emit, Facts, Made, Th, cover, kept_order, splice_key};
 use crate::author::Postal;
 use crate::graph::{Graph, Id, read_order, stem};
 use crate::rec::Rec;
@@ -65,7 +65,7 @@ pub struct Live {
     cut: Option<String>,
     pub(crate) g: Option<Graph>,
     /// By `Id`: the facts, the (file, record number) and the atom.
-    facts: Vec<Facts>,
+    facts: AllFacts,
     pub(crate) source: Vec<(u32, u32)>,
     made: Vec<Option<Made<Rc<Atom>>>>,
     /// By splice: its dedup key, and its atom under a postal version.
@@ -76,6 +76,8 @@ pub struct Live {
     landed: Vec<Rc<str>>,
     skill_loads: Option<Value>,
     postal: u64,
+    /// The atoms of the transcript and the size of their records, all together.
+    size: (usize, usize),
     /// What `kept` gave last.
     last: Option<Rc<Tree>>,
     pub stats: Stats,
@@ -128,6 +130,11 @@ impl Live {
     /// One that keeps of its messages only what is read here.
     pub fn slim() -> Live {
         Live { lean: true, ..Live::default() }
+    }
+
+    /// How many atoms it keeps, and the size of their records.
+    pub fn size(&self) -> (usize, usize) {
+        self.size
     }
 
     /// The transcript this is of, once it has read one.
@@ -247,11 +254,11 @@ impl Live {
             }
             g.take(store, f, from, *leaf, &mut |g, u, r, (line, known)| {
                 again |= known;
-                facts.resize_with(g.names(), Facts::default);
-                source.resize(g.names(), (0, 0));
-                made.resize_with(g.names(), || None);
+                facts.cover(g.names());
+                cover(source, g.names());
+                cover(made, g.names());
                 match Facts::of(g, u, &r) {
-                    Ok(x) => facts[u as usize] = x,
+                    Ok(x) => facts.set(u, x),
                     Err(e) => bad = Some(e),
                 }
                 source[u as usize] = (k as u32, line as u32);
@@ -264,9 +271,9 @@ impl Live {
                 }
             })?;
         }
-        facts.resize_with(g.names(), Facts::default);
-        made.resize_with(g.names(), || None);
-        source.resize(g.names(), (0, 0));
+        facts.cover(g.names());
+        cover(made, g.names());
+        cover(source, g.names());
         match bad {
             Some(e) => Err(e),
             None => Ok(cold || !again || self.plant == Some(Plant::IgnoreRepeat)),
@@ -336,6 +343,7 @@ impl Live {
             self.atoms.extend(slot.as_ref().and_then(|m| m.atom.clone()));
         }
         self.atoms.extend(spliced);
+        self.size = (self.atoms.len(), self.atoms.iter().map(|a| a.rec.bytes()).sum());
         self.skill_loads = Some(e.st.skill_loads(g));
         self.landed = g.landed_text().map(|u| g.name_rc(u)).collect();
         self.landed.sort_unstable();

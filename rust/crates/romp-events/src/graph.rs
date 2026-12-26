@@ -5,6 +5,7 @@
 //! - `by_uuid`'s order is `order`: a repeated uuid keeps its first place and takes the last record, as a dict does.
 //! - A record is read once at ingest for the facts the walks ask of it, and dropped.
 
+use crate::atoms::cover;
 use crate::pytime::parse_z;
 use crate::rec::{Blocks, Rec, get, is, str_or_none, truthy};
 use crate::{Refused, text};
@@ -296,8 +297,8 @@ impl Graph {
     fn id(&mut self, s: &str) -> Id {
         let i = self.names.id(s);
         if self.nodes.len() < self.names.of.len() {
-            self.nodes.resize_with(self.names.of.len(), || None);
-            self.parent.resize(self.names.of.len(), None);
+            cover(&mut self.nodes, self.names.of.len());
+            cover(&mut self.parent, self.names.of.len());
         }
         i
     }

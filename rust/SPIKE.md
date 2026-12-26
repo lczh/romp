@@ -4548,6 +4548,18 @@ A review ran another 1,568 boards through the real `build_feed`, odd shapes incl
 
 **What did not help.** Asking the allocator for its free memory (`malloc_zone_pressure_relief`): on macOS 27 the call returns at once and changes nothing. And `heap` and `vmmap` counted 604 MB in use on the live process, which held 455: blocks of memory already given back are counted. The footprint is the number to go by.
 
+**Corrected the same evening.** On the live kernel it stood at 545 MB, not near 290. The copy measured above had left out the three Codex sessions, whose 180 MB of transcripts are many short messages; and the estimate that keeps the process under its 400 MB (`RECORD`, 1,800 bytes a record, taken from the same copy) let it hold 489. Measured since over the very files the live process has open, 11 transcripts of 576 MB, 190,000 records (what it holds with all of them read):
+
+| | in use | footprint |
+|---|---|---|
+| as shipped (#45) | 489 MB | 494 MB |
+| the converted atoms made smaller | 347 MB | 355 MB |
+| the parser's tables too | 312 MB | 328 MB |
+
+The converted atom was 1,032 bytes before any text: seven fields few have, each a 72-byte `serde_json::Value`, are boxed; a message's list of blocks had room for four and holds one; ids nobody asks for are no longer typed. The parser's tables have a slot for every name in a transcript, each tool call's among them: the facts of a record, blank for nineteen of twenty, are boxed, and a table grows by an eighth and not to twice its length. 33 answers over the 11 files (units, lanes, whole trees, 17 MB) are the same as before, and so were 7,752 over 286 transcripts in the review.
+
+One number a record does not bound it: the review filled the process with Codex transcripts and got 720 MB where it counted 390. What a session is held for is counted now, by its atoms and the size of their records (`Live::size`): within 13 percent for each of the eleven alone, 301 MB for the 294 they take together.
+
 ## M2.17: what crosses to a browser (2026-12-26)
 
 **The question.** The feed's and the timeline's frames are made in Rust (M2.14, M2.15). A browser is not sent the frame: it is sent it once, and then only the entries that changed, against what it holds. Can that be made there too?
@@ -4567,4 +4579,16 @@ A review ran another 1,568 boards through the real `build_feed`, odd shapes incl
 **Checks.** 77 of 77 rows of a replayed night the same, 0.6 ms to hand over and 2 ms there. Random sessions with messages not yet on disk, about 5,000 rows, in all nine states: the same. Of 28 mistakes planted in the Python 20 were found at first; all but one are, with work handed on, a command on a blocked card and a compaction just over drawn on purpose and one case by hand; that one changes no answer.
 
 **The review** found the rows' logic exact (7,600 random rows, dead lanes among them) and the comparing poor: at the pace it ships with, the first lane was asked about each time, and a dead one there ended it; the tests ran at another pace. The living sessions take turns now. A store that is refused refuses the row, where it had passed for a store with no cards. A click or a compaction that comes while the row is made is `raced`. And one fault was the feed's too, in the parts that are served: a command whose launch has left the transcript, as after a /clear, stays on its card in Python, which remembers where it last saw it (`_task_seg_cache`), and was waited for in Rust. That memory goes along with the question now.
+
+## M2.19: the timeline's page (2026-12-26)
+
+**The question.** The bars (M2.7), the frame (M2.15) and the rows (M2.18) were each made from what Python had just made of the rest. A page server is sent none of that. Can `romp-read` make the page from what only the kernel knows?
+
+**How.** `rust/crates/romp-read/src/page.rs`. The kernel says of each living session which parse it stands on, the messages not yet on disk, the live row, the clicks and the names of peers; of an ended one, whose parse it lets go, the lane as it keeps it. The page asks the reader's own questions, lane, row and frame, one after the other.
+
+**What it showed.** A replayed night: 21 of 21 pages of 1.15 MB the kernel's to the byte, 12 ms to note the eleven sessions there and 36 ms to make the page anew here (Python, which keeps what has not changed, takes 9). Random sessions with ended ones among them, letters in their transcripts and both logs growing: 100 pages a run, all the same; six mistakes planted in what joins the parts, all found.
+
+**The review** put it to copies of eleven real transcripts: every page the kernel's. What it found was about when a page is compared: one living session with no message yet stopped all of them, a page took the rows' turns from the later sessions, on a board past the reader's 400 MB each page read sessions again and put out ones in use, and mail, a comment or a /clear that came during the build was a difference. A lane that cannot be asked about goes along as made now; the reader says which sessions it holds and reads none for a page; what moved meanwhile is `raced`.
+
+**What is left before a page is sent.** What has not changed has to be kept here too, so that a page costs what changed. The hand-over has to say only what moved. And the connection.
 
