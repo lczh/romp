@@ -25,6 +25,8 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 from romp_load import load_source
+os.environ["XDG_STATE_HOME"] = tempfile.mkdtemp()   # before any load: the judge resolves its state root at import time
+os.environ.pop("ROMP_STATE_DIR", None)
 HERE = os.path.dirname(os.path.realpath(__file__))
 sys.path.insert(0, HERE)
 from test_tail_first_equivalence import NOW, T0, A, Script, U, em, jd   # noqa: E402  the generator and its kernel's own judge
