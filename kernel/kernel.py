@@ -14758,6 +14758,10 @@ def _ckpt_just_take():
     return taken
 
 
+DOC_MEMO_BOOT_S = 900                             # the assembly documents a boot decodes stay memoized this long (em.asm_doc_memo_close)
+_DOC_MEMO_BOOT = [False, time.monotonic()]        # whether that was done, and when this process loaded
+
+
 def _begin_checkpoint_cycle():
     """The checkpoint cycle's START, a job of the document writer's cycle after the handed settle writes (_document_write_phase,
     the review of PR 155; the jobs thread's write phase on 2026-10-08, the pusher cycle's start until then, T362 round one,
@@ -14771,6 +14775,9 @@ def _begin_checkpoint_cycle():
     em.checkpoint_cycle_begin(CKPT_CONVERGE_BYTES if CKPT_CONVERGE_MS > 0 else 0)
     em.checkpoint_pay_owed_drops()
     em.documents_pay_handoffs()
+    if not _DOC_MEMO_BOOT[0] and time.monotonic() - _DOC_MEMO_BOOT[1] > DOC_MEMO_BOOT_S:
+        _DOC_MEMO_BOOT[0] = True
+        em.asm_doc_memo_close()               # the restores of a boot are over: the decoded documents go
 
 
 def _converge_checkpoints(now):
@@ -38233,8 +38240,11 @@ def _seg_of_tool_uses(ps, store, tool_ids, turns=None):
     for turn in reversed(ps.get("turns") or []):
         if not want:
             break
+        ids = getattr(turn.get("atoms"), "tool_ids", None)      # a pre-cut turn's ids, kept on its list after the first ask: one
+        if ids is not None and want.isdisjoint(ids()):          # with none of them is not read (a launch no turn holds, on a
+            continue                                            # branch rewound, had every old turn read again at every update)
         for seg in _segs_seam(turn, store):
-            for a in seg["atoms"]:
+            for a in em.passing(seg["atoms"]):
                 if a.get("type") != "assistant":
                     continue
                 for tid, _name in em.atom_tool_uses(a):   # the ids from the body, or a lazy atom's marker scalars: no hydration
@@ -61610,7 +61620,7 @@ def _seg_anchors(atoms):
     Scalars only (em.atom_has_text, em.atom_is_settle, em.atom_is_bare_end: a lazy atom's marker holds its
     text flag, text hash, stop reason and model stamp), so no body is hydrated (T358)."""
     work = reply = settle = None
-    for a in atoms:
+    for a in em.passing(atoms):
         if a.get("type") != "assistant" or a.get("isApiError"):
             continue
         if work is None and not em.atom_is_bare_end(a):
@@ -62265,7 +62275,10 @@ def _seg_prompt(seg):
         a = next((x for x in atoms if x.get("type") == "user"), None)
     if a is None:
         return ""
-    em.hydrate([a])                          # the trigger's body alone, before the assembly cut: read on demand (T323 stage 4a)
+    try:
+        em.hydrate([a])                      # the trigger's body alone, before the assembly cut: read on demand (T323 stage 4a)
+    except FileNotFoundError:                # an older file of the lineage deleted while the kernel runs, its parse still served: this
+        return ""                            # prompt is gone, not every lane's bars
     blocks = (a.get("message") or {}).get("content", [])
     if isinstance(blocks, list):
         return " ".join(b.get("text", "") for b in blocks
@@ -63210,7 +63223,7 @@ def _lane_segments(sid, session, goals, caps, live, bft, full_prompts=None, head
             snap = (list(bars), dict(seg_ends), dict(full_prompts), last_t, nsegs, complained, list(compactions))   # the closed turns' part, before the tail
         # this turn's compaction markers, held with the prefix (2026-09-16, the comment above _lane_prefix_memo); copied
         # boundaries stay on the parent's lane
-        compactions.extend({"t": a["t"]} for a in turn["atoms"]
+        compactions.extend({"t": a["t"]} for a in em.passing(turn["atoms"])
                            if a.get("type") == "system" and a.get("subtype") == "compact_boundary" and a.get("t")
                            and not (bft and a["t"] <= bft))
         if turn.get("echoTurn"):
@@ -63238,7 +63251,7 @@ def _lane_segments(sid, session, goals, caps, live, bft, full_prompts=None, head
             # asleep gaps between pieces read as idle (and collapse under 'collapse gaps'). The segment's
             # atom times go in too: an awake stretch with NO activity in it is a dark-wake sliver, not
             # work, and drawing it redrew this segment's summary all night long (the user 2026-07-23).
-            acts = [a.get("t") for a in seg["atoms"]]
+            acts = [a.get("t") for a in em.passing(seg["atoms"])]
             # A bar stretched by an IDLE atom ends at the segment's last recorded EVENT instead (T324, the user
             # 2026-09-10): a finished turn's end is its trailing idle atom's end (synthesize_idle), the NEXT state
             # record, or, for the tail turn, the PARSE CLOCK, and the parse is cached until the transcript moves, so

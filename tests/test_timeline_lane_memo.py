@@ -1790,8 +1790,8 @@ class _RowIndex:
 
 
 class _CountingAtoms(km.em.LazyAtoms):
-    """LazyAtoms that counts every slot read, per list (n) and in all (reads): _at is the one road for indexing, slicing,
-    iteration and membership, and on a restored lane each such read is a lock round trip or a row decode."""
+    """LazyAtoms that counts every slot read, per list (n) and in all (reads): _at is the road for indexing, slicing,
+    iteration and membership, _peek em.passing's, and on a restored lane each such read is a lock round trip or a row decode."""
     reads = 0
 
     def __init__(self, index, rows):
@@ -1802,6 +1802,11 @@ class _CountingAtoms(km.em.LazyAtoms):
         self.n += 1
         type(self).reads += 1
         return super()._at(i)
+
+    def _peek(self, i):                      # the road of a reader that keeps nothing (em.passing), a read all the same
+        self.n += 1
+        type(self).reads += 1
+        return super()._peek(i)
 
 
 def _tool_use(t, uuid, parent, tid):
