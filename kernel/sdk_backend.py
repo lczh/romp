@@ -2039,6 +2039,7 @@ def append_awaiting(state_dir: Path, sid: str, awaiting: bool, why: str = "") ->
 # apart for the 5h window. The windows themselves are 5 hours and 7 days wide, so a genuine roll moves the
 # stamp by hours at minimum: an hour of slack cannot swallow one, and it absorbs any skew between sources.
 WINDOW_SLACK = 3600
+USAGE_SAVED_MAX_AGE_S = 3600    # Claude Code answers get_usage from a body another CLI saved for up to this long (2.1.354)
 
 
 def _same_window(a, b) -> bool:
@@ -7186,7 +7187,7 @@ class SdkSession:
         self._ctx_refresh_again = False          # a refresh asked for WHILE one was in flight → run once more
         self._usage_refreshing = False           # one get_usage control request in flight at a time
         self._usage_heard_at = 0.0               # when this CLI last heard from the API: how old its remembered usage is
-        self._usage_miss_at = 0.0                # when its last usage answer was no use (refresh_usage asks it last)
+        self._usage_miss_at = 0.0                # when it last had no answer from the usage endpoint (refresh_usage asks it last)
         self.retrying = False                        # an api_retry storm (API rate-limit/overload) is stalling the turn → 'retrying', not 'working'
         self.retry_count = 0                          # api_retry backoff attempts in the CURRENT storm; → the live 'attempt N' + the 'Recovered after N retries' note, reset each turn
         self.retry_info = None                        # the CURRENT storm's latest api_retry detail (attempt/max, error status+message, next-attempt epoch) → the chat retrying element's extra context (the user 2026-07-10); lives and dies with `retrying`
@@ -11200,9 +11201,9 @@ class SdkSession:
             self.backend._log("usage refresh (%s) failed: %s: %s" % (self.name, type(e).__name__, e))
         finally:
             self._usage_refreshing = False
-        used = isinstance(r, dict) and self.backend._record_usage_snapshot(
-            r, heard_at=getattr(self, "_usage_heard_at", 0.0)) is not False
-        self._usage_miss_at = 0.0 if used else time.time()
+        served = isinstance(r, dict) and self.backend._record_usage_snapshot(
+            r, heard_at=getattr(self, "_usage_heard_at", 0.0))
+        self._usage_miss_at = 0.0 if served else time.time()
 
     def refresh_usage(self):
         """Thread-safe trigger for _do_refresh_usage (the kernel's /usage click path). Returns whether the
@@ -13273,6 +13274,8 @@ class SdkSession:
             # zero-cost result (a /clear's own), a turn-less result the move settle consumes, or a handler failure
             # left its tag at the head and every later result read the PREVIOUS record's tag for the transport's life
             self._result_tag = self._spend_result_tag()
+            if (self._result_tag or {}).get("replay"):
+                self._usage_heard_at = 0.0       # a host's replay: the replies before it are from an earlier moment, not now
         if getattr(self, "_untaken", None) is not None \
                 and self._untaken_taken(msg, AssistantMessage, ResultMessage, SystemMessage):
             # the CLI took the last fed text (_untaken_taken, the turn-boundary road): the next queued text can go
@@ -16077,6 +16080,7 @@ class SdkBackend:
         # for __new__-built test doubles.
         self._live_lock = threading.RLock()
         self._rl_lock = threading.Lock()          # serializes usage.json read-merge-write (_record_rate_limit)
+        self._usage_at = None                     # when each usage window was last heard of (_usage_known_at)
         self._drain_hold_until = 0.0              # deploy-drain lease (T121): RUNTIME-ONLY — a fresh boot starts clear by construction
         self._quiesce_until = 0.0                 # `romp down` going-down hold (quiesce): runtime-only for the same reason
         self._drain_hold_since = 0.0
@@ -18914,8 +18918,8 @@ class SdkBackend:
         with self._lock:
             sessions = list(self.sessions.values())
         connected = [s for s in sessions if s.client and s.loop and not s.ended]
-        # a session whose last answer was no use (a timeout, or numbers it remembered from before the reading on file)
-        # goes behind the others: the first session was asked every time, whatever it had answered
+        # a session whose last answer did not come from the usage endpoint (a timeout, or numbers from before) goes behind
+        # the others, the one that missed longest ago first: the first session was asked every time, whatever it answered
         live = sorted((s for s in connected if not s.api_key_auth), key=lambda s: getattr(s, "_usage_miss_at", 0.0))
         if not live:
             # Every live session bills an API key (distinct from "no live sessions at all", which the
@@ -19253,19 +19257,26 @@ class SdkBackend:
         holds (the browser dates the reset as Claude Code's own /usage screen does, the first of the next month): an
         unchanged answer leaves the reading in the month it was taken, and a new month's needs its own stamp.
 
-        AN ANSWER FROM THE CLI'S OWN MEMORY (the user 2026-12-25, whose weekly bar read 57% after a reset, against a
-        real 24%). When the CLI cannot reach the usage endpoint it answers with the windows its last API reply named:
-        five_hour, seven_day and model_scoped alone, none of the server body's other fields. Such an answer is as old as
-        that reply. One session, idle since before the reset, repeated its old number for hours, and each time it
-        replaced the reading a working session had just brought. `heard_at` is when the asked session last heard from
-        the API: numbers from memory older than the reading on file are dropped, newer ones are recorded as of that
-        moment. The numbers themselves cannot tell which is right: a reset granted inside a window keeps its reset time,
-        so the true reading may be the lower one. Returns False when the answer was no use, so the next refresh asks
-        another session first."""
+        AN ANSWER THAT IS NOT THE ENDPOINT'S (the user 2026-12-25, whose weekly bar read 57% after a reset, against a
+        real 24%). When the CLI cannot reach the usage endpoint it answers all the same, without limits[]: with the
+        windows its last API reply named (five_hour, seven_day and model_scoped alone), or, in a process that has had no
+        reply yet, with the last body any CLI on this machine saved, up to an hour old (the documented fields). A session
+        idle since before the reset repeated its old number for hours, and each time it replaced the reading a working
+        session had just brought. So each window is recorded only when the answer is newer than what is known of that
+        window (_usage_at): numbers from memory are as old as `heard_at`, when the asked session last heard from the API,
+        and a saved body counts as an hour old. The numbers themselves cannot tell which is right: a reset granted inside
+        a window keeps its reset time, so the true reading may be the lower one.
+
+        Returns True when the endpoint itself answered; refresh_usage asks the sessions that got no such answer last,
+        also when their numbers were recorded or already on file: another session may reach it."""
         rl = r.get("rate_limits") if isinstance(r, dict) else None
         if not isinstance(rl, dict):
             return False
-        from_memory = heard_at is not None and "limits" not in rl and "extra_usage" not in rl
+        served = "limits" in rl
+        # how old the numbers are: None = the endpoint's, now (and any caller that does not say who answered)
+        asof = (None if served or heard_at is None
+                else heard_at if set(rl) <= {"five_hour", "seven_day", "model_scoped"}
+                else time.time() - USAGE_SAVED_MAX_AGE_S)
         lims = rl.get("limits") if isinstance(rl.get("limits"), list) else []
 
         def _epoch(v):
@@ -19302,7 +19313,7 @@ class SdkBackend:
         none = (not out and not lims and "five_hour" in rl and "seven_day" in rl
                 and rl["five_hour"] is None and rl["seven_day"] is None)
         if not out and not none:
-            return False
+            return served
         eu = rl.get("extra_usage") if none else None
         monthly = ({k: eu.get(k) for k in ("is_enabled", "monthly_limit", "used_credits", "utilization", "currency")}
                    if isinstance(eu, dict) else None)
@@ -19315,10 +19326,16 @@ class SdkBackend:
                 cur = {}
             now = int(time.time())
             ct = cur.get("t") if isinstance(cur.get("t"), (int, float)) else 0
-            if from_memory:
-                if heard_at < ct:
-                    return False
-                now = int(heard_at) or now
+            known = self._usage_known_at(ct)
+            if none:
+                asof = None
+            elif asof is not None:
+                out = {k: v for k, v in out.items() if asof >= known[k]}
+                if not out:
+                    return served                     # nothing here is newer than the reading on file
+                now = max(int(asof), int(ct)) or now  # the reading's own moment
+            for k in out:
+                known[k] = time.time() if asof is None else asof
             data = {"t": now,
                     "acct": acct_digest(),   # whose reading this is — the kernel drops the bars the moment that login is gone
                     "five_hour": None if none else out.get("five_hour", cur.get("five_hour")),
@@ -19331,17 +19348,26 @@ class SdkBackend:
             same_month = time.strftime("%Y-%m", time.localtime(ct)) == time.strftime("%Y-%m", time.localtime(now))
             if all(data.get(k) == cur.get(k) for k in ("five_hour", "seven_day", "fable", "noWindows", "monthly")) \
                     and (not none or (data["acct"] == cur.get("acct") and (not monthly or same_month))):
-                return                                # no change → keep t honest
+                return served                         # no change → keep t honest
             try:
                 tmp = self.state_dir / "usage.json.tmp"
                 tmp.write_text(json.dumps(data))
                 os.replace(tmp, self.state_dir / "usage.json")
             except Exception:
                 self._log("usage.json write failed: %s" % traceback.format_exc())   # never silent
-                return
+                return served
             if not none:                              # the history graphs readings; an account without windows has none
                 self._record_usage_history(data)
         self._poke()
+        return served
+
+    def _usage_known_at(self, t):
+        """When each usage window was last heard of: {window: epoch seconds}, kept for this kernel's life and started from
+        the file's own time `t`. Per window, because one answer may name the week alone and must not make another
+        session's Fable number look old. Caller holds _rl_lock."""
+        if self._usage_at is None:
+            self._usage_at = dict.fromkeys(("five_hour", "seven_day", "fable"), t)
+        return self._usage_at
 
     def _record_usage_history(self, data, now=None) -> None:
         """Append the reading to usage-history.json — the per-window utilization ledger (the user
@@ -19456,6 +19482,11 @@ class SdkBackend:
                 new = {"pct": pct, "resets_at": ra}
             else:
                 return                                # no file seg, no pct, no window id → nothing to say
+            ct = cur.get("t")
+            known = self._usage_known_at(ct if isinstance(ct, (int, float)) else 0)
+            if seg is None or new.get("resets_at") != seg.get("resets_at") or (pct is not None and new["pct"] == pct):
+                known[key] = time.time() - 1          # its number, or a window it opened: news of this moment (the second:
+                #                                       the same reply dates the session's own memory just before)
             if status == "allowed" and (new.get("pct") or 0) >= 100:
                 new["pct"] = 99                       # the CLI says allowed → we are provably NOT limited
             if new == seg:

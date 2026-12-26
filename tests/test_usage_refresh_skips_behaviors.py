@@ -19,6 +19,7 @@ about half a minute per notification before reaching the user's next message, wh
 
 Every string here is invented."""
 import asyncio
+import collections
 import json
 import os
 import sys
@@ -89,6 +90,9 @@ class UsageRefreshAsksOnlyForRateLimits(unittest.TestCase):
                          "the snapshot came from rate_limits alone: %r" % usage)
 
 
+AT = 1_804_474_800        # the week's reset, the same moment as the answers' "2027-03-08T03:00:00"
+
+
 def _remembered(week, fable=None):
     """The answer of a CLI that could not reach the usage endpoint: the windows its last API reply named, nothing else."""
     rl = {"seven_day": {"utilization": week, "resets_at": "2027-03-08T03:00:00.000Z"}}
@@ -107,7 +111,15 @@ def _served(week, fable=0):
                     "scope": {"model": {"display_name": "Fable"}}}]}, "behaviors": None}
 
 
-class NumbersFromMemory(unittest.TestCase):
+def _saved(week):
+    """The answer of a CLI that cannot reach the endpoint and has had no API reply yet: a body some CLI on this machine
+    saved up to an hour ago, its limits[] taken out."""
+    rl = dict(_served(week)["rate_limits"], seven_day_opus=None, extra_usage={"is_enabled": False})
+    del rl["limits"]
+    return {"rate_limits": rl, "behaviors": None}
+
+
+class NumbersFromBefore(unittest.TestCase):
     """The weekly bar after a reset (the user 2026-12-25): it read 57% against a real 24%. A CLI that cannot reach the
     usage endpoint answers with the numbers of its last API reply, and a session idle since before the reset gave its old
     number again and again. A remembered answer is as old as the reply it came with, and counts as that old."""
@@ -130,11 +142,14 @@ class NumbersFromMemory(unittest.TestCase):
     def _reply(self, s, model="claude-opus-4-8"):
         s._on_message(_Reply(model), _Reply, _Never, _Never)
 
+    def _file(self):
+        return json.loads((Path(self.d) / "usage.json").read_text())
+
     def _answer(self, s, answer, after=60):
         self.clock += after
         s.client = _Client(_Query(answer))
         asyncio.run(s._do_refresh_usage())
-        u = json.loads((Path(self.d) / "usage.json").read_text())
+        u = self._file()
         return (u.get("seven_day") or {}).get("pct"), (u.get("fable") or {}).get("pct")
 
     def test_an_idle_session_does_not_bring_back_the_number_from_before_a_reset(self):
@@ -158,7 +173,9 @@ class NumbersFromMemory(unittest.TestCase):
         self._reply(self.idle)
         self.clock += 600
         self._reply(self.busy)
-        self.assertEqual(self._answer(self.busy, _remembered(20)), (20, None))
+        heard = int(self.clock)
+        self.assertEqual(self._answer(self.busy, _remembered(20), after=300), (20, None))
+        self.assertEqual(self._file()["t"], heard, "the reading is dated by its reply, not by the question")
         self.assertEqual(self._answer(self.idle, _remembered(12)), (20, None), "its reply came ten minutes earlier")
         self._reply(self.idle)
         self.assertEqual(self._answer(self.idle, _remembered(21)), (21, None), "it has heard from the API since")
@@ -173,25 +190,113 @@ class NumbersFromMemory(unittest.TestCase):
             rate_limit_type="seven_day", status="allowed", utilization=None, resets_at=None)), _Never, _Never, _Never)
         self.assertEqual(self.busy._usage_heard_at, self.clock)
 
-    def test_a_session_whose_answer_was_no_use_is_asked_last(self):
-        asked = []
-        for s in (self.idle, self.busy):
-            s.client, s.loop, s.ended = object(), object(), False
-            s.refresh_usage = lambda s=s: asked.append(s.name) or True
-        self.be.sessions = {"idle": self.idle, "busy": self.busy}
-        self.be.refresh_usage()
+    def test_numbers_of_an_unknown_age_are_better_than_none(self):
+        self.assertEqual(self._answer(self.idle, _remembered(20)), (20, None))
+        self.assertEqual(self._file()["t"], int(self.clock), "nothing says when it was heard: the page dates it by now")
+        self.assertEqual(self._answer(self.busy, _served(2)), (2, 0))
+
+    def test_each_window_is_dated_by_itself(self):
+        self._answer(self.busy, _served(20, 40))
+        self._reply(self.idle)                                 # a Fable reply: its headers put Fable at the limit
+        self.clock += 2
+        self._reply(self.busy)
+        self.assertEqual(self._answer(self.busy, _remembered(21), after=1), (21, 40))
+        self.assertEqual(self._answer(self.idle, _remembered(20, 100), after=1), (21, 100),
+                         "its Fable number is news although its weekly one is not")
+
+    def test_a_saved_body_counts_as_an_hour_old(self):
         self._answer(self.busy, _served(2))
-        self._answer(self.idle, _remembered(57))
-        self.be.refresh_usage()
-        self._answer(self.busy, {"rate_limits": None})
-        self.be.refresh_usage()
-        self._answer(self.idle, _served(3))
-        self.be.refresh_usage()
-        self.assertEqual(asked, ["idle", "busy", "idle", "idle"], "both missed: the one that missed longer ago first")
+        self.assertEqual(self._answer(self.idle, _saved(57)), (2, 0), "it may be from before the reset")
+        self.assertEqual(self._answer(self.idle, _saved(8), after=3700), (8, 0), "no older than the reading on file")
+
+    def _turn(self, s, replay):
+        """A turn as the session's host hands it over: the reply, then the result record with its journal tag."""
+        async def noop():
+            pass
+
+        async def go():
+            self._reply(s)
+            s._host = types.SimpleNamespace(hello=None, journal_dir=None,
+                                            result_tags=collections.deque([{"offset": 7, "replay": replay}]))
+            s._do_refresh_context = s._do_refresh_usage = noop
+            s._on_message(_Result(), _Reply, _Result, _Never)
+            await asyncio.sleep(0)
+        asyncio.run(go())
+        del s._do_refresh_usage, s._do_refresh_context
+
+    def test_a_reply_handed_over_again_after_a_restart_is_not_news(self):
+        # a restarted kernel gets the last records again: an idle session's reply from before the reset arrives now
+        self._answer(self.busy, _served(2))
+        self.clock += 60
+        self._turn(self.idle, replay=True)
+        self.assertEqual(self._answer(self.idle, _remembered(57)), (2, 0))
+        self._turn(self.idle, replay=False)
+        self.assertEqual(self._answer(self.idle, _remembered(3)), (3, 0), "a live turn's reply is")
+
+    def _polls(self, answers, n):
+        """refresh_usage n times, a minute apart, each session answering what `answers` holds for it; who was asked."""
+        asked = []
+        for name, s in (("idle", self.idle), ("busy", self.busy)):
+            s.client, s.loop, s.ended = object(), object(), False
+            s.refresh_usage = lambda s=s, name=name: asked.append(name) or self._answer(s, answers[name]) or True
+        self.be.sessions = {"idle": self.idle, "busy": self.busy}
+        for _ in range(n):
+            self.be.refresh_usage()
+        return asked
+
+    def test_a_session_that_only_repeats_its_own_number_makes_way_for_the_others(self):
+        # its number is the one on file, so the answer changes nothing and is not older either: at 100% every retry and
+        # judge waits for a better one, and only another session can bring it
+        self._reply(self.idle)
+        self._answer(self.idle, _remembered(100))
+        self.idle._usage_miss_at = 0.0
+        self.assertEqual(self._polls({"idle": _remembered(100), "busy": _served(0)}, 3), ["idle", "busy", "busy"])
+        self.assertEqual(self._file()["seven_day"]["pct"], 0)
+
+    def test_a_number_from_memory_is_recorded_and_the_next_question_still_goes_to_another_session(self):
+        self._reply(self.idle)
+        self.assertEqual(self._polls({"idle": _remembered(20), "busy": _served(21)}, 2), ["idle", "busy"])
+        self.assertEqual(self._file()["seven_day"]["pct"], 21)
+
+    def _event(self, s, utilization):
+        s._on_message(types.SimpleNamespace(rate_limit_info=types.SimpleNamespace(
+            rate_limit_type="seven_day", status="allowed_warning", utilization=utilization, resets_at=AT)),
+            _Never, _Never, _Never)
+
+    def test_a_number_an_event_brings_is_news_too(self):
+        self._answer(self.busy, _served(80))
+        self._reply(self.idle)
+        self.clock += 60
+        self._event(self.busy, 0.9)
+        self.assertEqual(self._answer(self.idle, _remembered(81)), (90, 0), "its reply came before the event")
+        self.assertEqual(self._answer(self.busy, _remembered(91)), (91, 0), "the reply the event came with is its own")
+        self._reply(self.idle)
+        self.clock += 60
+        self._event(self.busy, None)
+        self.assertEqual(self._answer(self.idle, _remembered(92)), (92, 0), "an event without a number says nothing")
+
+    def test_who_missed_longest_ago_is_asked_first_and_an_answer_clears_it(self):
+        self._answer(self.busy, _served(2))
+        none = {"rate_limits": None}
+        self.assertEqual(self._polls({"idle": none, "busy": none}, 4), ["idle", "busy", "idle", "busy"])
+        self.assertEqual(self._polls({"idle": _served(3), "busy": none}, 3), ["idle"] * 3)
+        self.assertEqual((self.idle._usage_miss_at, self.busy._usage_miss_at > 0), (0.0, True))
+
+    def test_a_request_that_times_out_is_a_miss(self):
+        class Slow:
+            async def _send_control_request(self, req):
+                raise TimeoutError("Control request timeout: get_usage")
+        self.idle.client = _Client(Slow())
+        asyncio.run(self.idle._do_refresh_usage())
+        self.assertGreater(self.idle._usage_miss_at, 0)
 
 
 class _Never:
     pass
+
+
+class _Result:
+    subtype, total_cost_usd, model_usage, usage = "success", 0.0, {}, {}
 
 
 class _Reply:
