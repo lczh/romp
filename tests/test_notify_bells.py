@@ -348,7 +348,7 @@ class NotifyWiring(unittest.TestCase):
 
     def test_every_ask_carries_its_card_arming(self):
         self.assertIn('_a["notify"] = True if _notify_card_effective(_ncards, _a["itemId"], '
-                      'str(_a.get("sid") or "")) else None', self.src)
+                      'str(_a.get("sid") or ""), _bells[1]) else None', self.src)
 
     def test_the_ws_handler_persists_the_card_toggle(self):
         self.assertIn('msg.get("type") == "cardNotify"', self.src)

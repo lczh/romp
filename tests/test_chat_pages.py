@@ -303,9 +303,10 @@ class PagesEqualTheWhole(Harness):
         pre = [i for i, t in enumerate(turns) if t["atoms"] and any(a.get("lazy") is not None for a in t["atoms"])]
         self.assertGreater(len(pre), 8, "turns whose bodies are on disk")
         lo, hi = pre[0], pre[7] + 1
-        kept = dict(em._HYDRATED)
+        kept, stood = dict(em._HYDRATED), em.asm_index_stats()["resident"]
         first = km.build_session(SID, NOW, {}, page=(lo, hi))
         self.assertEqual(dict(em._HYDRATED), kept, "nothing was put in the memo")
+        self.assertEqual(em.asm_index_stats()["resident"], stood, "nor any atom in the tree")
         self.assertTrue(all(a.get("lazy") is not None for i in pre[:8] for a in turns[i]["atoms"] if a.get("type") in ("user", "assistant")),
                         "and the tree's atoms are as they were")
         n = em.asm_checkpoint_stats()["hydratedAtoms"]
@@ -639,12 +640,14 @@ class ZeroMaterialization(Harness):
         self.assertTrue(all(isinstance(tree["turns"][i], em.PreTurn) for i in range(m["floor"])), "the pre-cut turns are the index's")
         st = em.asm_index_stats()
         self.assertEqual(st["materialized"], 0, "the first open built no pre-cut atom: %s" % st["materializedBy"])
+        rows = st["rowDecodes"]
         page = km._chat_history_page(SID, 16, 32, NOW)
         self.assertTrue(page)
         st = em.asm_index_stats()
         built = sum(len(tree["turns"][i]["uuids"]) for i in range(16, 32 + km._PAGE_FILL_TURNS))
+        self.assertGreaterEqual(st["rowDecodes"] - rows, sum(len(tree["turns"][i]["uuids"]) for i in range(16, 32)))
         self.assertLessEqual(st["materialized"], built, "a page builds its turns and its fill turns, no more: %s" % st["materializedBy"])
-        self.assertGreater(st["materialized"], 0)
+        self.assertEqual(st["resident"], 0, "and keeps none of them (2026-12-26): %s" % st["materializedBy"])
         r = km._chat_history_reply(SID, {"type": "loadOlder", "id": SID, "before": m["events"][0]["uuid"]}, NOW)
         self.assertTrue(r["events"])
 

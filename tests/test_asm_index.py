@@ -121,9 +121,13 @@ class Passing(Restored):
     def test_the_atoms_are_the_lists_own_and_none_is_kept(self):
         _, _, tree = self.restored_tree()
         atoms = self._turn(tree)["atoms"]
+        was = em.asm_index_stats()
         looked = [dict(a) for a in em.passing(atoms)]
         self.assertGreater(len(looked), 1)
         self.assertEqual(em.asm_index_stats()["materialized"], 0, "nothing built stays")
+        now, key = em.asm_index_stats(), "%s:passing" % (em._read_stage() or "none")
+        self.assertEqual(now["passed"] - was["passed"], len(looked), "yet each is counted, and under its stage (a page request's work shows)")
+        self.assertEqual(now["materializedByStage"][key] - was["materializedByStage"].get(key, 0), len(looked))
         self.assertEqual(em.asm_index_stats()["resident"], 0)
         built = atoms[0]
         self.assertIs(next(em.passing(atoms)), built, "one the list holds is that one")

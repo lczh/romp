@@ -421,27 +421,36 @@ struct Pass<'p, 'a> {
     plant: Option<Plant>,
 }
 
-impl Pass<'_, '_> {
+/// What the fold and the bell pass put on a card from the build around it: the clock, the colormap and the bells.
+struct Stamp<'a> {
+    now: Num,
+    cmap: Option<&'a str>,
+    /// A card's own bell override by item id: None where the store holds none (or null).
+    over: &'a dyn Fn(&str) -> Option<bool>,
+    /// The bells store's master switch.
+    master: bool,
+    /// A session's own `notify` flag by sid (_session_flag_raw).
+    flag: &'a dyn Fn(&str) -> Option<bool>,
+    plant: Option<Plant>,
+}
+
+impl Stamp<'_> {
     /// _feed_fold_bell's pair, which the bell pass computes the same way: `notify` from _notify_card_effective (the
     /// card's override, else the session's flag, else the master; true or null) and `notifyRaw` from
     /// _push_explicit_bell (the card's override, else the session's flag; true, false or null).
     fn bell(&self, card: &Obj) -> (Out, Out) {
         let sid = sid_of(card);
         let item = str_of(get(card, "itemId")).unwrap_or("");
-        let over = self.bells.and_then(|m| m.get(item)).filter(|v| !v.is_null());
+        let over = (self.over)(item);
         let over = match self.plant {
-            Some(Plant::BellFalsySkip) => over.filter(|v| py_truthy(v)),
+            Some(Plant::BellFalsySkip) => over.filter(|v| *v),
             _ => over,
         };
-        let flag = || self.b.session_flag_raw(sid, "notify");
-        let effective = match over {
-            Some(v) => py_truthy(v),
-            None => flag().unwrap_or_else(|| self.bells.and_then(|m| m.get(NOTIFY_ALL_KEY)).is_some_and(py_truthy)),
-        };
+        let effective = over.or_else(|| (self.flag)(sid)).unwrap_or(self.master);
         let raw = match over.filter(|_| !item.is_empty()) {
-            Some(v) => Some(py_truthy(v)),
+            Some(v) => Some(v),
             None if sid.is_empty() => None,
-            None => flag(),
+            None => (self.flag)(sid),
         };
         (if effective { Out::Bool(true) } else { Out::Null }, raw.map_or(Out::Null, Out::Bool))
     }
@@ -470,6 +479,56 @@ impl Pass<'_, '_> {
             set(card, "notify", n);
             set(card, "notifyRaw", raw);
         }
+    }
+
+    /// _feed_fold_session's fresh path over one session's entry: its cards and candidates stamped, its dot names, its chip.
+    fn fold_entry(&self, into: &mut Folded, sid: &str, name: Option<&str>, mut entry: Obj) -> Result<(), Raise> {
+        let mut take = |k: &str| match get_mut(&mut entry, k).map(|v| std::mem::replace(v, Out::Null)) {
+            Some(Out::Array(items)) => items,
+            _ => Vec::new(),
+        };
+        let (cards, folds) = (take("asks"), take("servingFolds"));
+        for card in cards {
+            let mut card = match card {
+                Out::Object(m) => m,
+                // _awaiting_card answers None for a session that is not live, and the body appends it: the fold's
+                // `card.get("_ageT")` then raises, outside the per-session guard, so the whole build raises
+                Out::Null => {
+                    return Err(Raise { exc: "AttributeError", arg: "'NoneType' object has no attribute 'get'".into() });
+                }
+                other => panic!("layer 6 writes cards as objects or null, not {other:?}"),
+            };
+            let bell = self.bell(&card);
+            self.fold_card(&mut card, Some(bell));
+            into.asks.push(Out::Object(card));
+        }
+        for mut f in folds {
+            if let Some(card) = as_obj_mut(&mut f).and_then(|f| get_mut(f, "card")).and_then(as_obj_mut) {
+                self.fold_card(card, None);
+            }
+            into.serving.push(f);
+        }
+        if let Some(w) = get(&entry, "working").filter(|w| truthy(w)) {
+            into.working.push(w.clone());
+            into.working_sids.insert(sid.to_string());
+        }
+        if let Some(a) = get(&entry, "awaiting").filter(|a| truthy(a)) {
+            into.awaiting.push(a.clone());
+        }
+        if let Some(v) = get(&entry, "bgServices").filter(|v| truthy(v)) {
+            set(&mut into.bg, name.expect("validated at load: a string name"), v.clone());
+        }
+        Ok(())
+    }
+}
+
+impl<'a> Pass<'_, 'a> {
+    /// The build's stamp over this pass's bells store and flags.
+    fn stamped<T>(&self, f: impl FnOnce(&Stamp<'_>) -> T) -> T {
+        let over = |item: &str| self.bells.and_then(|m| m.get(item)).filter(|v| !v.is_null()).map(py_truthy);
+        let flag = |sid: &str| self.b.session_flag_raw(sid, "notify");
+        let master = self.bells.and_then(|m| m.get(NOTIFY_ALL_KEY)).is_some_and(py_truthy);
+        f(&Stamp { now: self.now, cmap: self.cmap, over: &over, master, flag: &flag, plant: self.plant })
     }
 
     fn color(&self, sid: &str) -> Out {
@@ -796,6 +855,7 @@ pub fn build_feed(snap: &Snapshot, trees: &[(String, Option<Tree>)], plant: Opti
 /// What the per-session loop leaves for the rest of the build: the folded cards, serving-fold candidates, dot names,
 /// awaiting rows, service chips and absent sessions. S6 times `fold_on` alone as the region Python's entry plus fold
 /// computes (rust/SPIKE.md, "S6 method"); the caller drops it after the clock stops.
+#[derive(Default)]
 pub struct Folded {
     asks: Vec<Out>,
     working: Vec<Out>,
@@ -835,62 +895,19 @@ pub fn fold_on(b: &Build<'_>, plant: Option<Plant>) -> Result<Folded, Raise> {
 }
 
 fn fold_sessions(p: &Pass<'_, '_>) -> Result<Folded, Raise> {
-    let alive_rows = p.snap.alive();
-    let (mut asks, mut working, mut awaiting, mut serving) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
-    let mut bg: Obj = Vec::new();
-    let mut absent: Vec<String> = Vec::new();
-    let mut working_sids: HashSet<String> = HashSet::default();
+    let mut into = Folded::default();
     let entries = p.b.entries();
-    let sessions = entries.len();
-    for (row, (sid, got)) in alive_rows.iter().zip(entries) {
-        let entry = match got {
-            Err(_) => {
-                absent.push(sid);
-                continue;
+    into.sessions = entries.len();
+    p.stamped(|st| {
+        for (row, (sid, got)) in p.snap.alive().iter().zip(entries) {
+            match got {
+                Err(_) => into.absent.push(sid),
+                Ok(Out::Object(entry)) => st.fold_entry(&mut into, &sid, row.name.as_ref().and_then(|n| n.as_deref()), entry)?,
+                Ok(_) => {} // a hidden session's null folds nothing
             }
-            Ok(Out::Object(e)) => e,
-            Ok(_) => continue, // a hidden session's null folds nothing
-        };
-        let mut entry = entry;
-        let mut take = |k: &str| match get_mut(&mut entry, k).map(|v| std::mem::replace(v, Out::Null)) {
-            Some(Out::Array(items)) => items,
-            _ => Vec::new(),
-        };
-        let (cards, folds) = (take("asks"), take("servingFolds"));
-        for card in cards {
-            let mut card = match card {
-                Out::Object(m) => m,
-                // _awaiting_card answers None for a session that is not live, and the body appends it: the fold's
-                // `card.get("_ageT")` then raises, outside the per-session guard, so the whole build raises
-                Out::Null => {
-                    return Err(Raise { exc: "AttributeError", arg: "'NoneType' object has no attribute 'get'".into() });
-                }
-                other => panic!("layer 6 writes cards as objects or null, not {other:?}"),
-            };
-            let bell = p.bell(&card);
-            p.fold_card(&mut card, Some(bell));
-            asks.push(Out::Object(card));
         }
-        for mut f in folds {
-            if let Some(card) = as_obj_mut(&mut f).and_then(|f| get_mut(f, "card")).and_then(as_obj_mut) {
-                p.fold_card(card, None);
-            }
-            serving.push(f);
-        }
-        if let Some(w) = get(&entry, "working").filter(|w| truthy(w)) {
-            working.push(w.clone());
-            working_sids.insert(sid.clone());
-        }
-        if let Some(a) = get(&entry, "awaiting").filter(|a| truthy(a)) {
-            awaiting.push(a.clone());
-        }
-        if let Some(v) = get(&entry, "bgServices").filter(|v| truthy(v)) {
-            let name = row.name.as_ref().and_then(|n| n.as_deref()).expect("validated at load: a string name");
-            set(&mut bg, name, v.clone());
-        }
-    }
-
-    Ok(Folded { asks, working, awaiting, serving, bg, absent, working_sids, sessions })
+        Ok(into)
+    })
 }
 
 /// build_feed over a prepared `Build` (S6 builds it outside its clock, with or without the cheap bound's closed parts).
@@ -899,7 +916,25 @@ pub fn build_feed_on(b: &Build<'_>, plant: Option<Plant>) -> Result<Feed, Raise>
     let p = pass(b, plant);
     let alive_rows = snap.alive();
     let alive: HashSet<&str> = alive_rows.iter().filter_map(|r| r.sid.as_deref()).collect();
-    let Folded { mut asks, working, awaiting, serving, bg, absent, working_sids, sessions } = fold_sessions(&p)?;
+    let folded = fold_sessions(&p)?;
+    let parked = p.parked_cards(&alive);
+    let n_parked = parked.len();
+    let notices = p.notice_cards(&alive);
+    let n_notices = notices.len();
+    let after = parked.into_iter().chain(notices).collect();
+    let frame = snap.frame.as_ref().expect("required at load");
+    let given = |k: &str| frame.get(k).expect("validated at load: a passthrough key").to_json();
+    let mut feed = p.stamped(|st| finish(st, folded, after, snap.frame_keys.as_deref().unwrap_or_default(), &given));
+    (feed.parked, feed.notices) = (n_parked, n_notices);
+    Ok(feed)
+}
+
+/// What build_feed does once every session is folded: the serving join, the handoff rows' dots, the cards that belong to no
+/// session's derivation (`after`: the parked handoffs and the notices), the bell pass over what the fold did not stamp, and
+/// the frame, its keys in the order `keys` has them and what is not made here from `given`.
+fn finish(st: &Stamp<'_>, folded: Folded, after: Vec<Out>, keys: &[String], given: &dyn Fn(&str) -> Out) -> Feed {
+    let plant = st.plant;
+    let Folded { mut asks, working, awaiting, serving, bg, absent, working_sids, sessions } = folded;
 
     // THE SERVING FOLD, commit side: each candidate's rows join its tracker row when that row rendered this build.
     let n_folded = asks.len();
@@ -961,14 +996,9 @@ pub fn build_feed_on(b: &Build<'_>, plant: Option<Plant>) -> Result<Feed, Raise>
     }
 
     // The producers after the loop, then the bell pass over every card the fold did not stamp.
-    let parked = p.parked_cards(&alive);
-    let n_parked = parked.len();
-    asks.extend(parked);
-    let notices = p.notice_cards(&alive);
-    let n_notices = notices.len();
-    asks.extend(notices);
+    asks.extend(after);
     for a in asks[n_folded..].iter_mut().filter_map(as_obj_mut) {
-        let (n, raw) = p.bell(a);
+        let (n, raw) = st.bell(a);
         set(a, "notify", n);
         set(a, "notifyRaw", raw);
     }
@@ -981,8 +1011,7 @@ pub fn build_feed_on(b: &Build<'_>, plant: Option<Plant>) -> Result<Feed, Raise>
     let mut folded_out = Some(Out::Array(serving_folded));
     let mut asks = Some(Out::Array(asks));
     let (mut working, mut awaiting, mut bg) = (Some(Out::Array(working)), Some(Out::Array(awaiting)), Some(Out::Object(bg)));
-    let pass = snap.frame.as_ref().expect("required at load");
-    for k in snap.frame_keys.as_deref().unwrap_or_default() {
+    for k in keys {
         match k.as_str() {
             "servingFoldedIds" | "absentSids" => {}
             "asks" => frame.push((k.clone(), asks.take().unwrap_or(Out::Null))),
@@ -990,7 +1019,7 @@ pub fn build_feed_on(b: &Build<'_>, plant: Option<Plant>) -> Result<Feed, Raise>
             "awaiting" => frame.push((k.clone(), awaiting.take().unwrap_or(Out::Null))),
             "bgServices" => frame.push((k.clone(), bg.take().unwrap_or(Out::Null))),
             "now" => {
-                frame.push((k.clone(), p.now.to_json()));
+                frame.push((k.clone(), st.now.to_json()));
                 if n_folded_ids > 0 {
                     frame.push(("servingFoldedIds".into(), folded_out.take().expect("once")));
                 }
@@ -998,22 +1027,91 @@ pub fn build_feed_on(b: &Build<'_>, plant: Option<Plant>) -> Result<Feed, Raise>
                     frame.push(("absentSids".into(), absent_out.take().expect("once")));
                 }
             }
-            other => frame.push((k.clone(), pass.get(other).expect("validated at load: a passthrough key").to_json())),
+            other => frame.push((k.clone(), given(other))),
         }
     }
     if n_absent > 0 && plant == Some(Plant::AbsentLast) {
         frame.push(("absentSids".into(), absent_out.take().expect("once")));
     }
-    Ok(Feed {
-        frame: Out::Object(frame),
-        sessions,
-        cards,
-        rows,
-        absent: n_absent,
-        folded: n_folded_ids,
-        parked: n_parked,
-        notices: n_notices,
-    })
+    Feed { frame: Out::Object(frame), sessions, cards, rows, absent: n_absent, folded: n_folded_ids, parked: 0, notices: 0 }
+}
+
+/// What `compose` is asked with for a snapshot's build, as the kernel would write it: for the testers, which hold the frame it
+/// makes against the build's own, and so against Python's.
+pub fn question(b: &Build<'_>) -> Out {
+    let (snap, p) = (b.snap, pass(b, None));
+    let alive: HashSet<&str> = snap.alive().iter().filter_map(|r| r.sid.as_deref()).collect();
+    let after: Vec<Out> = p.parked_cards(&alive).into_iter().chain(p.notice_cards(&alive)).collect();
+    let parts: Vec<Out> = snap.alive().iter().zip(b.entries()).map(|(row, (sid, got))| {
+        let name = row.name.as_ref().and_then(|n| n.as_deref()).map_or(Out::Null, s);
+        Out::Array(vec![Out::Str(sid), name, got.unwrap_or(Out::Int(0))])
+    }).collect();
+    let sids = alive.iter().copied().chain(after.iter().filter_map(as_obj).map(sid_of));
+    let flags = sids.map(|x| (x.to_string(), b.session_flag_raw(x, "notify").map_or(Out::Null, Out::Bool))).collect::<HashMap<_, _>>();
+    let keys = snap.frame_keys.iter().flatten().map(|k| s(k)).collect();
+    obj(vec![
+        ("now", p.now.to_json()),
+        ("cmap", p.cmap.map_or(Out::Null, s)),
+        ("bells", Out::Object(p.bells.iter().flat_map(|m| m.iter()).map(|(k, v)| (k.clone(), v.to_json())).collect())),
+        ("flags", Out::Object(flags.into_iter().collect())),
+        ("parts", Out::Array(parts)),
+        ("after", Out::Array(after)),
+        ("keys", Out::Array(keys)),
+        ("frame", Out::Object(snap.frame.iter().flat_map(|m| m.iter()).map(|(k, v)| (k.clone(), v.to_json())).collect())),
+    ])
+}
+
+/// The feed frame over parts that are made already (the live kernel's, or this process's own), and what the kernel read for
+/// the board. `ask`, every value as Python wrote it to JSON:
+/// - `now`, `cmap` (a colormap's name or null), `bells` (_notify_cards()), `flags` (session id -> its own bell, null for none);
+/// - `parts`: `[sid, name, entry]` per living session in its order, the entry as _feed_memo holds it: null for a hidden
+///   session, 0 for one whose build raised with nothing to serve;
+/// - `after`: the cards that belong to no session's derivation, as they are before the bell pass;
+/// - `keys`: the frame's keys in order, but `servingFoldedIds` and `absentSids`; `frame`: the values not made here.
+pub fn compose(mut ask: Out) -> Result<Out, String> {
+    let ask = as_obj_mut(&mut ask).ok_or("the question is not an object")?;
+    let mut take = |k: &str| get_mut(ask, k).map(|v| std::mem::replace(v, Out::Null)).unwrap_or(Out::Null);
+    let now = num(&take("now")).ok_or("no clock")?;
+    let cmap = take("cmap");
+    let bells: HashMap<String, bool> = match take("bells") {
+        Out::Object(m) => m.into_iter().filter(|(_, v)| *v != Out::Null).map(|(k, v)| (k, truthy(&v))).collect(),
+        _ => return Err("the bells are not an object".into()),
+    };
+    let flags: HashMap<String, bool> = match take("flags") {
+        Out::Object(m) => m.into_iter().filter(|(_, v)| *v != Out::Null).map(|(k, v)| (k, truthy(&v))).collect(),
+        _ => return Err("the flags are not an object".into()),
+    };
+    let (Out::Array(parts), Out::Array(after), Out::Array(keys), Out::Object(frame)) = (take("parts"), take("after"), take("keys"), take("frame"))
+    else {
+        return Err("the parts, the cards after them, the keys or the frame are missing".into());
+    };
+    let keys: Vec<String> = keys.iter().filter_map(|k| str_of(Some(k))).map(String::from).collect();
+    let given: HashMap<&str, &Out> = frame.iter().map(|(k, v)| (k.as_str(), v)).collect();
+    let made = ["asks", "now", "working", "awaiting", "bgServices"];
+    if let Some(k) = keys.iter().find(|k| !made.contains(&k.as_str()) && !given.contains_key(k.as_str())) {
+        return Err(format!("no value for the frame's {k}"));
+    }
+    let (over, flag) = (|item: &str| bells.get(item).copied(), |sid: &str| flags.get(sid).copied());
+    let st = Stamp { now, cmap: str_of(Some(&cmap)), over: &over, master: bells.get(NOTIFY_ALL_KEY).copied().unwrap_or(false), flag: &flag, plant: None };
+    let mut into = Folded { sessions: parts.len(), ..Folded::default() };
+    for part in parts {
+        let Out::Array(three) = part else { return Err("a part is not a list".into()) };
+        let Ok([sid, name, entry]) = <[Out; 3]>::try_from(three) else { return Err("a part is not three things".into()) };
+        let sid = str_of(Some(&sid)).ok_or("a part without its session")?;
+        match entry {
+            Out::Object(e) => {
+                let chip = get(&e, "bgServices").is_some_and(truthy);
+                let name = str_of(Some(&name));
+                if chip && name.is_none() {
+                    return Err("a session with a chip and no name".into());
+                }
+                st.fold_entry(&mut into, sid, name, e).map_err(|r| format!("{}: {}", r.exc, r.arg))?;
+            }
+            Out::Null => {}
+            _ => into.absent.push(sid.to_string()),
+        }
+    }
+    Ok(finish(&st, into, after, &keys, &|k| given.get(k).map_or(Out::Null, |v| (*v).clone())).frame)
 }
 
 // ───────────────────────────── refusals ─────────────────────────────

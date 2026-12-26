@@ -7781,7 +7781,7 @@ _MAT_LRU = collections.OrderedDict()  # (id(LazyAtoms), row) → (weakref.ref(La
 #                                       decref, under this lock included, and the lock is not reentrant; dead entries expire lazily.
 _MAT_LOCK = threading.Lock()
 _ASM_INDEX_STATS = {"materialized": 0, "materializedBy": {}, "materializedByStage": {}, "resident": 0, "evictions": 0,
-                    "restoredTurns": 0, "rowDecodes": 0, "released": 0, "expired": 0}
+                    "restoredTurns": 0, "rowDecodes": 0, "released": 0, "expired": 0, "passed": 0}
 #                                                              materializedByStage: the same builds under "<stage>:<caller>" (T401 (5a):
 #                                                              a build from an unmarked thread reads "none:<caller>", the read boot's face)
 #                                                              released: entries LazyIndex.release popped for a dropped assembly entry;
@@ -8083,9 +8083,17 @@ class LazyAtoms(list):
 
     # ── the build ──
     def _peek(self, i):
-        """The atom at i as _at gives it, not kept when it is built here (passing)."""
+        """The atom at i as _at gives it, not kept when it is built here (passing). Counted as `passed`, and under its stage beside
+        the builds that are kept: a page request's work is still to be seen on /perf."""
         a = list.__getitem__(self, i)
-        return a if a is not _UNMAT else self._index.build(self._rows[i])
+        if a is not _UNMAT:
+            return a
+        a = self._index.build(self._rows[i])
+        bs = "%s:passing" % (_read_stage() or "none")
+        with _MAT_LOCK:
+            _ASM_INDEX_STATS["passed"] += 1
+            _ASM_INDEX_STATS["materializedByStage"][bs] = _ASM_INDEX_STATS["materializedByStage"].get(bs, 0) + 1
+        return a
 
     def _at(self, i):
         a = list.__getitem__(self, i)
@@ -8689,7 +8697,7 @@ def asm_index_stats():
     on the live atoms), `cap` and `userFacts`; what the slots and the live indexes weigh is the heap block's builtAtoms and
     restoredIndexes."""
     with _MAT_LOCK:
-        return {"materialized": _ASM_INDEX_STATS["materialized"], "materializedBy": dict(_ASM_INDEX_STATS["materializedBy"]),
+        return {"materialized": _ASM_INDEX_STATS["materialized"], "passed": _ASM_INDEX_STATS["passed"], "materializedBy": dict(_ASM_INDEX_STATS["materializedBy"]),
                 "materializedByStage": dict(_ASM_INDEX_STATS["materializedByStage"]),
                 "resident": len(_MAT_LRU), "evictions": _ASM_INDEX_STATS["evictions"], "cap": _MAT_CAP,
                 "released": _ASM_INDEX_STATS["released"], "expired": _ASM_INDEX_STATS["expired"],

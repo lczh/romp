@@ -31,6 +31,7 @@ SINCE_S = 5.0
 SERVE_S = 0.25
 CHECK = 16
 LANE_S = 1.0
+BOARD_S = 10.0              # between two whole feed frames compared
 UNITS_S = 1.0
 ROWS_S, ROWS_MOST, ROWS_BYTES = 1.0, 400, 2 << 20
 WHILE_SERVING = 10          # so many times rarer are lanes and rows compared while parts are served, by the same process
@@ -153,7 +154,7 @@ class Shadow:
         self.distrust = False                               # a difference was found: no more is served
         self.given = set()                                  # the sessions whose kept part may be a served one
         self.busy = False
-        self.laned = self.rowed = self.cut = -9.0           # when a timeline lane, a chat's rows and a judge's units were last asked about
+        self.laned = self.rowed = self.cut = self.boarded = -9.0   # when a timeline lane, a chat's rows, a judge's units, a whole frame were last asked about
         self.turn = 0
         self.waited = [0, 0.0, 0.0]                         # the parts served, the time waited for them, the longest
         self.trees = km.rtr.Trees(self)                     # the parsed transcript itself (rust_tree.py), behind a setting of its own
@@ -493,6 +494,35 @@ class Shadow:
         except Exception as e:                              # noqa: BLE001 - counted, never the timeline's problem
             self.reasons["lane unsent: %s" % type(e).__name__] += 1
 
+    def board_begin(self):
+        """A list for build_feed to fill with each session's part as it folds it, when it is time to have the whole frame made by the
+        other side too; None otherwise."""
+        if not self.enabled() or self.busy or not self.q.empty():
+            return None
+        now = time.monotonic()
+        if now - self.boarded < BOARD_S * (WHILE_SERVING if self.mode == "serve" else 1):
+            return None
+        self.boarded = now
+        return []
+
+    def board(self, parts, now, cmap, bells, raw, after, frame):
+        """The feed frame as Python made it, over the very parts it folded (`parts`: session id, name, the part's text, None for one
+        whose build raised) and what it read for the board: the other side has nothing to read, so a difference is a difference.
+        Compared, never sent to a page."""
+        try:
+            sids = [p[0] for p in parts] + [str(c.get("sid") or "") for c in after]
+            made = ("asks", "now", "working", "awaiting", "bgServices", "servingFoldedIds", "absentSids")
+            rest = {"now": now, "cmap": cmap, "bells": bells, "flags": {x: raw(x) for x in sids}, "after": after,
+                    "keys": [k for k in frame if k not in made[5:]], "frame": {k: v for k, v in frame.items() if k not in made}}
+            texts = ", ".join("[%s, %s, %s]" % (json.dumps(x), json.dumps(name), "0" if text is None else text) for x, name, text in parts)
+            n = next(self.ids)
+            line = '{"id": %d, "board": {"parts": [%s], %s}' % (n, texts, json.dumps(rest, default=str)[1:])
+            self.q.put_nowait((n, "", None, line, _Made("board", json.dumps(frame, default=str))))
+        except queue.Full:
+            self.n["board dropped"] += 1
+        except Exception as e:                              # noqa: BLE001 - counted, never the feed's problem
+            self.reasons["board unsent: %s" % type(e).__name__] += 1
+
     def turn_for(self, sid, last, every):
         """Whether it is time to compare a lane or a chat's rows. While parts are served the same process has those to make: rarely then, only
         of a session it holds already, and not while it has a question."""
@@ -758,7 +788,7 @@ class Shadow:
     def report(self):
         n, all_s, worst = self.waited
         return {"on": self.on, "mode": self.mode, "serveMs": [round(all_s / n * 1e3, 1), round(worst * 1e3, 1)] if n else None, "why": self.why, "queued": self.q.qsize(), "parseMs": round(self.ms[0], 1), "deriveMs": round(self.ms[1], 1),
-                "laneMs": round(self.made_ms["lane"], 1), "rowsMs": round(self.made_ms["rows"], 1), "unitsMs": round(self.made_ms["units"], 1), "tree": self.trees.report(), "heldBytes": self.held, "counts": dict(self.n), "reasons": dict(self.reasons.most_common(12))}
+                "laneMs": round(self.made_ms["lane"], 1), "rowsMs": round(self.made_ms["rows"], 1), "unitsMs": round(self.made_ms["units"], 1), "boardMs": round(self.made_ms["board"], 1), "tree": self.trees.report(), "heldBytes": self.held, "counts": dict(self.n), "reasons": dict(self.reasons.most_common(12))}
 
 
 def differ(a, b, at):

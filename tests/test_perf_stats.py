@@ -256,7 +256,7 @@ class Collector(unittest.TestCase):
         """The lazy index's block (asmIndex): its keys pinned, the light-facts gauge among them (T401 (3) target 3, round three:
         the gauge was documented on /perf but never exposed)."""
         st = km.em.asm_index_stats()
-        self.assertEqual(set(st), {"cap", "evictions", "materialized", "materializedBy", "materializedByStage", "resident", "restoredTurns",
+        self.assertEqual(set(st), {"cap", "evictions", "materialized", "materializedBy", "passed", "materializedByStage", "resident", "restoredTurns",
                                    "rowDecodes", "userFacts", "released", "expired"})   # released, expired: the LRU's weak ownership
         #                                                                                   (measured 2026-09-15: superseded generations
         #                                                                                   sat resident at the cap)

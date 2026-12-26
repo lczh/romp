@@ -217,6 +217,7 @@ DOTTED = {
     "em.injected_source": ("pure", "over a message record"),
     "em.strip_harness_preamble": ("pure", "over a text"),
     "em.hydrate": ("pure", "over the tree's atoms: fills a body before the assembly cut from the transcript the parse key already covers (T323 stage 4a)"),
+    "em.passing": ("pure", "over the tree's atoms: a pre-cut atom built for one look and not kept, from the document the parse key already covers"),
 
     "em.parse_z": ("pure", "a rendered orphan note's stamp, parsed for the fold's orphan gate window (round 2, item 11)"),
     "em.TailRefused": ("const", "an exception class, raised by a tail-first shadow build whose session writes another transcript now (the tail_first argument)"),

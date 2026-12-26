@@ -1,9 +1,11 @@
 #!/usr/bin/env python3
 """The hand-over to the Rust side (kernel/rust_shadow.py): what an independent review of the timeline's lanes and the chat's rows found
 (2026-12-24), each a test that failed before. Several threads ask, files and trees move between two reads, and what is written down is not free."""
+import io
 import json
 import os
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -38,6 +40,71 @@ class HandOver(ts._Shadowed):
         path = str(self.tpath[sid]); p = km._parse(path, sid, now)
         g = goals if goals is not None else jd.load_goals_shared_or_fault(sid)[0]
         return km._lane_memo(sid, p, km._merge_live_atoms(p, sid), g, km._captions(sid), None, True, None, True, {}, head=None, seen=(path, since or time.time()))
+
+    def boards(self):
+        return {k: v for k, v in self.sh.n.items() if k.startswith("board")}, dict(self.sh.reasons)
+
+    def test_the_whole_frame_is_made_there_too_from_the_parts_this_build_folded(self):
+        """Bells of all kinds, a notice, a session whose build raises with nothing to serve and one that is hidden: the frame the Rust
+        side makes of the very parts and board this build had is Python's to the byte, at each build it is asked."""
+        self.real()
+        with mock.patch.object(rsh, "BOARD_S", -1.0):
+            first = json.loads(self.feed()); self.rest()
+            ids = [c["itemId"] for c in first["asks"]]
+            self.assertGreater(len(ids), 1)
+            km._atomic_write(jd.STATE / "notify-cards.json", json.dumps({ids[0]: False, ids[-1]: True}))
+            self.feed(); self.rest()
+            with mock.patch.object(km, "_notice_cards", return_value=[{"itemId": "notice:x", "sid": fm.WEB, "t": T0, "text": "é", "f": 0.5}]):
+                noticed = json.loads(self.feed()); self.rest()
+            self.assertIn("notifyRaw", noticed["asks"][-1])
+            real = km._feed_session_entry
+
+            def entry(s, ctx):
+                if s["sid"] == fm.API:
+                    raise ValueError("no luck")
+                return None if s["sid"] == fm.WEB else real(s, ctx)
+            with mock.patch.object(km, "_feed_session_entry", entry), mock.patch.object(sys, "stderr", io.StringIO()):
+                km._feed_memo.clear()
+                left = json.loads(self.feed()); self.rest()
+            self.assertEqual(left["absentSids"], [fm.API])
+        self.assertEqual(self.boards(), ({"board same": 4}, {"skipped: hidden": 1}))
+
+    def test_a_bell_clicked_while_a_build_runs_is_the_next_builds_on_both_sides(self):
+        self.real()
+
+        def clicked(now, cleared, alive):
+            km._set_session_flag(fm.WEB, "notify", True)
+            return [{"itemId": "notice:x", "sid": fm.WEB, "t": T0, "text": "held"}]
+        with mock.patch.object(rsh, "BOARD_S", -1.0), mock.patch.object(km, "_notice_cards", side_effect=clicked):
+            first = json.loads(self.feed()); self.rest()
+            second = json.loads(self.feed()); self.rest()
+        self.assertEqual([f["asks"][-1]["notifyRaw"] for f in (first, second)], [None, True])
+        self.assertEqual(self.boards()[0], {"board same": 2})
+
+    def test_a_frame_that_differs_is_logged_by_its_place_and_changes_nothing(self):
+        self.real()
+        plain = self.feed(); self.rest()
+        real = rsh.Shadow.board
+
+        def other(sh, parts, now, cmap, bells, raw, after, frame):
+            return real(sh, parts, now, cmap, {**bells, km.NOTIFY_ALL_KEY: not bells.get(km.NOTIFY_ALL_KEY)}, raw, after, frame)
+        with mock.patch.object(rsh, "BOARD_S", -1.0), mock.patch.object(rsh.Shadow, "board", other):
+            self.assertEqual(self.feed(), plain); self.rest()
+        self.assertEqual(self.boards()[0], {"board diff": 1})
+        row = json.loads((jd.STATE / rsh.LOG).read_text().splitlines()[-1])
+        self.assertEqual(row["board"], "diff"); self.assertIn("notify", row["why"])
+
+    def test_the_frame_is_asked_about_now_and_then_and_never_while_the_process_is_busy(self):
+        self.real()
+        with mock.patch.object(rsh, "BOARD_S", 600.0):
+            self.sh.boarded = -9e9
+            for _ in range(4):
+                self.feed(); self.rest()
+            self.assertEqual(self.boards()[0].get("board same", 0), 1, "once in BOARD_S seconds")
+            self.sh.boarded = -9e9; self.sh.busy = True
+            self.assertIsNone(self.sh.board_begin())
+            self.sh.busy = False
+            self.assertEqual(self.sh.board_begin(), [])
 
     def test_a_lane_handed_over_while_a_part_is_written_down_loses_no_process(self):
         """self.seq is taken twice (the line's id, the queue's) with the dump between: another thread's += 1 makes the two differ."""

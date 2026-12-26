@@ -3725,6 +3725,12 @@ The snapshot's fields, all plain numbers (`ms` is milliseconds of wall time):
   `same`, `more` by Rust, or `less`, which counts as a difference), `skipped`
   (nothing to compare, by reason), `dropped` (its queue
   of 32 was full) and `lost` (the process failed; five in a row stop it).
+  `board` counts the same for a whole feed frame: every ten seconds at most
+  (a hundred with `serve`) the kernel hands over the parts one build folded and
+  what it read for the board, and the process folds them, stamps the ages and
+  bells, joins the handed-off work and writes the frame, which must be the
+  kernel's to the byte. No page is sent it (`boardMs` is the time spent on
+  them there).
   `lane` counts the same for the timeline: the bars, compactions and judges'
   marks of a living session's lane, compared when the kernel derives them, one
   a second at most, and never served (`laneMs` is the time spent on them).
@@ -4536,7 +4542,9 @@ The snapshot's fields, all plain numbers (`ms` is milliseconds of wall time):
   thread's own read or hit counted the body.
 - `asmIndex`: the lazy index (T323 stage 4c) a restored session's pre-cut turns
   come from: `materialized` atoms built from the document's rows since boot,
-  `materializedBy` (per consumer), `materializedByStage` (the same builds
+  `passed` (those built for one look and not kept, under
+  `<stage>:passing` below), `materializedBy` (per consumer),
+  `materializedByStage` (the same builds
   under the calling thread's stage mark beside the consumer, as
   `hydratedByStage` does for bodies: `push`, `connect`, `push.session`
   (the backend's targeted one-session push, on a thread of the

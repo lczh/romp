@@ -2,7 +2,7 @@
 
 **Status:** proposal, 2026-11-19. The one-month port was not approved; the staged path is under way since 2026-12-22 (next section). Written against main at `bc551f41c`; line numbers there only date a finding, so locate code by the function or module named.
 
-## Where it stands (2026-12-25)
+## Where it stands (2026-12-26)
 
 The month-long port was not started. The staged path at the end of this doc was, on 2026-12-22, one switchable piece at a time. `rust/SPIKE.md` has the measurements under the section named in the last column.
 
@@ -10,10 +10,11 @@ The month-long port was not started. The staged path at the end of this doc was,
 |---|---|---|---|
 | Lazy transcript records | the record lists of `event_model.py` | runs since 2026-12-22 (`record-store`) | M1 |
 | Session host | `session_host.py` after the CLI is up | runs since 2026-12-24 (`rust-host`) | H1 |
-| The feed's parts | the per-session derivation in `build_feed` | compared on the live kernel; can serve (`rust-shadow`) | M2.5, M2.6 |
+| The feed's parts | the per-session derivation in `build_feed` | serve since 2026-12-26 (`rust-shadow`: `serve`) | M2.5, M2.6 |
+| The feed's whole frame | `build_feed` around the parts: fold, ages, bells, joins | compared on the live kernel | S4.7 |
 | Timeline lanes, chat rows, judge units | parts of `build_timeline`, `build_session`, `judge.py` | compared on the live kernel | M2.7 to M2.13 |
 | The parsed transcript | about 3,500 lines of `event_model.py` | compared on the live kernel (`rust-tree`) | M3.1 |
-| Mail service | `postal_service.py`, but for mail between hosts | the commands and hooks run since 2026-12-25 (`rust-mail`: `clients`); a session's server and the bus written, off | P1 |
+| Mail service | `postal_service.py`, but for mail between hosts | the commands and hooks run since 2026-12-25, a session's server since 2026-12-26 (`rust-mail`: `clients mcp`); the bus written, off | P1 |
 | Server, pusher, drivers, judges, jobs | most of `kernel.py`, `sdk_backend.py`, `judge.py`, `codex_backend.py` | not begun | |
 
 **What was learned.**
@@ -27,7 +28,15 @@ The month-long port was not started. The staged path at the end of this doc was,
 - **The judges** ([measured](rust-judges.md)): all of them together take 1.4% of a core on a quiet board and up to 3.7% on a busy one, and two thirds of the quiet part was the same files read again at every pass. Five small Python changes take that. A port would be up to 15,000 lines and leave 3,800 of the Python ones in both languages while the kernel is Python, since the kernel writes the same goal stores at 17 places.
 - **The pages sent by Rust** ([design and review](rust-page-server.md)): most of the wait it was meant to remove was a sleep that ran past its end, fixed in Python. What is left does not come with its first steps.
 
-So: turn on what is written, one word at a time, each after a clean day (the feed's parts, once the difference of 2026-12-25 is explained; mail). Look for work the kernel does twice, in Python. Go on with Rust where a whole process can become Rust, or once a kernel without Python is decided on for its own sake; then the goal store changes hands once, late, together with the kernel's own writers.
+So: turn on what is written, one word at a time, each after a clean day (the bus is next). Look for work the kernel does twice, in Python.
+
+**The way on (2026-12-26).** The owner wants the kernel itself in Rust in the end. Three things decide the order.
+
+- **Pages before state.** A page's making can be held against Python's to the byte with everything it reads handed over, so nothing races and nothing is at stake. The feed's whole frame is there; the timeline's is next, then the chat's. What decides that a card is out of date (`_feed_session_key`) reads some thirty facts of the running kernel, so it moves with those facts, not before them.
+- **No lane, row or unit is served one by one.** A question costs about 20 ms there and back, and Python makes a lane's changed end in under 1. Such a piece pays only when the page around it is made in Rust too.
+- **The connection is handed over, not the port.** A Rust process in front of the kernel was mapped and dropped: with the kernel on a second port that port leaks into every session, hook and tunnel, a port that is always open hides a dead kernel from everything that takes "open" for "alive", and an error made by the front turns "maybe delivered" into "refused", so mail goes twice. Python keeps accepting and checking, and gives the open socket of a page to the process that makes it.
+
+After the pages come the parts that own state: the goal store with the judges, the drivers of the sessions, the jobs, and the server last.
 
 The estimate below, a month with 10 to 15 lanes, is not confirmed by this: at most three lanes ran.
 

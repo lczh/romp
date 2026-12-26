@@ -1796,6 +1796,15 @@ fn feed_edge(file: &Path, plant: Option<Plant7>) -> Result<bool, String> {
                 continue;
             }
         };
+        if plant.is_none() {
+            // the same frame over finished parts (what the live kernel hands over), from the question's own text
+            let ask = romp_json::dumps(&layer7::question(&layer6::Build::new(&c.snapshot, &c.trees, None)));
+            let made = exact_doc(ask.as_bytes(), "the question").and_then(layer7::compose).map(|v| romp_json::dumps(&v));
+            if made.as_deref() != Ok(feed.wire().as_str()) {
+                tally.diff(format!("{cname}: the frame over finished parts differs: {}", made.err().unwrap_or_default()));
+                differing += 1;
+            }
+        }
         sessions += feed.sessions;
         cards += feed.cards;
         rows += feed.rows;
