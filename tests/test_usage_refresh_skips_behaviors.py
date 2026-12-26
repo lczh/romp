@@ -275,6 +275,75 @@ class NumbersFromBefore(unittest.TestCase):
         self._event(self.busy, None)
         self.assertEqual(self._answer(self.idle, _remembered(92)), (92, 0), "an event without a number says nothing")
 
+    def test_word_that_the_account_is_not_limited_is_news(self):
+        self._reply(self.idle)
+        self._answer(self.idle, _remembered(100))
+        self.clock += 60
+        self.busy._on_message(types.SimpleNamespace(rate_limit_info=types.SimpleNamespace(
+            rate_limit_type="seven_day", status="allowed", utilization=None, resets_at=AT)), _Never, _Never, _Never)
+        self.assertEqual(self._file()["seven_day"]["pct"], 99)
+        self.assertEqual(self._answer(self.idle, _remembered(100))[0], 99, "a limit remembered from before it")
+
+    def test_another_accounts_times_do_not_count(self):
+        self._answer(self.busy, _served(100))
+        real = sb.acct_digest
+        self.addCleanup(setattr, sb, "acct_digest", real)
+        sb.acct_digest = lambda: "another"
+        self.assertEqual(self._answer(self.idle, _saved(5)), (5, 0), "the new login's first word, though an hour old")
+        self.assertEqual(self._answer(self.busy, _served(6)), (6, 0))
+
+    def test_only_what_is_on_file_counts_as_known(self):
+        self._answer(self.busy, _served(100))
+        self.clock += 60
+        self._reply(self.idle)
+        real = sb.os.replace
+
+        def full(*a):
+            raise OSError("No space left on device")
+        sb.os.replace = full
+        try:
+            self.assertEqual(self._answer(self.busy, _served(2)), (100, 0), "the write failed")
+        finally:
+            sb.os.replace = real
+        self.assertEqual(self._answer(self.idle, _remembered(2)), (2, 0), "newer than the reading that is on file")
+
+    def test_a_reading_confirmed_later_is_as_new_as_its_confirmation(self):
+        self._answer(self.busy, _served(20))
+        self._reply(self.idle)
+        self._answer(self.busy, _served(20))
+        self.assertEqual(self._answer(self.idle, _remembered(18)), (20, 0), "the endpoint said 20 again after its reply")
+        self._reply(self.idle)
+        self.clock += 60
+        self._event(self.busy, 0.2)
+        self.assertEqual(self._answer(self.idle, _remembered(18)), (20, 0), "and so did an event")
+
+    def test_an_event_whose_number_is_not_taken_is_no_news(self):
+        self._answer(self.busy, _served(90))
+        self.clock += 60
+        self._reply(self.idle)
+        self.clock += 60
+        self._event(self.busy, 0.5)
+        self.assertEqual(self._file()["seven_day"]["pct"], 90, "inside a window an event only raises the number")
+        self.assertEqual(self._answer(self.idle, _remembered(50)), (50, 0), "the 90 is still the older word")
+
+    def test_a_file_gone_or_dated_ahead_refuses_nothing(self):
+        self._reply(self.idle)
+        self._answer(self.busy, _served(20))
+        (Path(self.d) / "usage.json").unlink()
+        self.assertEqual(self._answer(self.idle, _remembered(18)), (18, None), "nothing newer is on file")
+        self.be._usage_at = None                               # a new kernel, whose file a clock that ran ahead has dated
+        (Path(self.d) / "usage.json").write_text(json.dumps(dict(self._file(), t=self.clock + 7200)))
+        self.assertEqual(self._answer(self.idle, _remembered(20)), (18, None), "older than this kernel's first look")
+        self._reply(self.busy)
+        self.assertEqual(self._answer(self.busy, _remembered(3)), (3, None), "a reply since then is news")
+
+    def test_an_account_without_windows_is_not_given_old_ones_back(self):
+        self._reply(self.idle)
+        self._answer(self.idle, _remembered(100))
+        self._answer(self.busy, {"rate_limits": {"five_hour": None, "seven_day": None, "extra_usage": None}})
+        self.assertTrue(self._file().get("noWindows"))
+        self.assertEqual(self._answer(self.idle, _remembered(100)), (None, None))
+
     def test_who_missed_longest_ago_is_asked_first_and_an_answer_clears_it(self):
         self._answer(self.busy, _served(2))
         none = {"rate_limits": None}

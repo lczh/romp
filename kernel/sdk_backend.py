@@ -19326,16 +19326,15 @@ class SdkBackend:
                 cur = {}
             now = int(time.time())
             ct = cur.get("t") if isinstance(cur.get("t"), (int, float)) else 0
-            known = self._usage_known_at(ct)
+            known = self._usage_known_at(cur)
             if none:
                 asof = None
             elif asof is not None:
                 out = {k: v for k, v in out.items() if asof >= known[k]}
                 if not out:
                     return served                     # nothing here is newer than the reading on file
-                now = max(int(asof), int(ct)) or now  # the reading's own moment
-            for k in out:
-                known[k] = time.time() if asof is None else asof
+                now = max(int(asof), int(max(known.values()))) or now  # the reading's own moment
+            heard = dict.fromkeys(known if none else out, time.time() if asof is None else asof)
             data = {"t": now,
                     "acct": acct_digest(),   # whose reading this is — the kernel drops the bars the moment that login is gone
                     "five_hour": None if none else out.get("five_hour", cur.get("five_hour")),
@@ -19348,6 +19347,7 @@ class SdkBackend:
             same_month = time.strftime("%Y-%m", time.localtime(ct)) == time.strftime("%Y-%m", time.localtime(now))
             if all(data.get(k) == cur.get(k) for k in ("five_hour", "seven_day", "fable", "noWindows", "monthly")) \
                     and (not none or (data["acct"] == cur.get("acct") and (not monthly or same_month))):
+                known.update(heard)
                 return served                         # no change → keep t honest
             try:
                 tmp = self.state_dir / "usage.json.tmp"
@@ -19356,16 +19356,21 @@ class SdkBackend:
             except Exception:
                 self._log("usage.json write failed: %s" % traceback.format_exc())   # never silent
                 return served
+            known.update(heard)                       # only what is on file: after a failed write older numbers still count
             if not none:                              # the history graphs readings; an account without windows has none
                 self._record_usage_history(data)
         self._poke()
         return served
 
-    def _usage_known_at(self, t):
-        """When each usage window was last heard of: {window: epoch seconds}, kept for this kernel's life and started from
-        the file's own time `t`. Per window, because one answer may name the week alone and must not make another
-        session's Fable number look old. Caller holds _rl_lock."""
-        if self._usage_at is None:
+    def _usage_known_at(self, cur):
+        """When each usage window of the file `cur` was last heard of: {window: epoch seconds}, kept for this kernel's life.
+        Per window, because one answer may name the week alone and must not make another session's Fable number look old.
+        It starts from the file's own time, and starts again when the file is gone or holds another account's reading,
+        whose times say nothing about this one's. Caller holds _rl_lock."""
+        other = bool(cur.get("acct")) and cur["acct"] != acct_digest()
+        if self._usage_at is None or not cur or other:
+            t = cur.get("t")
+            t = min(t, time.time()) if isinstance(t, (int, float)) and not other else 0
             self._usage_at = dict.fromkeys(("five_hour", "seven_day", "fable"), t)
         return self._usage_at
 
@@ -19482,13 +19487,12 @@ class SdkBackend:
                 new = {"pct": pct, "resets_at": ra}
             else:
                 return                                # no file seg, no pct, no window id → nothing to say
-            ct = cur.get("t")
-            known = self._usage_known_at(ct if isinstance(ct, (int, float)) else 0)
-            if seg is None or new.get("resets_at") != seg.get("resets_at") or (pct is not None and new["pct"] == pct):
-                known[key] = time.time() - 1          # its number, or a window it opened: news of this moment (the second:
-                #                                       the same reply dates the session's own memory just before)
             if status == "allowed" and (new.get("pct") or 0) >= 100:
                 new["pct"] = 99                       # the CLI says allowed → we are provably NOT limited
+            known = self._usage_known_at(cur)
+            if new != seg or (pct is not None and new["pct"] == pct):
+                known[key] = time.time() - 1          # what this event says is on file: news of this moment (the second: the
+                #                                       same reply dates the session's own memory just before)
             if new == seg:
                 return                                # no change → keep t honest (the tooltip's "updated … ago")
             cur[key] = new
