@@ -1,9 +1,14 @@
 #!/usr/bin/env python3
 """Who holds the memory (kernel/heap_holders.py, GET /perf/holders): every object counted once, at the first holder by name, in a
-copy of the process that reads and changes nothing. SYNTHETIC modules."""
+copy of the process that reads and changes nothing. SYNTHETIC modules.
+
+Each case counts every object of its process several times over, and a whole suite's process holds millions that other tests
+left: so the cases run in a small process of their own (InAProcessOfItsOwn), under a second or two whatever ran before."""
 import gc
 import json
 import os
+import re
+import subprocess
 import sys
 import threading
 import time
@@ -34,7 +39,21 @@ def _module(name, **held):
     return name, m
 
 
-class Count(unittest.TestCase):
+ALONE = os.environ.get("ROMP_TEST_HEAP_HOLDERS") == "alone"
+_Cases = unittest.TestCase if ALONE else object            # no cases of the suite's own process
+
+
+class InAProcessOfItsOwn(unittest.TestCase):
+    @unittest.skipIf(ALONE, "this is that process")
+    def test_the_cases(self):
+        r = subprocess.run([sys.executable, os.path.realpath(__file__)], capture_output=True, text=True, timeout=240,
+                           env=dict(os.environ, ROMP_TEST_HEAP_HOLDERS="alone"))
+        self.assertEqual(r.returncode, 0, r.stderr[-6000:])
+        ran = re.search(r"^Ran (\d+) tests", r.stderr, re.M)
+        self.assertGreaterEqual(int(ran.group(1)) if ran else 0, 19, r.stderr[-2000:])
+
+
+class Count(_Cases):
     def _names(self, d, part="globals"):
         return {r["name"]: r for r in d[part]["top"]}
 
@@ -186,7 +205,7 @@ class Count(unittest.TestCase):
         self.assertLess(abs(d["blocks"] - blocks), 5000, "the heap's blocks, not this count's tables with them")
 
 
-class InACopy(unittest.TestCase):
+class InACopy(_Cases):
     def test_the_copy_answers_and_this_process_is_as_it_was(self):
         r, w = os.pipe()
         self.addCleanup(os.close, r)
