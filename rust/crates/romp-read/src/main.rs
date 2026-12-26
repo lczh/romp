@@ -686,7 +686,10 @@ fn answer(msg: &Value, sessions: &mut HashMap<String, Session>, mail: &mut Mail,
     }
     if *get(msg, "row") != Value::Null {
         let own_ = Own::of(get(msg, "own"));
-        let store = own_.store(cache, &sid);
+        let store = match own_.store(cache, &sid) {
+            Ok(x) => x,
+            Err(e) => return refuse(a, e),
+        };
         let since = num(get(get(msg, "own"), "since"));
         if since.is_some_and(|t| moved(&own_.store_files(&sid), t.as_f64())) {
             a.entry = "raced";
@@ -706,7 +709,7 @@ fn answer(msg: &Value, sessions: &mut HashMap<String, Session>, mail: &mut Mail,
             now: num(get(get(msg, "row"), "now")).map_or(0.0, |n| n.as_f64()),
             tree: &tree,
             shown: seen,
-            store: store.as_ref().ok(),
+            store: Some(&store),
             states,
             files: &own.store,
             states_path: text(get(msg, "states")).unwrap_or(""),

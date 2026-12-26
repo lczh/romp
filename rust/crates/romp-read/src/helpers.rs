@@ -228,7 +228,7 @@ impl World<'_> {
         if self.store.is_none() {
             return Ok(HashMap::new());
         }
-        awaiting::placed_tops(self.typed.clone()?, self.typed_store()?, self.store(), &ids)
+        awaiting::placed_tops(self.typed.clone()?, self.typed_store()?, self.store(), &ids, get(self.mem, "launched"))
     }
 
     /// kernel._awaiting_task_descs, or the services beside them.

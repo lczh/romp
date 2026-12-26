@@ -64286,12 +64286,13 @@ def build_timeline(now, live_map=None, with_bars=True, live_only=False):
                 branch_of[_k["sid"]] = {"fromId": _psid, "t": _k["t"], "cut": _k.get("cut") or ""}
     _rs = _rust_shadow() if with_bars else None      # the other side makes a row, and the whole frame, now and then (compared, never sent)
     _noted = {"note": {}} if _rs is not None and not live_only and _rs.timeline_begin() else {}    # the frame first: a row asked about keeps it busy
+    _rs_due = _rs.row_due([s["sid"] for s in alive if live_map.get(s["sid"]) is not None]) if _rs is not None else None
     for s in alive:
         sid, name = s["sid"], s["name"]
         lane_t0 = time.time()                        # before the lane's first read (its goals): what changes after may be another version
         tm = live_map.get(sid)
         live = tm is not None
-        _rs_row = _rs.row_begin(sid) if _rs is not None else None
+        _rs_row = _rs.row_begin(sid) if sid == _rs_due else None
         hexcol = (tm and tm["color"]) or (_name_color(sid) or {}).get("bg", "#888888")
         goals, gfault = jd.load_goals_shared_or_fault(sid)   # read-only view (seams + judging marks); a FAULT (row
         if gfault is not None:                       # filed) → None: this lane renders without goal-derived data

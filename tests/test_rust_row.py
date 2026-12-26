@@ -96,7 +96,7 @@ class Rows(ts.MessagesNotYetOnDisk):
             tm = self.live[sid] = dict(self.live[sid], model=r.choice(("claude-opus-5-6", "Fable 5.2", "sonnet", "haiku-4", "odd", "")), effort=r.choice(("high", " Ultracode", "max", "", "odd")),
                                        context=r.choice((None, 0, 12, 69.9, 70, 88, 140)), modelFallback=r.choice((None, "opus")), subagents=r.choice((None, [], [{"agentId": "a" + "1" * 16, "type": "Explore", "since": t}])),
                                        state=r.choice(("idle", "idle", "working", "picker", "permission", "retrying", "compacting")), since=r.choice((t, t, None, float(t))))
-            quiet = scene is not None or r.random() < 0.3                       # nothing runs and no hook spoke: what the cards say decides
+            quiet = scene is not None or r.random() < 0.2                       # nothing runs and no hook spoke: what the cards say decides
             if quiet:
                 tm.update(state="idle", subagents=None, bgTasks=[])
             if scene == "a command of a blocked card":
@@ -118,10 +118,11 @@ class Rows(ts.MessagesNotYetOnDisk):
                 "createdT": t - 9, "anchorUuid": r.choice((None, "u1"))} for i in range(r.randrange(3))]}))
             (jd.STATE / "episodes" / (sid + ".jsonl")).write_text("".join(json.dumps({"head": r.choice(("h", "h", None)), "fsid": sid, "t": r.choice((t + i, None))}) + "\n" for i in range(r.randrange(4))))
         jd._episode_memo.clear()
-        km._task_seg_cache.clear()                         # where a command was last seen: each round's transcript is another, with the same names
-        with mock.patch.object(km, "_colormap", lambda: r.choice(["viridis", "plasma"])):
-            frame = km.build_timeline(NOW + r.choice((0, 7)), self.live)
-        self.rest()
+        # where a command was last seen is remembered from round to round, and each transcript is another: launches leave them as after a /clear
+        for _ in fm.SIDS:                                  # a row a build: the sessions take turns
+            with mock.patch.object(km, "_colormap", lambda: r.choice(["viridis", "plasma"])):
+                frame = km.build_timeline(NOW + r.choice((0, 7)), self.live)
+            self.rest()
         for x in frame["sessions"]:
             self.seen["state " + x["state"]] += 1
             self.seen["waits " + str(x["awaitingKind"])] += 1
@@ -135,12 +136,98 @@ class Rows(ts.MessagesNotYetOnDisk):
     def test_random_rows_are_the_kernels_to_the_byte(self):
         r = random.Random(int(os.environ.get("ROMP_FUZZ_SEED", "5")))
         self.rounds(r.randrange(999), ROUNDS, "on", lambda: self.round(r))
-        self.assertEqual(self.counts(), ({"row same": 3 * ROUNDS}, {}), (jd.STATE / rsh.LOG).read_text()[-900:] if (jd.STATE / rsh.LOG).exists() else "")
+        n, why = self.counts()
+        # a transcript written anew in place, as no session's is, is refused now and then: no difference, and few
+        refused = n.pop("row refused", 0)
+        self.assertEqual((n, [w for w in why if not w.startswith("the live messages")]), ({"row same": 3 * ROUNDS - refused}, []), (jd.STATE / rsh.LOG).read_text()[-900:] if (jd.STATE / rsh.LOG).exists() else "")
+        self.assertLessEqual(refused, ROUNDS // 20)
         if ROUNDS >= 60:
             missing = {k for k in ("clearing", "compacting", "interrupting", "blocked", "needsInput", "retrying", "working", "awaitingBg", "ready") if not self.seen["state " + k]}
             self.assertEqual(missing, set(), dict(self.seen))
             self.assertEqual([k for k in ("waits peer", "waits task", "waits agents", "waits mixed", "why delegated", "awaitingPeers", "awaitingTasks", "awaiting", "compacting", "clears", "comments") if not self.seen[k]],
                              [], dict(self.seen))
+
+    def asked(self):
+        """Whose rows were asked about, in order."""
+        got, real = [], rsh.Shadow.row
+
+        def noted(sh, note, sid, *a):
+            got.append(sid); real(sh, note, sid, *a)
+        p = mock.patch.object(rsh.Shadow, "row", noted); p.start(); self.addCleanup(p.stop)
+        return got
+
+    def begin(self, word="on"):
+        for p in (mock.patch.object(km, "_live_map", lambda: self.live), mock.patch.dict(os.environ, {"ROMP_READ_BIN": str(REAL)})):
+            p.start(); self.addCleanup(p.stop)
+        self.word(word)
+
+    def test_every_living_session_has_its_turn_at_the_pace_it_ships_with(self):
+        """One dead lane stands first: it takes no turn. While parts are served too, a tenth as often, of the sessions the process holds."""
+        got, clock = self.asked(), [1000.0]
+        self.begin()
+        dead, *alive = fm.SIDS
+        self.live.pop(dead, None)
+        rows = {s["sid"]: s for s in km._timeline_sessions(NOW, dict(self.live, **{dead: self._row()}))}
+        with mock.patch.object(rsh, "ROW_S", 1.0), mock.patch.object(rsh.time, "monotonic", lambda: clock[0]), mock.patch.object(km, "_timeline_sessions", lambda *a, **k: [rows[s] for s in fm.SIDS]):
+            for word, step in (("on", 1.05), ("serve", 10.5)):
+                self.word(word); self.sh.enabled()
+                del got[:]
+                for _ in range(6):
+                    clock[0] += step
+                    self.sh.warm.update(fm.SIDS)               # as the feed's parts leave it: a process just begun holds none
+                    km.build_timeline(NOW, self.live); self.rest()
+                    km.build_timeline(NOW, self.live); self.rest()      # another within the interval asks nothing
+                self.assertEqual(got, (alive * 3 if got[0] == alive[0] else alive[::-1] * 3), word)
+        self.assertTrue(until(lambda: self.sh.n["row same"] == 12), self.sh.report())
+
+    def test_a_store_that_is_refused_refuses_the_row(self):
+        self.begin()
+        sid = fm.WEB
+        self._publish_raw(sid, "wire it", blocked=False)
+        jd._overrides_dir().mkdir(exist_ok=True)
+        (jd._overrides_dir() / (sid + ".jsonl")).write_text(json.dumps({"t": NOW, "op": "restore", "nodes": {sid + ":gone": {"id": sid + ":gone"}}}) + "\n")
+        with mock.patch.object(self.sh, "row_due", lambda sids: sid):
+            self.sh.enabled(); km.build_timeline(NOW, self.live); self.rest()
+        self.assertEqual(self.counts()[0], {"row refused": 1}, self.sh.report())
+
+    def test_a_command_whose_launch_left_the_transcript_stays_on_its_card(self):
+        """After a /clear the transcript is another and the command runs on: the row and the feed's card both say so, here and there."""
+        self.begin()
+        sid = fm.WEB
+        body = self.tpath[sid].read_text()
+        self.say(sid, 61, type="assistant", message={"role": "assistant", "model": "m", "stop_reason": "end_turn", "content": [{"type": "tool_use", "id": "k9", "name": "Bash", "input": {"command": "serve", "run_in_background": True}}]})
+        self.cards(random.Random(1), sid, "a command of a blocked card")
+        self.live[sid] = dict(self._row(), state="idle", since=NOW - 50, bgTasks=[{"toolUseId": "k9", "taskId": "b9", "desc": "serve", "type": "shell", "since": NOW - 60}])
+        says = []
+        with mock.patch.object(self.sh, "row_due", lambda sids: sid):
+            for gone in (False, True):
+                if gone:
+                    self.tpath[sid].write_text(body)
+                self.feed(); self.rest()
+                frame = km.build_timeline(NOW, self.live); self.rest()
+                says.append(next(x["awaitingItems"] for x in frame["sessions"] if x["id"] == sid))
+        self.assertEqual(says, [[], []], "placed on its card, it is no wait")
+        self.assertEqual({k: v for k, v in self.sh.n.items() if k in ("row same", "row diff", "entry diff")}, {"row same": 2}, self.sh.report())
+        km._task_seg_cache.clear(); km._BG_TOPS_CACHE.clear()     # as after a restart of the kernel: nobody remembers, and it is waited for
+        frame = km.build_timeline(NOW, self.live)
+        self.assertEqual(len(next(x["awaitingItems"] for x in frame["sessions"] if x["id"] == sid)), 1)
+
+    def test_a_click_or_a_compaction_that_comes_meanwhile_is_no_difference(self):
+        self.begin()
+        sid, real = fm.WEB, km._merge_live_atoms
+
+        def later(set_):
+            def merge(p, s, *a, **k):
+                if s == sid:
+                    set_()
+                return real(p, s, *a, **k)
+            return merge
+        for set_ in (lambda: self.word_of.update({sid: True}), lambda: km._interrupt_clicked.update({sid: NOW}), lambda: km._compact_clicked.update({sid: NOW})):
+            self.word_of.clear(); km._interrupt_clicked.pop(sid, None); km._compact_clicked.pop(sid, None)
+            with mock.patch.object(self.sh, "row_due", lambda sids: sid), mock.patch.object(km, "_merge_live_atoms", later(set_)):
+                self.sh.enabled(); km.build_timeline(NOW, self.live); self.rest()
+        km._interrupt_clicked.pop(sid, None)
+        self.assertEqual(self.counts()[0], {"row raced": 3})
 
 
 if __name__ == "__main__":
