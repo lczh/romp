@@ -209,7 +209,7 @@ class NumbersFromBefore(unittest.TestCase):
         self.assertEqual(self._answer(self.idle, _saved(57)), (2, 0), "it may be from before the reset")
         self.assertEqual(self._answer(self.idle, _saved(8), after=3700), (8, 0), "no older than the reading on file")
 
-    def _turn(self, s, replay):
+    def _turn(self, s, replay, written=None):
         """A turn as the session's host hands it over: the reply, then the result record with its journal tag."""
         async def noop():
             pass
@@ -217,21 +217,42 @@ class NumbersFromBefore(unittest.TestCase):
         async def go():
             self._reply(s)
             s._host = types.SimpleNamespace(hello=None, journal_dir=None,
-                                            result_tags=collections.deque([{"offset": 7, "replay": replay}]))
+                                            result_tags=collections.deque([dict(
+                                                {"offset": 7, "replay": replay}, **({"replied": written} if written else {}))]))
             s._do_refresh_context = s._do_refresh_usage = noop
             s._on_message(_Result(), _Reply, _Result, _Never)
             await asyncio.sleep(0)
         asyncio.run(go())
         del s._do_refresh_usage, s._do_refresh_context
 
-    def test_a_reply_handed_over_again_after_a_restart_is_not_news(self):
-        # a restarted kernel gets the last records again: an idle session's reply from before the reset arrives now
+    def test_a_reply_handed_over_again_after_a_restart_is_as_old_as_its_record(self):
+        # a restarted kernel gets the records it had not acknowledged: they arrive now and were written earlier, by a
+        # session idle since before the reset, or by one whose turn ended while no kernel ran
+        def iso(ago):
+            return sb.time.strftime("%Y-%m-%dT%H:%M:%S.250Z", sb.time.gmtime(self.clock - ago))
         self._answer(self.busy, _served(2))
         self.clock += 60
-        self._turn(self.idle, replay=True)
-        self.assertEqual(self._answer(self.idle, _remembered(57)), (2, 0))
+        for written in (None, "no time", iso(3600)):
+            self._turn(self.idle, replay=True, written=written)
+            self.assertEqual(self._answer(self.idle, _remembered(57), after=1), (2, 0), written)
+        self._turn(self.idle, replay=True, written=iso(20))
+        self.assertEqual(self._answer(self.idle, _remembered(3), after=1), (3, 0), "written after the reading on file")
         self._turn(self.idle, replay=False)
-        self.assertEqual(self._answer(self.idle, _remembered(3)), (3, 0), "a live turn's reply is")
+        self.assertEqual(self._answer(self.idle, _remembered(4)), (4, 0), "a live turn's reply is of now")
+
+    def test_the_transport_names_when_a_replayed_turn_was_answered(self):
+        ht = load_source("romp_host_transport_replied", os.path.join(os.path.dirname(HERE), "kernel", "host_transport.py"))
+        t = ht.HostTransport.__new__(ht.HostTransport)
+        t.replay_end, t.result_tags = 10, collections.deque()
+        t._tag(1, {"type": "result"})
+        t._tag(2, {"type": "assistant", "timestamp": "2027-03-01T10:00:00.000Z", "message": {"model": "claude-opus-4-8"}})
+        t._tag(3, {"type": "assistant", "timestamp": "2027-03-01T10:00:09.000Z", "message": {"model": "<synthetic>"}})
+        t._tag(4, {"type": "assistant", "message": "not a record"})
+        t._tag(5, {"type": "result"})
+        t._tag(11, {"type": "result"})
+        self.assertEqual(list(t.result_tags), [{"offset": 1, "replay": True},
+                                               {"offset": 5, "replay": True, "replied": "2027-03-01T10:00:00.000Z"},
+                                               {"offset": 11, "replay": False}], "a live result is dated by its arrival")
 
     def _polls(self, answers, n):
         """refresh_usage n times, a minute apart, each session answering what `answers` holds for it; who was asked."""

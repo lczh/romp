@@ -13275,7 +13275,8 @@ class SdkSession:
             # left its tag at the head and every later result read the PREVIOUS record's tag for the transport's life
             self._result_tag = self._spend_result_tag()
             if (self._result_tag or {}).get("replay"):
-                self._usage_heard_at = 0.0       # a host's replay: the replies before it are from an earlier moment, not now
+                # a host's replay: the reply before it is handed over now and was written earlier, at a time the tag names
+                self._usage_heard_at = float(_record_epoch(self._result_tag.get("replied")) or 0)
         if getattr(self, "_untaken", None) is not None \
                 and self._untaken_taken(msg, AssistantMessage, ResultMessage, SystemMessage):
             # the CLI took the last fed text (_untaken_taken, the turn-boundary road): the next queued text can go
