@@ -41,7 +41,7 @@ fn with(base: &Value, more: Vec<(&str, Value)>) -> Value {
 /// `ask`: what `frame::compose` is asked with, but for the lanes' rows, bars, marks and prompts; `sessions`, one each in the page's
 /// order: `{"sid", "about", "lane", "row"}` of a living one, the questions `answer` takes with `lastT` and `compactions` left out of the
 /// row's, or `{"sid", "kept": {"row", "bars", "marks", "prompts"}}`, for one that has ended or cannot be asked about.
-pub fn page(ask: &Value, logs: &mut frame::Logs, answer: &mut dyn FnMut(&Value) -> Answer) -> Result<(String, usize), Not> {
+pub fn page(ask: &Value, answer: &mut dyn FnMut(&Value) -> Answer, make: impl FnOnce(&Value, &frame::Page) -> Result<String, String>) -> Result<(String, usize), Not> {
     let (mut rows, mut turns, mut stood) = (Vec::new(), Vec::new(), 0);
     for one in list(get(ask, "sessions")) {
         let sid = text(get(one, "sid")).ok_or(no("a session without its id"))?;
@@ -71,5 +71,5 @@ pub fn page(ask: &Value, logs: &mut frame::Logs, answer: &mut dyn FnMut(&Value) 
         write_value(&mut sessions, row);
     }
     let page = frame::Page { lanes, turns, sessions: Some(sessions + "]"), ..frame::Page::default() };
-    frame::compose(logs, ask, &page).map(|text| (text, stood)).map_err(Not::Refused)
+    make(ask, &page).map(|text| (text, stood)).map_err(Not::Refused)
 }

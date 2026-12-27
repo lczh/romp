@@ -4609,6 +4609,55 @@ Most of the hand-over was one list: the host's sleeps, some 900 pairs, along wit
 
 A page none of whose lanes moved takes 5 ms: the rows, the band and writing 1.1 MB.
 
-**Memory.** Kept as decoded the lanes took 47 MB more; as they are kept now they are 3 MB. The footprint of the replay stands some 25 MB above the one before all the same (267 for 243 after 40 pages, the peaks alike after 8). It is no data: `vmmap` has it as empty blocks the allocator holds on to. Taking the thousands of small texts into one block, which was to cure that, changed nothing.
+**Memory.** Kept as decoded the lanes took 47 MB more; as they are kept now they are 3 MB. The footprint of the replay stands 20 MB above the one before all the same (263 for 243 after 40 pages). `vmmap` has it as empty blocks the allocator holds on to; what leaves them is not found.
 
 **Checks.** The pages of the replay and 100 random ones a run are the kernel's to the byte, as are 4,500 random frames. A lane is made anew for each thing it is made of and stands otherwise: each of the six conditions taken out is found by the test, one of them only once the test no longer had a live message in the way.
+
+**The review** (nine random walks of some 200 steps over everything a lane is made of, about 1,200 pages and 239 feed parts between them, all Python's) found nothing served wrong, and this beside:
+- A lane's texts were cut to their size once made. macOS keeps the piece cut off as an empty block that fits no later lane: with one lane of 2.4 MB of prompts made anew for each page the process went from 30 to 168 MB in 60 pages. Without the cut it stands at 23.
+- A verdict written without its time refused the page, where Python lets it fall at the horizon.
+- A sleep the log could not take was never written again, and every page was refused from then on. It goes with the next one now.
+- Nothing noticed when the place a fork begins at, or how many sleeps the kernel knew of, was left out. Both have a test now.
+
+## M2.21: the timeline's page drawn (2026-12-26)
+
+**The question.** The page of M2.19 was made to be held against Python's. What does it take to send it?
+
+**How.** Not the whole page and not the connection. The kernel keeps a page as it sends it, by the entry (a bar, a judge's call, an arrow, each as text under the key the browser knows it by), and works out from that what each browser lacks. So `romp-read` answers with the entries that moved since the page the kernel holds (`draw.rs`), the lanes none of whose entries moved by name alone, and the kernel puts the page together from both (`_timeline_take`). Everything after that, who is sent what, stays as it was.
+
+For a living session the kernel says which parse it stands on, the live messages, the live row, the clicks, and the eleven fields of its row that only its memory has (`_timeline_given`, from which its own row is made too); it makes no bars, no state, no waits, no band. A lane that has ended goes along as it is kept, and that of a session the process does not hold or has refused as the kernel makes it. `build_timeline` stands behind the whole.
+
+A page to be compared is `raced` when a file moved while Python made it. One to be sent is not: it says what the files say when it is drawn, and the kernel's own signature has the next one follow. But for a transcript: the page stands on the parse the kernel has, so a line written since has it asked for once more.
+
+Every hundred seconds the two pages are made one after the other and held together, entry by entry. Where they differ both are made once more, Python's between two drawings: two that are alike say that nothing moved, and if Python's is another still the drawing ends.
+
+**What it gave**, over a replayed night of eleven sessions:
+
+| | Python | drawn |
+|---|---|---|
+| the kernel's own time for a page | 13.3 ms | 4.0 ms |
+| from asking to having it | 13.3 ms | 14.4 ms |
+| the first page | 306 ms | 80 ms |
+
+The kernel's other threads run while it waits.
+
+**Checks.** Fifteen of fifteen replayed pages the same, and some 6,000 random ones over eleven seeds, entry by entry; so is what a browser is sent of them, whole and as changes. Six mistakes planted in `draw.rs`: two found at first. The rest need two bars of one id, which only a turn the computer slept in has; such turns, and random lanes with ids there twice, missing and empty, find all six.
+
+**The review** (1,000 random pages of its own, 6,500 builds with three threads asking, the setting changing and the process killed) found no page wrong, and that the drawing would not have lasted:
+- One living session the process did not hold sent every page back to Python, for as long as it was silent: one muted, one with no transcript, all of them after the process had ended once. Its lane alone is Python's now, and it is read.
+- The page compared every hundred seconds was not the one that is sent: a fault in what the kernel hands over or puts together was seen by nobody. It is the one sent now.
+- A process always late held the pusher half a second at every page. It is left alone for five seconds, then ten, up to ten minutes.
+- Ten mistakes in what the kernel hands over went unnoticed by the tests. With calls in flight, threads, forks, flags and ended lanes that move among the random sessions, those ten and eight more are found.
+
+**The second review** (two readers; 9,400 checked pages, rows before and after `build_timeline` was split the same bytes over 800 steps) again found no page wrong, and five more ways the drawing would have stopped or been stopped:
+- The question to read a session could be put out of a full queue, and no page was asked for while its answer was waited for: for good. The wait has an end now.
+- A session refused for its lane or row was asked about again as soon as its part of the feed was answered, and cost every page. Only a page lifts that now.
+- The check could call a difference what was Python's own first look at the subagents' folder in that cycle.
+- It did not see a number where a truth value stood, keys in another order, the frame a new browser is sent, or a page always one behind.
+- An ended session with a fault in its files, which is never kept, cost each page twice.
+
+**The last review**, of the answers to that one, found the worst of them all: the rests doubled without a bound, and after 1,024 failures in a row, a week, the number no longer fitted: the pane would have stood still, Python's page and all. It also found a rest at each bell clicked while an ended session is shown, a second try that waited behind a session being read, and that the setting written again did not begin anew. Raced checks are 2 to 4 in a hundred with sessions writing up to 30 lines a second: eight in a row by chance do not happen. What is refused, and a tree that differs, is written down once for each session and kind of cause, with `on` and `serve` too.
+
+**What still sends a page to Python for as long as it lasts:** half an emoji in a living session's prompts or anywhere in the postal log (JavaScript writes one when it cuts a text inside it; none in this machine's 3,594 transcripts), and an ended session with a fault in its files. The rests keep that cheap.
+
+**What is left.** The 4 ms are the facts of eleven sessions: some 400 questions to the file system, about flags, stamps and logs, and the paths for them. The question is 70 KB and the answer 25 to 240; neither is a quarter of the time.

@@ -326,7 +326,8 @@ struct Mark {
     /// As `whose` has it.
     sid: Span,
     judge: Span,
-    t: Num,
+    /// None: a verdict that was written without one, which no horizon takes in.
+    t: Option<Num>,
     /// The kind, and the text cut to what is shown; None: no text at all, for a call that would show it.
     kind: Option<Span>,
     said: Option<Span>,
@@ -337,10 +338,14 @@ struct Mark {
 #[derive(Default)]
 pub struct Lane {
     bars: String,
+    /// Where each bar stands among them, and its id.
+    each: Vec<(Span, Option<Span>)>,
+    /// Two bars have one id, or one has none: their keys depend on where the lane stands (`draw`).
+    pub odd: bool,
     words: String,
     /// The judges, kinds and sessions among the words, each there once.
     known: Vec<Span>,
-    /// When each bar begins, its id, and what it shows of its prompt where the whole one is not at hand; by time.
+    /// When each bar begins, its id, and what it shows of its prompt; by time.
     begun: Vec<(Num, Span, Span)>,
     /// The first bar each message is named by.
     named: Vec<(Span, Num)>,
@@ -373,7 +378,7 @@ impl Lane {
     }
 
     fn mark(&mut self, m: &Value) -> Result<Mark, String> {
-        let (Some(sid), Some(t)) = (text(get(m, "sid")), num(get(m, "t"))) else { return Err("a mark without its session or time".into()) };
+        let (sid, t) = (text(get(m, "sid")).ok_or("a mark without its session")?, num(get(m, "t")));
         let (sid, judge) = whose(sid, get(m, "judge"));
         let kind = str_or(get(m, "kind")).ok().map(|k| self.once(&k)).transpose()?;
         let said = str_or(get(m, "text")).ok().map(|t| self.put(first(&t, TEXT_MOST))).transpose()?;
@@ -382,20 +387,23 @@ impl Lane {
 
     /// Of its bars, and the prompts by bar.
     pub fn of(bars: &Value, prompts: &Value) -> Result<Lane, String> {
-        let mut lane = Lane { bars: dumps(bars), ..Lane::default() };
-        let mut told: HashMap<&str, Span> = HashMap::new();
+        let mut lane = Lane::default();
         if let Value::Object(p) = prompts {
             for (id, whole) in p {
                 let whole = text(whole).ok_or("a prompt that is no text")?;
-                let (at, said) = (lane.put(id)?, lane.put(whole)?);
-                lane.prompts.push((at, said));
-                if !whole.is_empty() {
-                    told.insert(id, at);
-                }
+                let said = (lane.put(id)?, lane.put(whole)?);
+                lane.prompts.push(said);
             }
         }
-        let mut named: HashMap<&str, usize> = HashMap::new();
+        let (mut named, mut ids): (HashMap<&str, usize>, HashSet<&str>) = (HashMap::new(), HashSet::new());
+        lane.bars.push('[');
         for bar in list(bars) {
+            if lane.bars.len() > 1 {
+                lane.bars.push_str(", ");
+            }
+            let from = lane.bars.len();
+            write_value(&mut lane.bars, bar);
+            let wrote = (from, lane.bars.len());
             let at = num(get(bar, "start")).ok_or("a bar without its start")?;
             let mids = if truthy(get(bar, "d")) { get(bar, "d") } else { get(bar, "mids") };
             for mid in list(mids).iter().filter_map(text) {
@@ -410,17 +418,22 @@ impl Lane {
                 }
             }
             let id = text(get(bar, "id")).unwrap_or("");
-            let (id, shown) = match told.get(id) {
-                Some(at) => (*at, (0, 0)),
-                None => {
-                    let q = [get(bar, "q"), get(bar, "prompt")].into_iter().find(|v| truthy(v)).and_then(text).unwrap_or("");
-                    (lane.put(id)?, lane.put(q)?)
-                }
-            };
+            let shown = [get(bar, "q"), get(bar, "prompt")].into_iter().find(|v| truthy(v)).and_then(text).unwrap_or("");
+            let (id, shown) = (lane.put(id)?, lane.put(shown)?);
             lane.begun.push((at, id, shown));
+            let own = text(get(bar, "id")).filter(|t| !t.is_empty());
+            lane.odd |= own.is_none_or(|t| !ids.insert(t));
+            let small = |n: usize| u32::try_from(n).map_err(|_| "a lane of more than 4 GB".to_string());
+            lane.each.push(((small(wrote.0)?, small(wrote.1)?), own.map(|_| id)));
         }
+        lane.bars.push(']');
         lane.begun.sort_by(|a, b| a.0.py_cmp(b.0));
         Ok(lane)
+    }
+
+    /// Its bars one by one: the id and the text.
+    pub fn each(&self) -> impl ExactSizeIterator<Item = (Option<&str>, &str)> {
+        self.each.iter().map(|(at, id)| (id.map(|i| self.word(i)), &self.bars[at.0 as usize..at.1 as usize]))
     }
 
     /// The captioner's marks, and the other judges', `[chosen by, mark]` each.
@@ -434,7 +447,6 @@ impl Lane {
             let (at, m) = (num(at).ok_or("a mark chosen by no time")?, self.mark(m)?);
             self.others.push((Some(at), m));
         }
-        self.trim();
         Ok(self)
     }
 
@@ -447,14 +459,9 @@ impl Lane {
         Ok(self)
     }
 
-    fn trim(&mut self) {
-        (self.words.shrink_to_fit(), self.known.shrink_to_fit(), self.begun.shrink_to_fit(), self.named.shrink_to_fit(), self.prompts.shrink_to_fit(), self.captions.shrink_to_fit(), self.others.shrink_to_fit());
-        self.bars.shrink_to_fit();
-    }
-
     /// kernel._judging_assemble: of the marks those since the horizon, of the captioner's the last of them.
     fn marks(&self, t0: Num) -> impl Iterator<Item = (&Lane, &Mark)> {
-        let captions: Vec<&Mark> = self.captions.iter().filter(|m| !m.t.py_lt(t0)).collect();
+        let captions: Vec<&Mark> = self.captions.iter().filter(|m| m.t.is_some_and(|t| !t.py_lt(t0))).collect();
         let from = captions.len().saturating_sub(CAPTIONS);
         captions.into_iter().skip(from).chain(self.others.iter().filter(move |(at, _)| at.is_none_or(|t| !t.py_lt(t0))).map(|(_, m)| m)).map(move |m| (self, m))
     }
@@ -507,15 +514,15 @@ fn js_num(v: Num) -> String {
 
 /// kernel._run_judging and _compact_judging: every judge call where it ran, with the words of the newest mark of the same judge
 /// up to then, by lane; the calls still running after them.
-fn band<'a>(usage: &Usage, ask: &Value, made: impl Iterator<Item = (&'a Lane, &'a Mark)>, lanes: &Lanes, t0: Num) -> Result<Value, String> {
-    let mut marks: HashMap<(&str, &str), Vec<(&Lane, &Mark)>> = HashMap::new();
+fn band<'a>(usage: &Usage, ask: &Value, made: impl Iterator<Item = (&'a Lane, &'a Mark)>, lanes: &Lanes, t0: Num) -> Result<Vec<(String, Vec<Value>)>, String> {
+    let mut marks: HashMap<(&str, &str), Vec<(Num, &Lane, &Mark)>> = HashMap::new();
     for (lane, m) in made {
-        marks.entry((lane.word(m.sid), lane.word(m.judge))).or_default().push((lane, m));
+        marks.entry((lane.word(m.sid), lane.word(m.judge))).or_default().push((m.t.ok_or("a mark without its time")?, lane, m));
     }
-    marks.values_mut().for_each(|v| v.sort_by(|a, b| a.1.t.py_cmp(b.1.t)));
+    marks.values_mut().for_each(|v| v.sort_by(|a, b| a.0.py_cmp(b.0)));
     let words = |key: &(String, String), upto: Num| {
-        match marks.get(&(key.0.as_str(), key.1.as_str())).and_then(|v| v[..v.partition_point(|(_, m)| m.t.py_cmp(upto) != Ordering::Greater)].last()) {
-            Some((lane, m)) => {
+        match marks.get(&(key.0.as_str(), key.1.as_str())).and_then(|v| v[..v.partition_point(|(t, ..)| t.py_cmp(upto) != Ordering::Greater)].last()) {
+            Some((_, lane, m)) => {
                 let word = |at: Option<Span>| at.map(|at| lane.word(at).to_string()).ok_or("a mark's kind or text that is no text");
                 Ok::<_, String>((word(m.kind)?, word(m.said)?))
             }
@@ -573,7 +580,7 @@ fn band<'a>(usage: &Usage, ask: &Value, made: impl Iterator<Item = (&'a Lane, &'
         });
         by[i].1.push(c);
     }
-    Ok(Value::Object(by.into_iter().map(|(k, v)| (k, Value::Array(v))).collect()))
+    Ok(by)
 }
 
 /// What the lanes give the page.
@@ -605,10 +612,18 @@ impl<'a> Page<'a> {
     }
 }
 
-/// The frame, as text. `ask`: `now`; `t0`, where the horizon stands; `clock`, the band's own; `cmap`, a colormap's name; `mail`, `[path,
+/// What is made here of a page beside its lanes and rows.
+pub struct Made {
+    /// The arrows, and the band by lane.
+    pub messages: Vec<Value>,
+    pub judging: Vec<(String, Vec<Value>)>,
+    pub sweep: Value,
+}
+
+/// `ask`: `now`; `t0`, where the horizon stands; `clock`, the band's own; `cmap`, a colormap's name; `mail`, `[path,
 /// records]`; `usage`, `[path, bytes]`; `captions` of mail by id; `anchors`, a comment thread's `[parent, time, name]`; `runs`, the
-/// calls in flight; `keys`, the frame's in order; `frame`, the values not made here.
-pub fn compose(logs: &mut Logs, ask: &Value, page: &Page) -> Result<String, String> {
+/// calls in flight.
+pub fn make(logs: &mut Logs, ask: &Value, page: &Page) -> Result<Made, String> {
     let t0 = num(get(ask, "t0")).ok_or("no horizon")?;
     let lanes = Lanes { live: page.lanes.iter().filter(|l| l.2).map(|l| l.0).collect(), names: page.lanes.iter().map(|l| (l.0, l.1)).collect() };
     let ([mail, Value::Int(records)], [usage, Value::Int(bytes)]) = (list(get(ask, "mail")), list(get(ask, "usage"))) else {
@@ -620,10 +635,16 @@ pub fn compose(logs: &mut Logs, ask: &Value, page: &Page) -> Result<String, Stri
     logs.usage.bring(store, usage, (*bytes).max(0) as u64, t0)?;
     let mut messages = arrows(&logs.mail, ask, &lanes, t0)?;
     bind(&mut messages, page)?;
-    let messages = Value::Array(messages.into_iter().map(|(_, _, row)| obj(row)).collect());
+    let messages = messages.into_iter().map(|(_, _, row)| obj(row)).collect();
     let judging = band(&logs.usage, ask, page.all().flat_map(|lane| lane.marks(t0)), &lanes, t0)?;
     let stops = stops_for(text(get(ask, "cmap")));
-    let sweep: Value = Value::Array([0.12, 0.34, 0.56, 0.78, 1.0].iter().map(|v| Value::Array(ramp(*v, stops).iter().map(|c| Value::Int(*c)).collect())).collect());
+    let sweep = Value::Array([0.12, 0.34, 0.56, 0.78, 1.0].iter().map(|v| Value::Array(ramp(*v, stops).iter().map(|c| Value::Int(*c)).collect())).collect());
+    Ok(Made { messages, judging, sweep })
+}
+
+/// The frame, as text: over what `make` asks for, `keys`, the frame's in order; `frame`, the values not made here.
+pub fn compose(logs: &mut Logs, ask: &Value, page: &Page) -> Result<String, String> {
+    let made = make(logs, ask, page)?;
     let mut out = String::with_capacity(page.turns.iter().map(|(_, lane)| lane.bars.len()).sum::<usize>() * 5 / 4 + (1 << 16));
     out.push('{');
     for (i, k) in list(get(ask, "keys")).iter().filter_map(text).enumerate() {
@@ -646,16 +667,41 @@ pub fn compose(logs: &mut Logs, ask: &Value, page: &Page) -> Result<String, Stri
                 }
                 out.push('}');
             }
-            "messages" => write_value(&mut out, &messages),
-            "judging" => write_value(&mut out, &judging),
-            "cmapGrad" => write_value(&mut out, &sweep),
-            "sessions" if page.sessions.is_some() => out.push_str(page.sessions.as_deref().unwrap_or("")),
-            k => {
-                let Value::Object(given) = get(ask, "frame") else { return Err("no values beside".into()) };
-                write_value(&mut out, given.iter().find(|(n, _)| n == k).map(|(_, v)| v).ok_or_else(|| format!("no value for the frame's {k}"))?);
+            "messages" => write_list(&mut out, &made.messages),
+            "judging" => {
+                out.push('{');
+                for (i, (sid, calls)) in made.judging.iter().enumerate() {
+                    if i > 0 {
+                        out.push_str(", ");
+                    }
+                    write_str(&mut out, sid);
+                    out.push_str(": ");
+                    write_list(&mut out, calls);
+                }
+                out.push('}');
             }
+            "cmapGrad" => write_value(&mut out, &made.sweep),
+            "sessions" if page.sessions.is_some() => out.push_str(page.sessions.as_deref().unwrap_or("")),
+            k => write_value(&mut out, given(ask, k)?),
         }
     }
     out.push('}');
     Ok(out)
+}
+
+fn write_list(out: &mut String, of: &[Value]) {
+    out.push('[');
+    for (i, v) in of.iter().enumerate() {
+        if i > 0 {
+            out.push_str(", ");
+        }
+        write_value(out, v);
+    }
+    out.push(']');
+}
+
+/// A value of the frame that came with the question.
+pub fn given<'a>(ask: &'a Value, k: &str) -> Result<&'a Value, String> {
+    let Value::Object(given) = get(ask, "frame") else { return Err("no values beside".into()) };
+    given.iter().find(|(n, _)| n == k).map(|(_, v)| v).ok_or_else(|| format!("no value for the frame's {k}"))
 }

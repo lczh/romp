@@ -22,7 +22,7 @@ km = load_source("romp_kernel_tlfade", os.path.join(BIN, "romp-kernel"))
 
 class TimelineIdleFade(unittest.TestCase):
     def test_timeline_fade_keys_on_the_derived_chip_not_the_raw_live_state(self):
-        src = inspect.getsource(km.build_timeline)
+        src = inspect.getsource(km._timeline_row)
         # the fade rides the derived chip `state` (from _session_chip), mirroring the chat tab's rule,
         # and `not live` keeps dead lanes dimmed as before
         self.assertIn(
@@ -41,9 +41,9 @@ class TimelineIdleFade(unittest.TestCase):
 
     def test_the_derived_state_is_computed_before_the_fade_uses_it(self):
         # build_timeline already derives the chip into `state`; the fade must read THAT, not re-derive
+        self.assertIn('state = _session_chip(sid, path, comp_sess, tm, now)', inspect.getsource(km._timeline_state))
         src = inspect.getsource(km.build_timeline)
-        self.assertIn('state = _session_chip(sid, s["path"], comp_sess, tm, now)', src)
-        self.assertLess(src.index('state = _session_chip('), src.index("faded = (not live)"),
+        self.assertLess(src.index('state, aw_open = _timeline_state('), src.index("_timeline_row(sid, name, s[\"path\"], tm, state,"),
                         "the fade must be computed after the derived chip it reads")
 
 

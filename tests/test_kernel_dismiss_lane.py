@@ -32,7 +32,7 @@ class DismissLane(unittest.TestCase):
         self.assertTrue(callable(km._dismiss_lane) and callable(km._undismiss_lanes))
 
     def test_build_timeline_filters_dead_dismissed_lanes_only(self):
-        src = inspect.getsource(km.build_timeline)
+        src = inspect.getsource(km._timeline_lanes)
         # the filter drops a sid ONLY when it's both dismissed AND currently dead (no live row for it),
         # so a revived sid comes back on its own
         self.assertIn('s["sid"] in _dismissed_lanes and live_map.get(s["sid"]) is None', src)
@@ -40,11 +40,11 @@ class DismissLane(unittest.TestCase):
     def test_build_timeline_sheds_records_on_revive(self):
         # the revive is the un-dismiss EVENT: a dismissed sid seen alive drops its durable record there,
         # so an old clear can never invisibly re-filter the session when it later dies again
-        self.assertIn("_undismiss_lanes(", inspect.getsource(km.build_timeline))
+        self.assertIn("_undismiss_lanes(", inspect.getsource(km._timeline_lanes))
 
     def test_the_filter_is_a_noop_when_nothing_is_dismissed(self):
         # guarded by `if _dismissed_lanes:` so the common (empty) case adds no per-build cost
-        self.assertIn("if _dismissed_lanes:", inspect.getsource(km.build_timeline))
+        self.assertIn("if _dismissed_lanes:", inspect.getsource(km._timeline_lanes))
 
     def test_ws_handler_records_a_dismissal_durably_and_pushes(self):
         # the dismissLane message persists the sid (not a bare in-memory add) + rebroadcasts so the

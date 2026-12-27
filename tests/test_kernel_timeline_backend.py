@@ -80,7 +80,7 @@ class TimelineLaneBackend(unittest.TestCase):
     def test_the_row_reads_the_field_through_the_tab_meta_helper(self):
         # the same helper the chat tab's meta uses, so a dead lane still reports which kind it was (its docstring)
         import inspect
-        self.assertIn('"backend": _session_backend(sid, tm),', inspect.getsource(km.build_timeline))
+        self.assertIn('"backend": _session_backend(sid, tm),', inspect.getsource(km._timeline_given))
 
 
 if __name__ == "__main__":

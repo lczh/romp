@@ -22,6 +22,7 @@
 mod awaiting;
 mod background;
 mod chat;
+mod draw;
 mod frame;
 mod helpers;
 mod inputs;
@@ -1101,6 +1102,7 @@ fn main() {
     let mut files = Files::default();
     let mut shared = Shared::none(String::new());
     let mut logs = frame::Logs::default();
+    let mut drawn: Option<draw::Drawn> = None;
     let (stdin, mut out) = (std::io::stdin().lock(), std::io::stdout().lock());
     for (tick, line) in stdin.lines().enumerate() {
         let Ok(line) = line else { return };
@@ -1122,9 +1124,10 @@ fn main() {
             }
             Ok(msg) if *get(&msg, "page") != Value::Null => {
                 // the whole timeline page from what only the kernel knows: every session's bars and row are made here
+                // with "draw": {"base": n} to be sent, as what moved since the page n (draw.rs), on a line of its own
                 let t0 = Instant::now();
                 let got = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    page::page(get(&msg, "page"), &mut logs, &mut |m| {
+                    page::page(get(&msg, "page"), &mut |m| {
                         // a page looks at all of them: none is parsed for it, and which was asked about longest ago stays so
                         let sid = text(get(m, "sid")).unwrap_or("").to_string();
                         let Some(used) = sessions.get(&sid).map(|x| x.used) else { return Answer { entry: "raced", ..Answer::none() } }; // put out since
@@ -1133,14 +1136,17 @@ fn main() {
                             x.used = used;
                         }
                         a
+                    }, |ask, page| match get(&msg, "draw") {
+                        Value::Null => frame::compose(&mut logs, ask, page),
+                        d => draw::draw(&mut drawn, num(get(d, "base")).map(|n| n.as_f64() as i64), &mut logs, ask, page),
                     })
                 }));
                 let a = match got {
-                    Ok(Ok((part, stood))) => Answer { part: Some(part), stood, entry: "given", ms: [0.0, t0.elapsed().as_secs_f64() * 1e3], ..Answer::none() },
+                    Ok(Ok((part, stood))) => Answer { part: Some(part), stood, entry: "given", head: get(&msg, "draw").clone(), ms: [0.0, t0.elapsed().as_secs_f64() * 1e3], ..Answer::none() },
                     Ok(Err(page::Not::Raced)) => Answer { entry: "raced", ..Answer::none() },
                     Ok(Err(page::Not::Refused(why))) => Answer::refused(why),
                     Err(_) => {
-                        (sessions, logs) = (HashMap::new(), frame::Logs::default());
+                        (sessions, logs, drawn) = (HashMap::new(), frame::Logs::default(), None);
                         Answer::refused("a panic".into())
                     }
                 };
