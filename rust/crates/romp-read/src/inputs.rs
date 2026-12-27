@@ -5,10 +5,10 @@
 //! The journal of the user's gestures is replayed onto the store at every load, and nearly always changes nothing: the save it
 //! was written beside survived. That much is decided here, row by row (judge._replay_overrides); a row that WOULD change the
 //! store is refused by name, because what follows it (the verdict fold, the rollup) is not ported.
-use crate::{get, int, list, s, text, truthy};
+use crate::{get, int, list, num, s, text, truthy};
 use romp_json::{Value, dumps};
 use romp_transcript::decode;
-use romp_views::record::OMap;
+use romp_views::record::{Num, OMap};
 use romp_views::snapshot::{CaptionRow, Store};
 use std::collections::HashMap;
 use std::os::unix::fs::MetadataExt;
@@ -46,7 +46,11 @@ pub struct Files {
     captions: Cache<OMap<CaptionRow>>,
     flags: Option<(Stamp, Result<Rc<Value>, String>)>,
     names: HashMap<String, (Stamp, Value)>,
+    slept: Option<(PathBuf, Stamp, Rc<Vec<Nap>>)>,
 }
+
+/// A sleep of the host, from when to when.
+pub type Nap = (Num, Num);
 
 /// Sessions' readings kept; past it all are let go and read again as asked for.
 const MOST: usize = 256;
@@ -109,6 +113,33 @@ fn lines(b: &[u8]) -> Result<Vec<&str>, String> {
         return Err("another line break".into());
     }
     Ok(t.lines().collect())
+}
+
+impl Files {
+    /// The host's sleeps, oldest first: as many as the kernel knew of, from the log it adds each to (kernel._record_suspend). A row
+    /// Python's reader passes over is passed over.
+    pub fn slept(&mut self, state: &Path, known: &Value) -> Result<(Rc<Vec<Nap>>, usize), String> {
+        let Value::Int(n) = known else { return Err("how often the host slept is no number".into()) };
+        let n = usize::try_from(*n).map_err(|_| "how often the host slept is below nothing")?;
+        if n == 0 {
+            return Ok((Rc::default(), 0));
+        }
+        let path = state.join("kernel-downtime.jsonl");
+        let now = stamp(&path);
+        if self.slept.as_ref().is_none_or(|(p, at, _)| *p != path || *at != now) {
+            let read = bytes(&path)?.unwrap_or_default();
+            let mut all = Vec::new();
+            for row in lines(&read)?.iter().filter_map(|l| decode(l.as_bytes()).ok()) {
+                match (get(&row, "start"), get(&row, "end")) {
+                    (Value::Null, _) | (_, Value::Null) => {}
+                    (a, b) => all.push(num(a).zip(num(b)).ok_or("a sleep's time is no number")?),
+                }
+            }
+            self.slept = Some((path, now, Rc::new(all)));
+        }
+        let all = self.slept.as_ref().map(|(_, _, v)| v.clone()).unwrap_or_default();
+        if all.len() < n { Err("the log of the host's sleeps is behind the kernel".into()) } else { Ok((all, n)) }
+    }
 }
 
 /// Ok when replaying the journal leaves the store as it is.

@@ -3713,7 +3713,19 @@ The snapshot's fields, all plain numbers (`ms` is milliseconds of wall time):
   holds `served`, `checks` (the one in sixteen), and why a part was not served:
   `serve busy`, `serve late`, `serve refused` and `serve left` (a refused login,
   which the kernel's own derivation marks). `serveMs` is the mean and the
-  longest time a served part took. `counts` holds
+  longest time a served part took. With `serve timeline` the timeline's page
+  comes from that process too: the kernel says what only it knows, and is told
+  the entries that changed since the page it holds (`drawn`; `drawMs` is the
+  time waited for them, during which the kernel's other threads run). It makes
+  the page itself where that fails (`undrawn`, by reason), and unless a file
+  had only just moved asks for none for five seconds, then ten, up to ten
+  minutes. The lane of a session the process does not hold, or refused a page
+  for, is the kernel's (`drawn lanes kept`): the first is read, one session at
+  a time, and the second tried again after two minutes, then four, up to an
+  hour. Every hundred seconds both make the page: `drawn same`, `drawn raced`
+  where something moved between the two, or `drawn diff`, which ends the
+  drawing (`why`) until the file is written again, as eight `raced` in a row
+  do. `counts` holds
   `derived` (parts the kernel derived), `answered`, and `same`/`diff` for the
   `tree` (the parsed transcript), the `inputs` (the goal stores, captions,
   names and flags, which it reads from their files too), the `entry` (the
@@ -3748,7 +3760,8 @@ The snapshot's fields, all plain numbers (`ms` is milliseconds of wall time):
   `timeline` and `row` in that build (`pageMs`). A lane that has ended, that
   the process does not hold or that cannot be asked about goes along as made
   (`page lanes kept`, by reason); `raced` is a file that moved meanwhile, and
-  `long` more than 4 MB of prompts and live messages.
+  `long` more than 4 MB of prompts and live messages. `page lanes stood` counts
+  the lanes the process had made for an earlier page and nothing had moved of.
   `lane` counts the same for the timeline: the bars, compactions and judges'
   marks of a living session's lane, compared when the kernel derives them, one
   a second at most, and never served (`laneMs` is the time spent on them).
@@ -3761,7 +3774,8 @@ The snapshot's fields, all plain numbers (`ms` is milliseconds of wall time):
   `lane tree apart`, `rows tree apart`) is made by the kernel until the two
   agree; the others go on being served.
   `reasons` counts the causes, and each difference is a row in
-  `rust-shadow.jsonl`, named by its place in the part and never by its text.
+  `rust-shadow.jsonl`, named by its place in the part and never by its text; a
+  tree that differs, or a refusal, is one for each session and kind of cause.
   With `on` in the file `rust-tree` beside it (read with it, and without effect
   while the shadow is off), the parsed transcript itself is compared: when the
   kernel has parsed a session, that process says its turns and messages as light

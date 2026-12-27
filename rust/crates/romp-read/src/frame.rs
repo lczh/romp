@@ -2,7 +2,7 @@
 //! (_postal_messages, _bind_message_execs), the judges' band (_run_judging, _compact_judging) and the frame around them. The two
 //! logs they come from only grow, so each is read here, up to the very record or byte the kernel had read; the rest is given.
 use crate::{get, list, num, obj, s, text, truthy};
-use romp_json::{Value, dumps, write_float};
+use romp_json::{Value, dumps, write_float, write_str, write_value};
 use romp_transcript::store::Store;
 use romp_views::layer7::{ramp, stops_for};
 use romp_views::pystr::strip;
@@ -10,10 +10,13 @@ use romp_views::record::Num;
 use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
+use std::rc::Rc;
 
 /// kernel._JUDGING_ROW_CAP and _JUDGING_TEXT_MAX.
 const BAND_MOST: usize = 20_000;
 const TEXT_MOST: usize = 90;
+/// kernel.JUDGE_CAP_LIMIT: of the captioner's marks this many of a lane.
+const CAPTIONS: usize = 80;
 /// _bind_message_execs' MSG_MAX_LAG.
 const LAG: i64 = 3600;
 /// A log's bytes kept behind its index: its lines are folded as they are read.
@@ -315,55 +318,181 @@ fn of<'a>(row: &'a [(&'static str, Value)], key: &str) -> &'a Value {
     row.iter().find(|(k, _)| *k == key).map_or(&Value::Null, |(_, v)| v)
 }
 
-fn starts(bar: &Value) -> Result<Num, String> {
-    num(get(bar, "start")).ok_or_else(|| "a bar without its start".to_string())
+/// Where a text stands among a lane's words.
+type Span = (u32, u32);
+
+/// A judge's mark on a lane, as much of it as the band reads.
+struct Mark {
+    /// As `whose` has it.
+    sid: Span,
+    judge: Span,
+    /// None: a verdict that was written without one, which no horizon takes in.
+    t: Option<Num>,
+    /// The kind, and the text cut to what is shown; None: no text at all, for a call that would show it.
+    kind: Option<Span>,
+    said: Option<Span>,
+}
+
+/// What a page needs of a lane: its bars as they are written, and beside them what the arrows and the band look for. The texts are one
+/// block, not thousands.
+#[derive(Default)]
+pub struct Lane {
+    bars: String,
+    /// Where each bar stands among them, and its id.
+    each: Vec<(Span, Option<Span>)>,
+    /// Two bars have one id, or one has none: their keys depend on where the lane stands (`draw`).
+    pub odd: bool,
+    words: String,
+    /// The judges, kinds and sessions among the words, each there once.
+    known: Vec<Span>,
+    /// When each bar begins, its id, and what it shows of its prompt; by time.
+    begun: Vec<(Num, Span, Span)>,
+    /// The first bar each message is named by.
+    named: Vec<(Span, Num)>,
+    /// The whole prompts by bar.
+    prompts: Vec<(Span, Span)>,
+    /// The captioner's marks, and the others' with the time each is chosen by (kernel._judging_assemble); None: chosen already.
+    captions: Vec<Mark>,
+    others: Vec<(Option<Num>, Mark)>,
+}
+
+impl Lane {
+    fn word(&self, at: Span) -> &str {
+        &self.words[at.0 as usize..at.1 as usize]
+    }
+
+    fn put(&mut self, word: &str) -> Result<Span, String> {
+        let from = self.words.len();
+        self.words.push_str(word);
+        let at = |n: usize| u32::try_from(n).map_err(|_| "a lane of more than 4 GB".to_string());
+        Ok((at(from)?, at(self.words.len())?))
+    }
+
+    fn once(&mut self, word: &str) -> Result<Span, String> {
+        if let Some(at) = self.known.iter().find(|at| self.word(**at) == word) {
+            return Ok(*at);
+        }
+        let at = self.put(word)?;
+        self.known.push(at);
+        Ok(at)
+    }
+
+    fn mark(&mut self, m: &Value) -> Result<Mark, String> {
+        let (sid, t) = (text(get(m, "sid")).ok_or("a mark without its session")?, num(get(m, "t")));
+        let (sid, judge) = whose(sid, get(m, "judge"));
+        let kind = str_or(get(m, "kind")).ok().map(|k| self.once(&k)).transpose()?;
+        let said = str_or(get(m, "text")).ok().map(|t| self.put(first(&t, TEXT_MOST))).transpose()?;
+        Ok(Mark { sid: self.once(&sid)?, judge: self.once(&judge)?, t, kind, said })
+    }
+
+    /// Of its bars, and the prompts by bar.
+    pub fn of(bars: &Value, prompts: &Value) -> Result<Lane, String> {
+        let mut lane = Lane::default();
+        if let Value::Object(p) = prompts {
+            for (id, whole) in p {
+                let whole = text(whole).ok_or("a prompt that is no text")?;
+                let said = (lane.put(id)?, lane.put(whole)?);
+                lane.prompts.push(said);
+            }
+        }
+        let (mut named, mut ids): (HashMap<&str, usize>, HashSet<&str>) = (HashMap::new(), HashSet::new());
+        lane.bars.push('[');
+        for bar in list(bars) {
+            if lane.bars.len() > 1 {
+                lane.bars.push_str(", ");
+            }
+            let from = lane.bars.len();
+            write_value(&mut lane.bars, bar);
+            let wrote = (from, lane.bars.len());
+            let at = num(get(bar, "start")).ok_or("a bar without its start")?;
+            let mids = if truthy(get(bar, "d")) { get(bar, "d") } else { get(bar, "mids") };
+            for mid in list(mids).iter().filter_map(text) {
+                match named.get(mid) {
+                    Some(&i) if at.py_lt(lane.named[i].1) => lane.named[i].1 = at,
+                    Some(_) => {}
+                    None => {
+                        named.insert(mid, lane.named.len());
+                        let word = lane.put(mid)?;
+                        lane.named.push((word, at));
+                    }
+                }
+            }
+            let id = text(get(bar, "id")).unwrap_or("");
+            let shown = [get(bar, "q"), get(bar, "prompt")].into_iter().find(|v| truthy(v)).and_then(text).unwrap_or("");
+            let (id, shown) = (lane.put(id)?, lane.put(shown)?);
+            lane.begun.push((at, id, shown));
+            let own = text(get(bar, "id")).filter(|t| !t.is_empty());
+            lane.odd |= own.is_none_or(|t| !ids.insert(t));
+            let small = |n: usize| u32::try_from(n).map_err(|_| "a lane of more than 4 GB".to_string());
+            lane.each.push(((small(wrote.0)?, small(wrote.1)?), own.map(|_| id)));
+        }
+        lane.bars.push(']');
+        lane.begun.sort_by(|a, b| a.0.py_cmp(b.0));
+        Ok(lane)
+    }
+
+    /// Its bars one by one: the id and the text.
+    pub fn each(&self) -> impl ExactSizeIterator<Item = (Option<&str>, &str)> {
+        self.each.iter().map(|(at, id)| (id.map(|i| self.word(i)), &self.bars[at.0 as usize..at.1 as usize]))
+    }
+
+    /// The captioner's marks, and the other judges', `[chosen by, mark]` each.
+    pub fn marked(mut self, captions: &Value, others: &Value) -> Result<Lane, String> {
+        for m in list(captions) {
+            let m = self.mark(m)?;
+            self.captions.push(m);
+        }
+        for p in list(others) {
+            let [at, m] = list(p) else { return Err("a mark without the time it is chosen by".into()) };
+            let (at, m) = (num(at).ok_or("a mark chosen by no time")?, self.mark(m)?);
+            self.others.push((Some(at), m));
+        }
+        Ok(self)
+    }
+
+    /// Marks chosen already.
+    pub fn chosen(mut self, marks: &Value) -> Result<Lane, String> {
+        for m in list(marks) {
+            let m = self.mark(m)?;
+            self.others.push((None, m));
+        }
+        Ok(self)
+    }
+
+    /// kernel._judging_assemble: of the marks those since the horizon, of the captioner's the last of them.
+    fn marks(&self, t0: Num) -> impl Iterator<Item = (&Lane, &Mark)> {
+        let captions: Vec<&Mark> = self.captions.iter().filter(|m| m.t.is_some_and(|t| !t.py_lt(t0))).collect();
+        let from = captions.len().saturating_sub(CAPTIONS);
+        captions.into_iter().skip(from).chain(self.others.iter().filter(move |(at, _)| at.is_none_or(|t| !t.py_lt(t0))).map(|(_, m)| m)).map(move |m| (self, m))
+    }
 }
 
 /// kernel._bind_message_execs: an arrow ends where the work it began starts: the bar that names the message, else the first soon
 /// after it whose prompt names the sender.
-fn bind(rows: &mut [(Num, String, Vec<(&'static str, Value)>)], turns: &Value, prompts: &Value) -> Result<(), String> {
-    let lanes: &[(String, Value)] = if let Value::Object(o) = turns { o } else { return Err("no bars".into()) };
-    let mut named: HashMap<(&str, &str), (Num, &Value)> = HashMap::new();
-    for (sid, bars) in lanes {
-        for bar in list(bars) {
-            let mids = if truthy(get(bar, "d")) { get(bar, "d") } else { get(bar, "mids") };
-            for mid in list(mids).iter().filter_map(text) {
-                let at = starts(bar)?;
-                let held = named.entry((mid, sid)).or_insert((at, get(bar, "start")));
-                if at.py_lt(held.0) {
-                    *held = (at, get(bar, "start"));
-                }
-            }
-        }
-    }
-    let full: HashMap<&str, &Value> = if let Value::Object(o) = prompts { o.iter().map(|(k, v)| (k.as_str(), v)).collect() } else { HashMap::new() };
-    let mut sorted: HashMap<&str, Vec<(Num, &Value)>> = HashMap::new();
+fn bind(rows: &mut [(Num, String, Vec<(&'static str, Value)>)], page: &Page) -> Result<(), String> {
+    let named: HashMap<(&str, &str), Num> = page.turns.iter().flat_map(|(sid, lane)| lane.named.iter().map(move |(mid, at)| ((lane.word(*mid), *sid), *at))).collect();
+    let mut full: Option<HashMap<&str, &str>> = None;
     for (sent, first_name, row) in rows {
         let to = text(of(row, "toId")).unwrap_or("").to_string();
-        let mut began = text(of(row, "id")).and_then(|id| named.get(&(id, to.as_str()))).map(|(_, v)| (*v).clone());
+        let mut began = text(of(row, "id")).and_then(|id| named.get(&(id, to.as_str()))).copied();
         if began.is_none()
-            && let Some((sid, bars)) = lanes.iter().find(|(k, _)| *k == to)
+            && let Some((_, lane)) = page.turns.iter().find(|(sid, _)| *sid == to)
         {
-            if !sorted.contains_key(sid.as_str()) {
-                let mut by = list(bars).iter().map(|b| starts(b).map(|t| (t, b))).collect::<Result<Vec<_>, _>>()?;
-                by.sort_by(|a, b| a.0.py_cmp(b.0));
-                sorted.insert(sid, by);
-            }
+            let full = full.get_or_insert_with(|| page.all().flat_map(|lane| lane.prompts.iter().map(move |(id, p)| (lane.word(*id), lane.word(*p)))).collect());
             let shown = str_or(of(row, "from"))?;
-            for (at, bar) in &sorted[sid.as_str()] {
+            for (at, id, q) in &lane.begun[lane.begun.partition_point(|(at, ..)| at.py_lt(plus(*sent, -5)))..] {
                 if plus(*sent, LAG).py_lt(*at) {
                     break;
                 }
-                let own = text(get(bar, "id")).and_then(|id| full.get(id).copied());
-                let said = own.into_iter().chain([get(bar, "q"), get(bar, "prompt")]).find(|v| truthy(v)).and_then(text).unwrap_or("");
-                if !at.py_lt(plus(*sent, -5)) && !said.is_empty() && (said.contains(first_name.as_str()) || said.contains(&shown)) {
-                    began = Some(get(bar, "start").clone());
+                let said = full.get(lane.word(*id)).copied().filter(|p| !p.is_empty()).unwrap_or(lane.word(*q));
+                if !said.is_empty() && (said.contains(first_name.as_str()) || said.contains(&shown)) {
+                    began = Some(*at);
                     break;
                 }
             }
         }
         if let Some(at) = began {
-            set(row, "exec", at);
+            set(row, "exec", n(at));
             set(row, "pending", Value::Bool(false));
         }
     }
@@ -385,17 +514,20 @@ fn js_num(v: Num) -> String {
 
 /// kernel._run_judging and _compact_judging: every judge call where it ran, with the words of the newest mark of the same judge
 /// up to then, by lane; the calls still running after them.
-fn band(usage: &Usage, ask: &Value, lanes: &Lanes, t0: Num) -> Result<Value, String> {
-    let mut marks: HashMap<(String, String), Vec<(Num, &Value)>> = HashMap::new();
-    for m in list(get(ask, "marks")) {
-        let (Some(sid), Some(t)) = (text(get(m, "sid")), num(get(m, "t"))) else { return Err("a mark without its session or time".into()) };
-        marks.entry(whose(sid, get(m, "judge"))).or_default().push((t, m));
+fn band<'a>(usage: &Usage, ask: &Value, made: impl Iterator<Item = (&'a Lane, &'a Mark)>, lanes: &Lanes, t0: Num) -> Result<Vec<(String, Vec<Value>)>, String> {
+    let mut marks: HashMap<(&str, &str), Vec<(Num, &Lane, &Mark)>> = HashMap::new();
+    for (lane, m) in made {
+        marks.entry((lane.word(m.sid), lane.word(m.judge))).or_default().push((m.t.ok_or("a mark without its time")?, lane, m));
     }
     marks.values_mut().for_each(|v| v.sort_by(|a, b| a.0.py_cmp(b.0)));
     let words = |key: &(String, String), upto: Num| {
-        let src = marks.get(key).and_then(|v| v[..v.partition_point(|(t, _)| t.py_cmp(upto) != Ordering::Greater)].last()).map_or(&Value::Null, |(_, m)| *m);
-        let kind = if *src == Value::Null { "run".to_string() } else { str_or(get(src, "kind"))? };
-        Ok::<_, String>((kind, first(&str_or(get(src, "text"))?, TEXT_MOST).to_string()))
+        match marks.get(&(key.0.as_str(), key.1.as_str())).and_then(|v| v[..v.partition_point(|(t, ..)| t.py_cmp(upto) != Ordering::Greater)].last()) {
+            Some((_, lane, m)) => {
+                let word = |at: Option<Span>| at.map(|at| lane.word(at).to_string()).ok_or("a mark's kind or text that is no text");
+                Ok::<_, String>((word(m.kind)?, word(m.said)?))
+            }
+            None => Ok(("run".to_string(), String::new())),
+        }
     };
     let mut out: Vec<(Num, String, Value)> = Vec::new();
     let mut entry = |sid: &str, judge: &Value, t: Num, t1: Num, (kind, said): (String, String), counts: [i64; 3], sent: &Value, recv: &Value, open: bool| {
@@ -448,20 +580,52 @@ fn band(usage: &Usage, ask: &Value, lanes: &Lanes, t0: Num) -> Result<Value, Str
         });
         by[i].1.push(c);
     }
-    Ok(Value::Object(by.into_iter().map(|(k, v)| (k, Value::Array(v))).collect()))
+    Ok(by)
 }
 
-/// The frame. `ask`: `now`; `t0`, where the horizon stands; `clock`, the band's own; `cmap`, a colormap's name; `lanes`, `[sid,
-/// name, alive]` each; `mail`, `[path, records]`; `usage`, `[path, bytes]`; `captions` of mail by id; `anchors`, a comment
-/// thread's `[parent, time, name]`; `runs`, the calls in flight; `marks`, the judges'; `turns`, the bars by lane; `prompts` by bar;
-/// `keys`, the frame's in order; `frame`, the values not made here.
-pub fn compose(logs: &mut Logs, ask: &Value) -> Result<Value, String> {
+/// What the lanes give the page.
+#[derive(Default)]
+pub struct Page<'a> {
+    /// `(session, name, alive)`.
+    pub lanes: Vec<(&'a str, &'a Value, bool)>,
+    pub turns: Vec<(&'a str, Rc<Lane>)>,
+    /// Prompts and marks of all of them, where they came so.
+    pub beside: Lane,
+    /// The sessions' rows as text; None: the question has them.
+    pub sessions: Option<String>,
+}
+
+impl<'a> Page<'a> {
+    /// Of a question that says all of it: `lanes`, `[sid, name, alive]` each; `turns`, the bars by lane; `prompts` by bar; `marks`.
+    pub fn of(ask: &'a Value) -> Result<Page<'a>, String> {
+        let lanes = list(get(ask, "lanes")).iter().map(|l| {
+            let [sid, name, live] = list(l) else { return Err("a lane is not three things") };
+            Ok((text(sid).ok_or("a lane without its session")?, name, truthy(live)))
+        }).collect::<Result<_, _>>()?;
+        let Value::Object(turns) = get(ask, "turns") else { return Err("no bars".into()) };
+        let turns = turns.iter().map(|(sid, bars)| Ok((sid.as_str(), Rc::new(Lane::of(bars, &Value::Null)?)))).collect::<Result<_, String>>()?;
+        Ok(Page { lanes, turns, beside: Lane::of(&Value::Null, get(ask, "prompts"))?.chosen(get(ask, "marks"))?, sessions: None })
+    }
+
+    fn all(&self) -> impl Iterator<Item = &Lane> {
+        self.turns.iter().map(|(_, lane)| &**lane).chain([&self.beside])
+    }
+}
+
+/// What is made here of a page beside its lanes and rows.
+pub struct Made {
+    /// The arrows, and the band by lane.
+    pub messages: Vec<Value>,
+    pub judging: Vec<(String, Vec<Value>)>,
+    pub sweep: Value,
+}
+
+/// `ask`: `now`; `t0`, where the horizon stands; `clock`, the band's own; `cmap`, a colormap's name; `mail`, `[path,
+/// records]`; `usage`, `[path, bytes]`; `captions` of mail by id; `anchors`, a comment thread's `[parent, time, name]`; `runs`, the
+/// calls in flight.
+pub fn make(logs: &mut Logs, ask: &Value, page: &Page) -> Result<Made, String> {
     let t0 = num(get(ask, "t0")).ok_or("no horizon")?;
-    let lanes: Vec<(&str, &Value, bool)> = list(get(ask, "lanes")).iter().map(|l| {
-        let [sid, name, live] = list(l) else { return Err("a lane is not three things") };
-        Ok((text(sid).ok_or("a lane without its session")?, name, truthy(live)))
-    }).collect::<Result<_, _>>()?;
-    let lanes = Lanes { live: lanes.iter().filter(|l| l.2).map(|l| l.0).collect(), names: lanes.iter().map(|l| (l.0, l.1)).collect() };
+    let lanes = Lanes { live: page.lanes.iter().filter(|l| l.2).map(|l| l.0).collect(), names: page.lanes.iter().map(|l| (l.0, l.1)).collect() };
     let ([mail, Value::Int(records)], [usage, Value::Int(bytes)]) = (list(get(ask, "mail")), list(get(ask, "usage"))) else {
         return Err("a log without its path and place".into());
     };
@@ -469,26 +633,75 @@ pub fn compose(logs: &mut Logs, ask: &Value) -> Result<Value, String> {
     let store = logs.store.get_or_insert_with(Store::new);
     logs.mail.bring(store, mail, (*records).max(0) as usize)?;
     logs.usage.bring(store, usage, (*bytes).max(0) as u64, t0)?;
-    let turns = get(ask, "turns");
     let mut messages = arrows(&logs.mail, ask, &lanes, t0)?;
-    bind(&mut messages, turns, get(ask, "prompts"))?;
-    let messages = Value::Array(messages.into_iter().map(|(_, _, row)| obj(row)).collect());
-    let mut judging = Some(band(&logs.usage, ask, &lanes, t0)?);
-    let mut messages = Some(messages);
+    bind(&mut messages, page)?;
+    let messages = messages.into_iter().map(|(_, _, row)| obj(row)).collect();
+    let judging = band(&logs.usage, ask, page.all().flat_map(|lane| lane.marks(t0)), &lanes, t0)?;
     let stops = stops_for(text(get(ask, "cmap")));
-    let sweep = || Value::Array([0.12, 0.34, 0.56, 0.78, 1.0].iter().map(|v| Value::Array(ramp(*v, stops).iter().map(|c| Value::Int(*c)).collect())).collect());
-    let given: HashMap<&str, &Value> = if let Value::Object(o) = get(ask, "frame") { o.iter().map(|(k, v)| (k.as_str(), v)).collect() } else { HashMap::new() };
-    let mut out = Vec::new();
-    for k in list(get(ask, "keys")).iter().filter_map(text) {
-        let v = match k {
-            "now" => get(ask, "now").clone(),
-            "turns" => turns.clone(),
-            "messages" => messages.take().ok_or("two of one key")?,
-            "judging" => judging.take().ok_or("two of one key")?,
-            "cmapGrad" => sweep(),
-            k => (*given.get(k).ok_or_else(|| format!("no value for the frame's {k}"))?).clone(),
-        };
-        out.push((k.to_string(), v));
+    let sweep = Value::Array([0.12, 0.34, 0.56, 0.78, 1.0].iter().map(|v| Value::Array(ramp(*v, stops).iter().map(|c| Value::Int(*c)).collect())).collect());
+    Ok(Made { messages, judging, sweep })
+}
+
+/// The frame, as text: over what `make` asks for, `keys`, the frame's in order; `frame`, the values not made here.
+pub fn compose(logs: &mut Logs, ask: &Value, page: &Page) -> Result<String, String> {
+    let made = make(logs, ask, page)?;
+    let mut out = String::with_capacity(page.turns.iter().map(|(_, lane)| lane.bars.len()).sum::<usize>() * 5 / 4 + (1 << 16));
+    out.push('{');
+    for (i, k) in list(get(ask, "keys")).iter().filter_map(text).enumerate() {
+        if i > 0 {
+            out.push_str(", ");
+        }
+        write_str(&mut out, k);
+        out.push_str(": ");
+        match k {
+            "now" => write_value(&mut out, get(ask, "now")),
+            "turns" => {
+                out.push('{');
+                for (i, (sid, lane)) in page.turns.iter().enumerate() {
+                    if i > 0 {
+                        out.push_str(", ");
+                    }
+                    write_str(&mut out, sid);
+                    out.push_str(": ");
+                    out.push_str(&lane.bars);
+                }
+                out.push('}');
+            }
+            "messages" => write_list(&mut out, &made.messages),
+            "judging" => {
+                out.push('{');
+                for (i, (sid, calls)) in made.judging.iter().enumerate() {
+                    if i > 0 {
+                        out.push_str(", ");
+                    }
+                    write_str(&mut out, sid);
+                    out.push_str(": ");
+                    write_list(&mut out, calls);
+                }
+                out.push('}');
+            }
+            "cmapGrad" => write_value(&mut out, &made.sweep),
+            "sessions" if page.sessions.is_some() => out.push_str(page.sessions.as_deref().unwrap_or("")),
+            k => write_value(&mut out, given(ask, k)?),
+        }
     }
-    Ok(Value::Object(out))
+    out.push('}');
+    Ok(out)
+}
+
+fn write_list(out: &mut String, of: &[Value]) {
+    out.push('[');
+    for (i, v) in of.iter().enumerate() {
+        if i > 0 {
+            out.push_str(", ");
+        }
+        write_value(out, v);
+    }
+    out.push(']');
+}
+
+/// A value of the frame that came with the question.
+pub fn given<'a>(ask: &'a Value, k: &str) -> Result<&'a Value, String> {
+    let Value::Object(given) = get(ask, "frame") else { return Err("no values beside".into()) };
+    given.iter().find(|(n, _)| n == k).map(|(_, v)| v).ok_or_else(|| format!("no value for the frame's {k}"))
 }

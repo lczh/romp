@@ -2014,7 +2014,7 @@ class BellsFollowTheDashboard(_Base):
         import inspect
         self.assertIn('"notifyRaw": _session_flag_raw(sid, "notify")', inspect.getsource(km.build_session))
         self.assertIn('_a["notifyRaw"] = _push_explicit_bell(str(_a.get("sid") or ""), _a["itemId"], _ncards, _bells[1])', inspect.getsource(km.build_feed))
-        self.assertIn('"notifyRaw": _session_flag_raw(sid, "notify")})', inspect.getsource(km.build_timeline))
+        self.assertIn('"notifyRaw": _session_flag_raw(sid, "notify")}', inspect.getsource(km._timeline_given))
         src = open(os.path.join(BIN, "romp-kernel")).read()
         self.assertEqual(src.count('"notifyRaw": m.get("notifyRaw")}'), 2, "both chat tails carry it")
         key = json.loads(km._chat_view_key({"notify": True, "notifyRaw": None}, 1))

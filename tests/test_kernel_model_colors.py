@@ -105,7 +105,7 @@ class ModelColors(unittest.TestCase):
         self.assertIn('"effortColor": _effort_color(tm["effort"], cm.stops_for(_colormap()))', src)
 
     def test_build_timeline_lane_carries_model_and_effort_colors(self):
-        src = inspect.getsource(km.build_timeline)
+        src = inspect.getsource(km._timeline_row)
         self.assertIn('"modelColor": _model_color(tm["model"] if tm else "", ctx_stops)', src)
         self.assertIn('"effortColor": _effort_color(tm["effort"] if tm else "", ctx_stops)', src)
 

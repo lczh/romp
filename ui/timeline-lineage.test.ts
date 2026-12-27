@@ -30,8 +30,9 @@ test("a comment is a SQUARE on the lane — session-colored, dot-sized, white-bo
 });
 
 test("the kernel serves lineage per lane and clips the copied history only while the parent shows", () => {
-  assert.match(KERNEL, /"branch": branch_of\.get\(sid\),/);
-  assert.match(KERNEL, /"comments": _comment_markers\(sid\),/);
+  assert.match(KERNEL, /"branch": branch,/);
+  assert.match(KERNEL, /sessions\.append\(_timeline_row\(.*, branch_of\.get\(sid\), now, live_map\)\)/, "each lane's row is given its own branch");
+  assert.match(KERNEL, /"comments": _comment_markers\(sid\)\}/);
   assert.match(KERNEL, /if _psid not in id2name:\s*\n\s*continue/, "parent lane present is the connector AND clip condition");
   // the clip runs in the lane's segment derivation (_lane_segments), which takes the fork time as `bft`
   assert.match(KERNEL, /if bft and \(seg\.get\("end"\) or seg\["t"\]\) <= bft:\s*\n\s*continue/);

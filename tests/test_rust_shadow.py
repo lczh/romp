@@ -1222,7 +1222,11 @@ class TimelineLanes(MessagesNotYetOnDisk):
                 self.judged(r, sid, [g["id"] for x in parsed["turns"] for g in km._segs_seam(x, {})], t)
                 naps = sorted([a, a + r.choice((50, 700.5))] for a in (r.randrange(T0 - 100, t + 100) for _ in range(r.choice((0, 0, 1, 3)))))
                 branch = r.choice((None, None, None, r.randrange(T0, t)))
-                with mock.patch.object(km, "_downtime", [tuple(x) for x in naps]):
+                self.assertTrue(until(lambda: self.sh.q.empty() and not self.sh.busy), self.sh.report())     # the log below begins anew, as none does
+                with mock.patch.object(km, "_downtime", []):
+                    (jd.STATE / "kernel-downtime.jsonl").write_text(r.choice(("", "not json\n", '{"start": 5}\n\n[1]\n')))    # rows the kernel passes over
+                    for x in naps:
+                        km._record_suspend(tuple(x))
                     session = km._merge_live_atoms(parsed, sid)
                     goals, fault = jd.load_goals_shared_or_fault(sid); self.assertIsNone(fault)
                     v = km._lane_memo(sid, parsed, session, goals, km._captions(sid), km._stat_key(jd.CAPDIR / (sid + ".jsonl")), r.random() < .8, branch, True, {}, head=None, seen=(path, time.time() + 5))

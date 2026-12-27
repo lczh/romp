@@ -29,6 +29,10 @@ QUEUE = 32
 ANSWER_S = 60.0
 SINCE_S = 5.0
 SERVE_S = 0.25
+DRAW_S = 0.5                # a whole page's: past it Python makes it
+FETCH_S = 120.0             # between two times a session is read for the timeline alone, or tried again once refused
+READ_S = 10.0               # and no page is asked for so long while it is
+RACED_MOST = 8
 CHECK = 16
 LANE_S = 1.0
 ROW_S = 1.0                 # between two of a timeline's session rows, the living sessions in turn
@@ -68,8 +72,8 @@ class _Wait:
 class _Made:
     """A timeline lane's part, or a chat's rows, as Python made them."""
 
-    def __init__(self, kind, want):
-        self.kind, self.want = kind, want
+    def __init__(self, kind, want, fetch=False):
+        self.kind, self.want, self.fetch = kind, want, fetch
 
 
 def _bare(rows):
@@ -156,11 +160,16 @@ class Shadow:
         self.warm = set()                                   # the sessions this process has made right once
         self.more = set()                                   # the sessions of which it was written down that the other side read more
         self.distrust = False                               # a difference was found: no more is served
+        self.draws, self.drew_s = False, 0.0                # it draws the timeline's page too; the seconds waited for those
+        self.fetching, self.fetched = 0.0, {}               # until when at most it reads a session for the next page; when each was asked for
+        self.unkept = None                                  # the ended lane the last page was not drawn for, and its key
+        self.moved, self.apart_for = False, 0               # the last page was raced; looks in a row at which the two pages were not the same
+        self.failed, self.resting = 0, -9.0                 # drawings that came to nothing in a row, and until when none is asked for
         self.given = set()                                  # the sessions whose kept part may be a served one
         self.busy = False
         self.laned = self.rowed = self.cut = self.boarded = self.framed = self.lined = self.paged = -9.0; self.last_row = ""
         # the sessions the process holds now; the refusal of each kind last written down; whom a page was refused for
-        self.holds, self.said, self.unfit = frozenset(), {}, set()   # when a timeline lane, a chat's rows, a judge's units, a whole frame were last asked about
+        self.holds, self.told, self.unfit = frozenset(), set(), {}   # when a timeline lane, a chat's rows, a judge's units, a whole frame were last asked about
         self.turn = 0
         self.waited = [0, 0.0, 0.0]                         # the parts served, the time waited for them, the longest
         self.trees = km.rtr.Trees(self)                     # the parsed transcript itself (rust_tree.py), behind a setting of its own
@@ -199,23 +208,27 @@ class Shadow:
                 word = p.read_text().strip().lower() if key is not None else ""
             except (OSError, ValueError):
                 word = ""
-            want = word in ("on", "serve")
+            mode, *more = word.split() or [""]
+            want = mode in ("on", "serve") and more in ([], ["timeline"])
             if want and not self.binary().exists():
                 self.why = "no romp-read: scripts/build-rust-ext.sh builds it"
                 want = False
             elif want:
                 self.why = ""
             self.stopped = self.distrust = False
-            if self.on and (not want or word != self.mode):
+            self.failed, self.resting, self.apart_for = 0, -9.0, 0      # written again, by the same word too: from the start
+            self.unfit.clear()
+            if self.on and (not want or mode != self.mode):
                 self.uninstall()                            # another word is another process: one that serves runs at the usual priority
-            self.mode = word if want else ""
+            self.mode = mode if want else ""
+            self.draws = want and mode == "serve" and bool(more)     # "serve timeline": the timeline's page too
             if want and not self.on:
                 self.install()
         self.trees.look(self.on)
 
     def install(self):
         km, jd, tl = self.km, self.jd, self.tl
-        self.holds, self.said, self.unfit = frozenset(), {}, set()
+        self.holds, self.told, self.unfit = frozenset(), set(), {}
 
         def patch(mod, name, make):
             real = getattr(mod, name)
@@ -266,7 +279,9 @@ class Shadow:
                 return got
             return call
         patch(jd, "plan_units", units)
-        self.busy, self.q = False, queue.Queue(QUEUE)
+        self.busy, self.fetching, self.q = False, 0.0, queue.Queue(QUEUE)
+        self.fetched.clear()
+        self.failed, self.resting, self.apart_for = 0, -9.0, 0
         self.warm.clear()
         try:
             threading.Thread(target=self.loop, args=(self.q,), daemon=True, name="rust-shadow").start()
@@ -365,7 +380,30 @@ class Shadow:
         """The two trees differ: what is made over them says nothing about how it is made. This session is Python's until its trees agree.
         One way there is no fault of the parser's: a tree restored from a checkpoint keeps the end an idle span had when that was written."""
         self.warm.discard(sid)
-        self.log(sid, {"tree": "diff"}, str(a.get("why") or ""))
+        why = str(a.get("why") or "")
+        if self.first("tree", sid, why):
+            self.log(sid, {"tree": "diff"}, why)
+        else:
+            self.reasons[generic(why)] += 1
+
+    def first(self, kind, sid, why):
+        """Whether this is the first time this is said of a session: what lasts is met again at every try."""
+        key = (kind, sid, generic(why))
+        if key in self.told:
+            return False
+        if len(self.told) >= 1000:
+            self.told.clear()
+        self.told.add(key)
+        return True
+
+    def misfit(self, sid):
+        """A page was refused for this session's sake. Its lane goes along as made here for two minutes, then four, up to an hour: each
+        try may cost a page."""
+        tries = self.unfit.get(sid, (0, 0))[1]
+        self.unfit[sid] = (time.monotonic() + min(3600.0, FETCH_S * 2 ** min(tries, 5)), tries + 1)
+
+    def unfit_now(self, sid):
+        return time.monotonic() < self.unfit.get(sid, (-9.0, 0))[0]
 
     def doubt(self, sid, a):
         """The two sides differ: write it down, serve no more, and let go of what was served, for Python to make again."""
@@ -412,6 +450,8 @@ class Shadow:
                     self.n["dropped"] += 1
                     if out is not None and isinstance(out[4], _Wait):
                         out[4].done.set()                   # somebody waits for its answer: there is none
+                    if out is not None and isinstance(out[4], _Made) and out[4].fetch:
+                        self.fetching = 0.0
                 except queue.Empty:
                     pass
 
@@ -480,26 +520,31 @@ class Shadow:
     def lane(self, sid, path, ps, value, prompts, live, branch, since):
         """A timeline lane's segment part (_lane_segments) as Python derived it, for the other side to make too: compared, never served.
         One a second at most: a long lane is long to write down."""
-        if not self.enabled() or not self.turn_for(sid, self.laned, LANE_S):
-            return
-        self.laned = time.monotonic()
+        if self.enabled() and self.turn_for(sid, self.laned, LANE_S):
+            self.laned = time.monotonic()
+            self.ask_lane(sid, path, ps, value, prompts, live, branch, since)
+
+    def ask_lane(self, sid, path, ps, value, prompts, live, branch, since, fetch=False):
+        """Whether the question went."""
         try:
             km, jd = self.km, self.jd
             msg = self.tree(sid, str(path or ""), ps)
             if isinstance(msg, str):
                 self.n["lane skipped"] += 1
                 self.reasons["lane skipped: " + msg] += 1
-                return
+                return False
             bars, ends, last_t, compactions, cap_marks, other = value[:6]
             want = json.dumps([bars, [[k, v] for k, v in ends.items()], last_t, compactions, list(cap_marks), [list(m) for m in other], prompts], default=str)
             n = next(self.ids)
             msg.update(id=n, want=None, ask=True, own=self.files(since),
-                       lane={"live": bool(live), "branch": branch, "naps": [list(x) for x in km._downtime], "state": str(jd.STATE)})
-            self.q.put_nowait((n, sid, None, json.dumps(msg, default=_plain), _Made("lane", want)))
+                       lane={"live": bool(live), "branch": branch, "naps": len(km._downtime), "state": str(jd.STATE)})
+            self.q.put_nowait((n, sid, None, json.dumps(msg, default=_plain), _Made("lane", want, fetch)))
+            return True
         except queue.Full:
             self.n["lane dropped"] += 1
         except Exception as e:                              # noqa: BLE001 - counted, never the timeline's problem
             self.reasons["lane unsent: %s" % type(e).__name__] += 1
+        return False
 
     def board_begin(self):
         """A list for build_feed to fill with each session's part as it folds it, when it is time to have the whole frame made by the
@@ -566,7 +611,7 @@ class Shadow:
         return dict(msg, want=None, ask=True, own=self.files(note["since"]),
                     mem={"clicked": note["interrupt"], "state": str(jd.STATE), "launched": self.launched(sid, tm), "watches": [dict(w) for w in list(km._watches) if str(w.get("sid")) == sid],
                          "prWatches": [dict(w) for w in list(km._pr_watches) if str(w.get("sid")) == sid]},
-                    row={"now": now, "cmap": cmap, "naps": [list(x) for x in km._downtime], "live": tm, "lastT": last_t, "clicked": note["clicked"], "word": note["word"],
+                    row={"now": now, "cmap": cmap, "naps": len(km._downtime), "live": tm, "lastT": last_t, "clicked": note["clicked"], "word": note["word"],
                          "clearing": note["clearing"], "identities": {p: km._peer_identity(p) for p in {*full[4], *handed}}, "keys": list(row),
                          "row": {k: v for k, v in row.items() if k in ROW_GIVEN}})
 
@@ -592,8 +637,8 @@ class Shadow:
     def page_begin(self, sids):
         """A list for build_timeline to fill with what only the kernel knows of each lane, when it is time to have the other side make the
         whole page from that; None otherwise, and where the process holds none of the living sessions (`sids`) yet."""
-        if not self.enabled() or self.busy or not self.q.empty() or self.holds.isdisjoint(sids):
-            return None
+        if not self.enabled() or self.draws or self.busy or not self.q.empty() or self.holds.isdisjoint(sids):
+            return None                                     # (with `draws` the page that is sent is compared: draw_due)
         now = time.monotonic()
         if now - self.paged < BOARD_S * (WHILE_SERVING if self.mode == "serve" else 1):
             return None
@@ -604,16 +649,21 @@ class Shadow:
         """One lane for the page: a living session by reference; as it is kept here one that has ended, whose parse is gone, one the process
         does not hold, which is not read again for this, and one that cannot be asked about (no message yet, a click meanwhile)."""
         try:
-            msg = "ended" if tm is None else "refused before" if sid in self.unfit else "not held" if sid not in self.holds or ps is None else self.asks_row(dict(note, since=since), sid, path, ps, tm, now, cmap, None, row)
+            msg = "ended" if tm is None else "refused before" if self.unfit_now(sid) else "not held" if sid not in self.holds or ps is None else self.asks_row(dict(note, since=since), sid, path, ps, tm, now, cmap, None, row)
         except Exception as e:                              # noqa: BLE001 - counted, never the timeline's problem
             msg = "raised %s" % type(e).__name__
         if isinstance(msg, dict):
-            ask = msg.pop("row")
-            page.append({"sid": sid, "about": msg, "row": ask, "lane": {"live": True, "branch": branch, "naps": ask["naps"], "state": str(self.jd.STATE)}})
-            return
+            return self.living_lane(page, sid, msg, branch)
         if tm is not None:
             self.n["page lanes kept"] += 1
             self.reasons["page lane kept: " + msg] += 1
+        self.kept_lane(page, sid, now, row, bars, marks, prompts)
+
+    def living_lane(self, page, sid, msg, branch):
+        ask = msg.pop("row")
+        page.append({"sid": sid, "about": msg, "row": ask, "lane": {"live": True, "branch": branch, "naps": ask["naps"], "state": str(self.jd.STATE)}})
+
+    def kept_lane(self, page, sid, now, row, bars, marks, prompts):
         near = now - self.km.TL_HORIZON - 5                 # a prompt is read for the bars a message can have begun
         page.append({"sid": sid, "kept": {"row": row, "bars": bars, "marks": marks, "prompts": {b["id"]: prompts[b["id"]] for b in bars if b["id"] in prompts and b["start"] >= near}}})
 
@@ -639,6 +689,97 @@ class Shadow:
             self.n["page dropped"] += 1
         except Exception as e:                              # noqa: BLE001 - counted, never the timeline's problem
             self.reasons["page unsent: %s" % type(e).__name__] += 1
+
+    def draw_due(self):
+        """With the setting `serve timeline`, what the other side is to do for the page the kernel needs now: "draw" it; "check", when
+        Python makes it too, to hold the two together; or nothing, while it reads a session anew or after it was late."""
+        now = time.monotonic()
+        if not self.enabled() or not self.draws or self.distrust or now < max(self.fetching, self.resting):
+            return ""
+        return "draw" if now - self.paged < BOARD_S * WHILE_SERVING else "check"
+
+    def undrawn(self, why):
+        """Counts why Python makes this page after all."""
+        self.n["undrawn"] += 1
+        self.reasons["undrawn: " + why] += 1
+
+    def rest_from_drawing(self, why):
+        """What will not be better in a moment: the next page is asked for in five seconds, then ten, up to ten minutes."""
+        self.failed += 1
+        self.resting = time.monotonic() + min(600.0, 2.5 * 2 ** min(self.failed, 8))
+        self.undrawn(why)
+
+    def not_kept(self, sid, key):
+        """An ended lane the kernel has not kept under this key: the page it now makes keeps it, and the next is drawn. Where that page did
+        not, for a fault in the session's files, the next will not either."""
+        again, self.unkept = self.unkept == (sid, key), (sid, key)
+        return (self.rest_from_drawing if again else self.undrawn)("a lane that has ended and is not kept")
+
+    def draw_lane(self, page, note, sid, path, ps, tm, now, cmap, branch, row):
+        """A living session's lane of a page to be drawn, or why it cannot be: Python makes that lane then (`kept_lane`). No matter which of
+        its files moved while Python looked: the page is of what they say when it is drawn, and the kernel's own signature has the next
+        one follow. `ps` gives the parse, the live messages in it."""
+        msg = "not held" if sid not in self.holds else "refused before" if self.unfit_now(sid) else self.asks_row(dict(note, since=None), sid, path, ps(), tm, now, cmap, None, row)
+        if isinstance(msg, str):
+            self.n["drawn lanes kept"] += 1
+            self.reasons["drawn lane kept: " + msg] += 1
+            return msg
+        self.living_lane(page, sid, msg, branch)
+        return ""
+
+    def draw(self, page, note, now, t0, cmap, keys, frame, base):
+        """The page drawn there, as what moved since the page `base`, or None. The kernel's thread waits; the others run meanwhile."""
+        n, box, t = next(self.ids), _Wait(), time.monotonic()
+        ask = {**note, "now": now, "t0": t0, "cmap": cmap, "sessions": page, "keys": keys, "frame": frame}
+        try:
+            self.q.put_nowait((n, "", None, json.dumps({"id": n, "page": ask, "draw": {"base": base}}, default=_plain), box))
+        except queue.Full:
+            return self.rest_from_drawing("no room for the question")
+        if not box.done.wait(DRAW_S):
+            return self.rest_from_drawing("late")
+        a = box.answer or {}
+        if a.get("entry") != "given":
+            whose, _, why = str(a.get("why") or a.get("entry") or "no answer").partition(": ")
+            if a.get("entry") == "refused" and whose in self.holds:
+                self.misfit(whose)
+                return self.undrawn(generic(why))
+            if a.get("entry") == "raced":
+                self.moved = True                           # a transcript grew since the kernel parsed it: worth asking again
+                return self.undrawn("raced")
+            return self.rest_from_drawing(generic(whose))
+        self.failed = 0
+        for one in page:
+            if "about" in one:
+                self.unfit.pop(one["sid"], None)
+        self.n["drawn"] += 1
+        self.n["page lanes stood"] += a.get("stood") or 0
+        self.drew_s += time.monotonic() - t
+        return json.loads(a["part"])
+
+    def fetch(self, lanes):
+        """Has the process read one of the sessions a page was drawn without, `(sid, path, parse, lane as made, since, prompts, branch)`
+        each: one that is muted or silent has no part of the feed made, which is how it comes to hold the others. By the question for its
+        lane, which is compared. One at a time, each once in two minutes at most: it may be put out again for want of room."""
+        now = time.monotonic()
+        for sid, path, ps, value, since, prompts, branch in lanes:
+            if now < self.fetching or now - self.fetched.get(sid, -FETCH_S) < FETCH_S:
+                continue
+            self.fetched[sid], self.fetching = now, now + READ_S      # until the answer (`loop`)
+            if not self.ask_lane(sid, path, ps, value, prompts, True, branch, since, fetch=True):
+                self.fetching = 0.0
+            return
+
+    def drew(self, verdict, where=""):
+        """A page made by both. `diff`: Python draws from here on, until the setting is written again. So does a page that is never the
+        same, always by something that has moved: one that lags behind is no other."""
+        self.paged = time.monotonic()
+        self.apart_for = self.apart_for + 1 if verdict == "raced" else 0
+        if self.apart_for >= RACED_MOST:
+            verdict = "diff"
+        self.n["drawn " + verdict] += 1
+        if verdict == "diff":
+            self.draws, self.why = False, "a difference was found in the timeline: Python draws it until the setting is written again"
+            self.log("", {"drawn": "diff"}, where)
 
     def timeline_begin(self):
         """Whether it is time to have the timeline's whole frame made by the other side too: build_timeline then notes what it reads."""
@@ -843,8 +984,8 @@ class Shadow:
                     if self.q is not q:
                         break                               # the setting changed meanwhile: nobody asks any more
                     self.holds = frozenset(a.get("holds") or ())
-                    if sid and a.get("entry") in ("same", "given"):
-                        self.unfit.discard(sid)             # asked about by itself it was answered
+                    if sid and a.get("entry") in ("same", "given") and not self.draws:
+                        self.unfit.pop(sid, None)           # asked about by itself it was answered (of a page to be sent only the page says so)
                     if isinstance(want, _Wait):
                         want.answer = a
                     elif isinstance(want, _Made):
@@ -864,6 +1005,8 @@ class Shadow:
                 finally:
                     if self.q is q:
                         self.busy = False
+                        if isinstance(want, _Made) and want.fetch:
+                            self.fetching = 0.0
                     if isinstance(want, _Wait):
                         want.done.set()
         finally:
@@ -881,18 +1024,16 @@ class Shadow:
                 why = differ(json.loads(want), json.loads(a["part"]), kind) or kind + ": the text alone"
         self.n["%s %s" % (kind, verdict)] += 1
         self.made_ms[kind] += (a.get("ms") or [0, 0])[1]
+        if a.get("stood"):
+            self.n[kind + " lanes stood"] += a["stood"]     # as made before: nothing they are made of moved
         whose, _, rest = why.partition(": ")
         if kind == "page" and verdict == "refused" and whose in self.holds:
             sid, why = whose, rest
-            self.unfit.add(sid)                             # its lane goes along as made until it is answered about again
-        if verdict == "same":
-            self.said.pop(kind, None)
-        elif verdict == "refused" and self.said.get(kind) == (sid, why):
-            self.reasons[generic(why)] += 1                 # one that lasts is counted, and written down once
-        elif verdict in ("diff", "refused"):
+            self.misfit(sid)
+        if verdict == "diff" or verdict == "refused" and self.first(kind, sid, why):
             self.log(sid, {kind: verdict}, why)
-            if verdict == "refused":
-                self.said[kind] = (sid, why)
+        elif verdict == "refused":
+            self.reasons[generic(why)] += 1                 # one that lasts is counted, and written down once
 
     def take(self, sid, a, want=None):
         self.n["answered"] += 1
@@ -954,7 +1095,7 @@ class Shadow:
     def report(self):
         n, all_s, worst = self.waited
         return {"on": self.on, "mode": self.mode, "serveMs": [round(all_s / n * 1e3, 1), round(worst * 1e3, 1)] if n else None, "why": self.why, "queued": self.q.qsize(), "parseMs": round(self.ms[0], 1), "deriveMs": round(self.ms[1], 1),
-                "laneMs": round(self.made_ms["lane"], 1), "rowsMs": round(self.made_ms["rows"], 1), "unitsMs": round(self.made_ms["units"], 1), "boardMs": round(self.made_ms["board"], 1), "timelineMs": round(self.made_ms["timeline"], 1), "rowMs": round(self.made_ms["row"], 1), "pageMs": round(self.made_ms["page"], 1), "tree": self.trees.report(), "heldBytes": self.held, "counts": dict(self.n), "reasons": dict(self.reasons.most_common(12))}
+                "laneMs": round(self.made_ms["lane"], 1), "rowsMs": round(self.made_ms["rows"], 1), "unitsMs": round(self.made_ms["units"], 1), "boardMs": round(self.made_ms["board"], 1), "timelineMs": round(self.made_ms["timeline"], 1), "rowMs": round(self.made_ms["row"], 1), "pageMs": round(self.made_ms["page"], 1), "drawMs": round(self.drew_s * 1e3, 1), "tree": self.trees.report(), "heldBytes": self.held, "counts": dict(self.n), "reasons": dict(self.reasons.most_common(12))}
 
 
 def differ(a, b, at):

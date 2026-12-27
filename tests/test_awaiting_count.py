@@ -154,7 +154,7 @@ class AwaitingCount(unittest.TestCase):
         src = inspect.getsource(km)
         self.assertIn('_aw_items = _awaiting_items_payload(_aw, sid, sess["path"], live_map)', src, "the chat status payload (under the build's own snapshot)")
         self.assertIn('"awaitingItems": _aw_items,', src, "the chat status payload")
-        self.assertIn('"awaitingItems": (_awaiting_items_payload(_aw_bg, sid, s["path"], live_map) if live else []),', src, "the timeline lane payload")
+        self.assertIn('"awaitingItems": (_awaiting_items_payload(_aw_bg, sid, path, live_map) if live else []),', src, "the timeline lane payload")
         self.assertIn('"items": await_items,', src, "the goal card's awaiting object")
         self.assertIn('"items": list(items or []),', src, "the placeholder card's awaiting object")
         self.assertIn('count=sess_awaiting_count, items=sess_awaiting_items))', src, "…threaded from the session read")

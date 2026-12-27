@@ -2041,6 +2041,7 @@ def _perf_http_timed(fn):
 # off — and close it at its last activity instead of drawing a multi-hour work-bar to now (the user 2026-06-18).
 _SUSPEND_MIN = 90.0                          # wall-vs-monotonic gap over one producer tick (≤20s) ⇒ slept
 _downtime = []                               # [(start_wall, end_wall)] host suspensions, oldest first
+_downtime_owed = []                          # those of them the log on disk still lacks (_record_suspend)
 
 
 def _detect_suspend(prev_wall, prev_mono, now_wall, now_mono, threshold=_SUSPEND_MIN):
@@ -2645,10 +2646,12 @@ def _awake_spans(start, end, acts=None):
 def _record_suspend(iv):
     """Append a detected suspension to the in-memory log + a small jsonl, so it survives a kernel restart
     (the timeline reads _downtime, loaded from the file at startup). Best-effort, never raises."""
+    _downtime_owed.append(iv)
     _downtime.append(iv)                             # the state FIRST, its file (the reader's key) LAST: a look landing between
     try:                                             #  the two sees the suspension and a stat that will move under its memo; the
         with open(jd.STATE / "kernel-downtime.jsonl", "a") as f:   #  other order let a look record a skippable memo without the
-            f.write(json.dumps({"start": iv[0], "end": iv[1]}) + "\n")   #  suspension under the final stat (T401 (2) round six)
+            f.write("".join(json.dumps({"start": a, "end": b}) + "\n" for a, b in _downtime_owed))   #  suspension under the final stat (T401 (2) round six)
+        _downtime_owed.clear()                       # one the file could not take goes with the next: romp-read counts on the log having them all
         _files_stat_mark()                           # the downtime log is a keyed file of every session
     except OSError:
         _nudge_memos_forget()                        # the list moved with no file to say so: every nudge memo keyed on the downtime
@@ -64241,6 +64244,158 @@ def _nudge_times_step(idx, o):
     return idx
 
 
+def _timeline_state(sid, path, tm, session, open_now, goals, with_bars, now):
+    """A lane's state, and whether a turn of it is open: the chat chip's own derivation for a live lane (`session`, its parse with the live
+    messages merged; `open_now`, the raw answer where there is no parse), needsInput or idle for a dead one."""
+    if tm:                            # live lane
+        # ONE derivation with the chat chip (the user 2026-07-03: after an API error the chat read
+        # API ERROR → READY while the lane sat on raw-snapshot 'working'): the lane state IS
+        # _session_chip — same event-model working, api-error gate, compacting corroboration,
+        # interrupt stamp. Same INPUT, not just the same formula (the user 2026-07-03): the chip
+        # computes over the LIVE-MERGED session, so the full build's lane does too (`session` above is
+        # merged). The SKELETON build (the cold lanes of the pusher and a cold connect, _timeline_cold_lanes,
+        # and a connect over a stale cache) has no fresh parse: it uses
+        # the CACHED one with the live tail merged the same way, and a COLD cache falls back to the raw
+        # snapshot state, the one moment the two surfaces may briefly differ, self-healing on the next
+        # build (the 2026-06-26 fast-first-paint contract). Warm pushes project the lanes from the
+        # cached full build, so the lane's state trails the chat chip by at most REBUILD_MIN_S or the
+        # 5 s bucket (the WARM note in _push).
+        comp_sess = session if with_bars else _parse_cached(path)
+        if not with_bars and comp_sess is not None:
+            try:
+                comp_sess = _merge_live_atoms(comp_sess, sid)
+            except Exception:
+                pass
+        if comp_sess is not None:
+            state = _session_chip(sid, path, comp_sess, tm, now)
+        else:
+            state = tm["state"] or "idle"
+            if state == "compacting" and not _compacting(sid, state, {"turns": []}, now, tm.get("since")):
+                state = "working" if open_now else "waiting"
+        # The awaitingBg WHY below must read the SAME working signal the chip just derived (the
+        # 2026-07-03 same-INPUT rule). In the skeleton build `open_now` is the RAW snapshot state
+        # while the chip reads the event model over the cached+merged parse — feeding the raw bit
+        # to _session_awaiting shipped payloads that disagreed with themselves: a lane whose badge
+        # said Awaiting (chip) with a null why beside it, so the hover/stretch had nothing to show
+        # (audited live 2026-08-13). Cold cache (comp_sess None) falls back to the raw signal —
+        # exactly then the chip fell back to the raw state too, so the pair stays aligned.
+        aw_open = _session_working(comp_sess["turns"]) if comp_sess is not None else open_now
+    else:                             # dead lane: NEVER "working" — a turn left open at death (e.g. a stalled API
+                                      # turn that never returned a ResultMessage, then ended) must not read as
+                                      # active (the user 2026-06-23); badgeFor dims a dead lane anyway.
+        blocked = (goals is not None and "blocked" in goals.get("status", {}).values()
+                   and not _session_flag(sid, "hideFromFeed"))
+        state = "needsInput" if blocked else "idle"   # muted → no awaiting/background-task badge on the lane
+        aw_open = open_now                          # unused (awaitingBg is None for a dead lane) — kept defined
+    return state, aw_open
+
+
+_TL_ROW = dict.fromkeys(("id", "name", "live", "state", "awaitingBg", "awaitingKind", "awaitingCount", "awaitingItems", "awaitingPeers", "awaitingTasks", "since",
+                         "color", "model", "effort", "backend", "modelPending", "modelFallback", "modelColor", "effortColor", "modelTone", "effortTone", "ctxTone",
+                         "context", "ctxColor", "subagents", "awaiting", "compacting", "compactions", "clears", "faded", "branch", "comments", "hideFromFeed",
+                         "postalServiceOff", "notify", "notifyRaw"))       # a lane's row, its keys in order
+
+
+def _timeline_given(sid, name, tm, branch):
+    """What a lane's row has that only this process knows. The rest is made from files and the live row, here (_timeline_row) or by
+    romp-read (_timeline_drawn)."""
+    return {
+        "id": sid, "name": name, "live": tm is not None, "color": (tm and tm["color"]) or (_name_color(sid) or {}).get("bg", "#888888"),
+        # branch lineage (the user 2026-08-14): the child lane's connector endpoint + clip point, present only while
+        # the parent's lane is in this build
+        "branch": branch,
+        # which backend the lane is (the tab meta's field, _session_backend): the lane's model/effort pickers speak
+        # that backend's vocabulary and a live Codex lane draws its effort picker before any level is picked
+        # (2026-09-16: the row carried no backend, so the lane read every session as Claude's and a Codex lane
+        # with no level had no picker at all)
+        "backend": _session_backend(sid, tm),
+        "modelPending": _model_pending_now(sid, tm),   # switching-dots until the /model pick lands, from EITHER surface (the user 2026-07-03)
+        "hideFromFeed": _session_flag(sid, "hideFromFeed"),    # lane checkbox → mute from feed (timeline-only)
+        "postalServiceOff": _postal_isolated(sid),  # lane mailbox → isolate from the Romp Postal Service (bin/romp-postal-service); EFFECTIVE, a thread's default included (T356)
+        "notify": _notify_session_effective(sid),   # lane bell, EFFECTIVE (override, else the master default) → OS notification when this session's work blocks on you / completes (the user 2026-07-28)
+        "notifyRaw": _session_flag_raw(sid, "notify")}   # the override alone, for a timeline on another kernel (bell-follow.ts)
+
+
+def _timeline_row(sid, name, path, tm, state, aw_open, last_t, ctx_stops, compactions, branch, now, live_map):
+    """A lane's row: everything the timeline says of a session beside its bars."""
+    live = tm is not None
+    # Idle fade: the SAME rule the chat tab uses (ready + idle > 1h — see the `faded` beside the chat
+    # chip), keyed on the DERIVED chip `state` computed above, not the raw row state. The old form read
+    # the row's vocabulary and counted "waiting" as active — but "waiting" IS the post-turn idle state, so
+    # every live lane stayed active forever and only DEAD lanes ever dimmed (the user 2026-07-22: idle
+    # threads dim in the chat but never on the timeline). Dead lanes still fade via `not live`.
+    faded = (not live) or (state == "ready" and _idle_faded(state, tm and tm["since"], now))
+    # AWAITING dispatched/background work — the SAME _session_awaiting the chat chip folds into its
+    # yellow working dot, emitted per lane so the timeline shows the in-flight-elsewhere state instead
+    # of a bare READY (the user 2026-07-01: the surfaces must share one working model; this was the
+    # last designed chat/timeline split). Named awaitingBg: the lane's legacy 'awaiting' STATE and the
+    # `awaiting` intervals field below both mean blocked-on-YOU. Cheap (live subagent snapshot + states
+    # overlay), so both the skeleton and the bars build carry it. Idle input = `aw_open`, the chip's
+    # own event-model signal (see its derivation above), NOT the raw-snapshot `open_now`.
+    _aw_bg = (_session_awaiting(sid, path, not aw_open, stamp=True) if live else None)
+    awaiting_bg = _aw_bg["why"] if _aw_bg else None
+    awaiting_kind = _aw_bg["kind"] if _aw_bg else None
+    return {
+        **_TL_ROW, **_timeline_given(sid, name, tm, branch), "state": state, "awaitingBg": awaiting_bg,
+        "awaitingKind": awaiting_kind,
+        "awaitingCount": ((_aw_bg or {}).get("count") if isinstance((_aw_bg or {}).get("count"), int) else None),   # the lane badge agrees in number (T228)
+        "awaitingItems": (_awaiting_items_payload(_aw_bg, sid, path, live_map) if live else []),   # the in-flight rows — the same set as the chat box, in both turn states (slice 2; turn-agnostic since 2026-09-06)
+        "awaitingPeers": ((_aw_bg or {}).get("peers") or None),   # named identities for a peer wait (2026-08-26)
+        # the live bg-task descriptions behind awaitingBg (the user 2026-07-13): the lane draws the
+        # idle-but-waiting stretch as a thin dashed segment whose hover lists exactly what's pending
+        "awaitingTasks": (_awaiting_task_descs(sid, path) if awaiting_bg else []),
+        "since": (tm["since"] if tm and tm["since"] else last_t),
+        "model": (tm["model"] if tm else ""), "effort": (tm["effort"] if tm else ""),
+        "modelFallback": (tm.get("modelFallback") if tm else None),   # the picker's requested-model mark (2026-09-17)
+        # model name + effort tinted on the GLOBAL colormap by capability/effort rank (the user 2026-07-02);
+        # the lane just applies these, like ctxColor. None → the lane keeps its default gray text.
+        "modelColor": _model_color(tm["model"] if tm else "", ctx_stops),
+        "effortColor": _effort_color(tm["effort"] if tm else "", ctx_stops),
+        "modelTone": _model_tone(tm["model"] if tm else ""),
+        "effortTone": _effort_tone(tm["effort"] if tm else ""),
+        "ctxTone": (list(cm.context_rgb(tm["context"] or 0))
+                    if tm and tm["context"] is not None else None),
+        "context": (tm["context"] if tm else None),
+        "ctxColor": (list(cm.ramp((tm["context"] or 0) / 100.0, ctx_stops))
+                     if tm and tm["context"] is not None else None),   # the CLASSIC colormap fill (tone in ctxTone)
+        "subagents": ((tm.get("subagents") if tm else None) or []),   # live Task subagents (SDK) → lane pill
+        "awaiting": _state_intervals(sid, _NEEDS_INPUT_STATES, now),
+        "compacting": _state_intervals(sid, "compacting", now),
+        "compactions": compactions,
+        # /clear seams: every episode boundary (row 0 of the log is the FIRST observed episode, not
+        # a clear) — the lane marks where a conversation ended and a blank one began
+        "clears": [{"t": r["t"]} for r in jd.episode_rows(sid)[1:] if r.get("t")],
+        "faded": faded,
+        # comment squares ride every lane that has threads (anchorT-placed, open/resolved only — a promoted
+        # thread IS a session)
+        "comments": _comment_markers(sid)}
+
+
+def _timeline_lanes(now, live_map, live_only=False):
+    """The lanes a timeline has, in order; `{sid: name}` of them; and of those that are a branch of another one there, `{sid: branch}`."""
+    alive = _timeline_sessions(now, live_map, live_only=live_only)   # living + window-dead (≤12h) lanes; per-session `live` below marks the dead ones (struck). live_only → live sessions only (cold-start first paint)
+    if _dismissed_lanes:   # drop lanes the user cleared — but ONLY while still dead; a revived sid reappears and sheds its record (durable set, survives restarts)
+        _undismiss_lanes(s["sid"] for s in alive if live_map.get(s["sid"]) is not None)
+        alive = [s for s in alive if not (s["sid"] in _dismissed_lanes and live_map.get(s["sid"]) is None)]
+    id2name = {s["sid"]: s["name"] for s in alive}
+    # BRANCH LINEAGE on the timeline (the user 2026-08-14: a fork drawn like a git graph). branch_of
+    # maps a forked lane to its durable forkedFrom — only while the PARENT's lane is in this build:
+    # that presence is also the CLIP condition below (a fork's transcript carries the parent history
+    # VERBATIM; while the parent's lane shows that history, the child's must not repeat it — parent
+    # gone, and the child shows the whole story, as if it had been one session all along). Costs one
+    # stat steady-state (fork_children's sdk/ dir-mtime memo), so the skeleton path can afford it.
+    _be_fk = _sdk()
+    _kid_map = (_be_fk.fork_children() if _be_fk and hasattr(_be_fk, "fork_children") else {}) or {}
+    branch_of = {}
+    for _psid, _kids in _kid_map.items():
+        if _psid not in id2name:
+            continue
+        for _k in _kids:
+            if _k["sid"] in id2name and _k.get("t"):
+                branch_of[_k["sid"]] = {"fromId": _psid, "t": _k["t"], "cut": _k.get("cut") or ""}
+    return alive, id2name, branch_of
+
+
 def build_timeline(now, live_map=None, with_bars=True, live_only=False):
     """A {type:"timeline"} message the ported timeline bundle consumes (ui-parity.md: timeline =
     ADAPT). Lanes per session; work bars are SEGMENTS [t,end] from the event model (not the deleted
@@ -64260,30 +64415,11 @@ def build_timeline(now, live_map=None, with_bars=True, live_only=False):
     so the with_bars=False branches below are those paths."""
     if live_map is None:
         live_map = _live_map()
-    alive = _timeline_sessions(now, live_map, live_only=live_only)   # living + window-dead (≤12h) lanes; per-session `live` below marks the dead ones (struck). live_only → live sessions only (cold-start first paint)
-    if _dismissed_lanes:   # drop lanes the user cleared — but ONLY while still dead; a revived sid reappears and sheds its record (durable set, survives restarts)
-        _undismiss_lanes(s["sid"] for s in alive if live_map.get(s["sid"]) is not None)
-        alive = [s for s in alive if not (s["sid"] in _dismissed_lanes and live_map.get(s["sid"]) is None)]
-    id2name = {s["sid"]: s["name"] for s in alive}
+    alive, id2name, branch_of = _timeline_lanes(now, live_map, live_only)
     sessions, turns, semantic = [], {}, []   # `semantic`: artifact-derived marks (for gloss text); the band's marks are RUN spans, below
     full_prompts = {}                        # bar id -> the whole prompt, for _bind_message_execs; the wire carries the first line (T278b)
     cmap = _colormap()                       # once: a map picked while the build runs is the next build's
     ctx_stops = cm.stops_for(cmap)           # the GLOBAL colormap (the user 2026-06-26): color the per-lane context bar server-side
-    # BRANCH LINEAGE on the timeline (the user 2026-08-14: a fork drawn like a git graph). branch_of
-    # maps a forked lane to its durable forkedFrom — only while the PARENT's lane is in this build:
-    # that presence is also the CLIP condition below (a fork's transcript carries the parent history
-    # VERBATIM; while the parent's lane shows that history, the child's must not repeat it — parent
-    # gone, and the child shows the whole story, as if it had been one session all along). Costs one
-    # stat steady-state (fork_children's sdk/ dir-mtime memo), so the skeleton path can afford it.
-    _be_fk = _sdk()
-    _kid_map = (_be_fk.fork_children() if _be_fk and hasattr(_be_fk, "fork_children") else {}) or {}
-    branch_of = {}
-    for _psid, _kids in _kid_map.items():
-        if _psid not in id2name:
-            continue
-        for _k in _kids:
-            if _k["sid"] in id2name and _k.get("t"):
-                branch_of[_k["sid"]] = {"fromId": _psid, "t": _k["t"], "cut": _k.get("cut") or ""}
     # The other side makes this page too, now and then: whole, from what only this process knows; where it cannot, the frame over these bars;
     # else a session's row. Compared, never sent. The larger first: a smaller one asked about keeps it busy.
     _rs = _rust_shadow() if with_bars else None
@@ -64298,7 +64434,6 @@ def build_timeline(now, live_map=None, with_bars=True, live_only=False):
         live = tm is not None
         _rs_row = _rs.row_begin(sid) if sid == _rs_due or _rs_page is not None else None
         _rs_marks = len(semantic)
-        hexcol = (tm and tm["color"]) or (_name_color(sid) or {}).get("bg", "#888888")
         goals, gfault = jd.load_goals_shared_or_fault(sid)   # read-only view (seams + judging marks); a FAULT (row
         if gfault is not None:                       # filed) → None: this lane renders without goal-derived data
             _bars_complain(sid, "goals", gfault)     # (blocked state, seams, marks) and the frame ships for every other lane
@@ -64350,46 +64485,7 @@ def build_timeline(now, live_map=None, with_bars=True, live_only=False):
             session = {"turns": []}; caps = {}; st_turns = []
             open_now = bool(tm and tm.get("state") == "working")
         last_turn = st_turns[-1] if st_turns else None
-        if tm:                            # live lane
-            # ONE derivation with the chat chip (the user 2026-07-03: after an API error the chat read
-            # API ERROR → READY while the lane sat on raw-snapshot 'working'): the lane state IS
-            # _session_chip — same event-model working, api-error gate, compacting corroboration,
-            # interrupt stamp. Same INPUT, not just the same formula (the user 2026-07-03): the chip
-            # computes over the LIVE-MERGED session, so the full build's lane does too (`session` above is
-            # merged). The SKELETON build (the cold lanes of the pusher and a cold connect, _timeline_cold_lanes,
-            # and a connect over a stale cache) has no fresh parse: it uses
-            # the CACHED one with the live tail merged the same way, and a COLD cache falls back to the raw
-            # snapshot state, the one moment the two surfaces may briefly differ, self-healing on the next
-            # build (the 2026-06-26 fast-first-paint contract). Warm pushes project the lanes from the
-            # cached full build, so the lane's state trails the chat chip by at most REBUILD_MIN_S or the
-            # 5 s bucket (the WARM note in _push).
-            comp_sess = session if with_bars else _parse_cached(s["path"])
-            if not with_bars and comp_sess is not None:
-                try:
-                    comp_sess = _merge_live_atoms(comp_sess, sid)
-                except Exception:
-                    pass
-            if comp_sess is not None:
-                state = _session_chip(sid, s["path"], comp_sess, tm, now)
-            else:
-                state = tm["state"] or "idle"
-                if state == "compacting" and not _compacting(sid, state, {"turns": []}, now, tm.get("since")):
-                    state = "working" if open_now else "waiting"
-            # The awaitingBg WHY below must read the SAME working signal the chip just derived (the
-            # 2026-07-03 same-INPUT rule). In the skeleton build `open_now` is the RAW snapshot state
-            # while the chip reads the event model over the cached+merged parse — feeding the raw bit
-            # to _session_awaiting shipped payloads that disagreed with themselves: a lane whose badge
-            # said Awaiting (chip) with a null why beside it, so the hover/stretch had nothing to show
-            # (audited live 2026-08-13). Cold cache (comp_sess None) falls back to the raw signal —
-            # exactly then the chip fell back to the raw state too, so the pair stays aligned.
-            aw_open = _session_working(comp_sess["turns"]) if comp_sess is not None else open_now
-        else:                             # dead lane: NEVER "working" — a turn left open at death (e.g. a stalled API
-                                          # turn that never returned a ResultMessage, then ended) must not read as
-                                          # active (the user 2026-06-23); badgeFor dims a dead lane anyway.
-            blocked = (goals is not None and "blocked" in goals.get("status", {}).values()
-                       and not _session_flag(sid, "hideFromFeed"))
-            state = "needsInput" if blocked else "idle"   # muted → no awaiting/background-task badge on the lane
-            aw_open = open_now                          # unused (awaitingBg is None for a dead lane) — kept defined
+        state, aw_open = _timeline_state(sid, s["path"], tm, session, open_now, goals, with_bars, now)
         _bft = (branch_of.get(sid) or {}).get("t")
         if lane_hit is not None:
             # served from the DEAD-LANE memo (above): the segment part is the cached one, byte for byte, and the marks
@@ -64462,69 +64558,7 @@ def build_timeline(now, live_map=None, with_bars=True, live_only=False):
                     if _JUDGING_MARKS_MEMO.pop(sid, None) is not None:
                         _JUDGING_MARKS_STATS["forget"] += 1
                 _release_dead_lane(sid, s["path"], lane_key[0], alive, live_map)   # and its assembly entry and records (2026-10-01)
-        # Idle fade: the SAME rule the chat tab uses (ready + idle > 1h — see the `faded` beside the chat
-        # chip), keyed on the DERIVED chip `state` computed above, not the raw row state. The old form read
-        # the row's vocabulary and counted "waiting" as active — but "waiting" IS the post-turn idle state, so
-        # every live lane stayed active forever and only DEAD lanes ever dimmed (the user 2026-07-22: idle
-        # threads dim in the chat but never on the timeline). Dead lanes still fade via `not live`.
-        faded = (not live) or (state == "ready" and _idle_faded(state, tm and tm["since"], now))
-        # AWAITING dispatched/background work — the SAME _session_awaiting the chat chip folds into its
-        # yellow working dot, emitted per lane so the timeline shows the in-flight-elsewhere state instead
-        # of a bare READY (the user 2026-07-01: the surfaces must share one working model; this was the
-        # last designed chat/timeline split). Named awaitingBg: the lane's legacy 'awaiting' STATE and the
-        # `awaiting` intervals field below both mean blocked-on-YOU. Cheap (live subagent snapshot + states
-        # overlay), so both the skeleton and the bars build carry it. Idle input = `aw_open`, the chip's
-        # own event-model signal (see its derivation above), NOT the raw-snapshot `open_now`.
-        _aw_bg = (_session_awaiting(sid, s["path"], not aw_open, stamp=True) if live else None)
-        awaiting_bg = _aw_bg["why"] if _aw_bg else None
-        awaiting_kind = _aw_bg["kind"] if _aw_bg else None
-        sessions.append({
-            "id": sid, "name": name, "live": live, "state": state, "awaitingBg": awaiting_bg,
-            "awaitingKind": awaiting_kind,
-            "awaitingCount": ((_aw_bg or {}).get("count") if isinstance((_aw_bg or {}).get("count"), int) else None),   # the lane badge agrees in number (T228)
-            "awaitingItems": (_awaiting_items_payload(_aw_bg, sid, s["path"], live_map) if live else []),   # the in-flight rows — the same set as the chat box, in both turn states (slice 2; turn-agnostic since 2026-09-06)
-            "awaitingPeers": ((_aw_bg or {}).get("peers") or None),   # named identities for a peer wait (2026-08-26)
-            # the live bg-task descriptions behind awaitingBg (the user 2026-07-13): the lane draws the
-            # idle-but-waiting stretch as a thin dashed segment whose hover lists exactly what's pending
-            "awaitingTasks": (_awaiting_task_descs(sid, s["path"]) if awaiting_bg else []),
-            "since": (tm["since"] if tm and tm["since"] else last_t),
-            "color": hexcol,
-            "model": (tm["model"] if tm else ""), "effort": (tm["effort"] if tm else ""),
-            # which backend the lane is (the tab meta's field, _session_backend): the lane's model/effort pickers speak
-            # that backend's vocabulary and a live Codex lane draws its effort picker before any level is picked
-            # (2026-09-16: the row carried no backend, so the lane read every session as Claude's and a Codex lane
-            # with no level had no picker at all)
-            "backend": _session_backend(sid, tm),
-            "modelPending": _model_pending_now(sid, tm),   # switching-dots until the /model pick lands, from EITHER surface (the user 2026-07-03)
-            "modelFallback": (tm.get("modelFallback") if tm else None),   # the picker's requested-model mark (2026-09-17)
-            # model name + effort tinted on the GLOBAL colormap by capability/effort rank (the user 2026-07-02);
-            # the lane just applies these, like ctxColor. None → the lane keeps its default gray text.
-            "modelColor": _model_color(tm["model"] if tm else "", ctx_stops),
-            "effortColor": _effort_color(tm["effort"] if tm else "", ctx_stops),
-            "modelTone": _model_tone(tm["model"] if tm else ""),
-            "effortTone": _effort_tone(tm["effort"] if tm else ""),
-            "ctxTone": (list(cm.context_rgb(tm["context"] or 0))
-                        if tm and tm["context"] is not None else None),
-            "context": (tm["context"] if tm else None),
-            "ctxColor": (list(cm.ramp((tm["context"] or 0) / 100.0, ctx_stops))
-                         if tm and tm["context"] is not None else None),   # the CLASSIC colormap fill (tone in ctxTone)
-            "subagents": ((tm.get("subagents") if tm else None) or []),   # live Task subagents (SDK) → lane pill
-            "awaiting": _state_intervals(sid, _NEEDS_INPUT_STATES, now),
-            "compacting": _state_intervals(sid, "compacting", now),
-            "compactions": compactions,
-            # /clear seams: every episode boundary (row 0 of the log is the FIRST observed episode, not
-            # a clear) — the lane marks where a conversation ended and a blank one began
-            "clears": [{"t": r["t"]} for r in jd.episode_rows(sid)[1:] if r.get("t")],
-            "faded": faded,
-            # branch lineage (the user 2026-08-14): the child lane's connector endpoint + clip point,
-            # present only while the parent's lane is in this build; comment squares ride every lane
-            # that has threads (anchorT-placed, open/resolved only — a promoted thread IS a session)
-            "branch": branch_of.get(sid),
-            "comments": _comment_markers(sid),
-            "hideFromFeed": _session_flag(sid, "hideFromFeed"),    # lane checkbox → mute from feed (timeline-only)
-            "postalServiceOff": _postal_isolated(sid),  # lane mailbox → isolate from the Romp Postal Service (bin/romp-postal-service); EFFECTIVE, a thread's default included (T356)
-            "notify": _notify_session_effective(sid),   # lane bell, EFFECTIVE (override, else the master default) → OS notification when this session's work blocks on you / completes (the user 2026-07-28)
-            "notifyRaw": _session_flag_raw(sid, "notify")})   # the override alone, for a timeline on another kernel (bell-follow.ts)
+        sessions.append(_timeline_row(sid, name, s["path"], tm, state, aw_open, last_t, ctx_stops, compactions, branch_of.get(sid), now, live_map))
         if _rs_page is not None:
             _rs.page_lane(_rs_page, _rs_row, sid, s["path"], session, tm, now, cmap, _bft, lane_t0, sessions[-1], bars, semantic[_rs_marks:], full_prompts)
         elif _rs_row is not None and session is not None:
@@ -64583,6 +64617,199 @@ def build_timeline(now, live_map=None, with_bars=True, live_only=False):
         _rs.timeline(frame, now - TL_HORIZON, cmap, [(sid, name, live_map.get(sid) is not None) for sid, name in id2name.items()],
                      _noted["note"], semantic, full_prompts)
     return frame
+
+
+def _timeline_note(alive_sids):
+    """How far the timeline's two logs are read, and what of its arrows and its band only this process knows: what _postal_messages and
+    _run_judging note while they make them. None while a line of the postal log is being written."""
+    path = jd.STATE / "timeline" / "messages.jsonl"
+    log = _fold_records(_postal_log_cache, path, _postal_log_fresh, _postal_log_step, ckpt="postalLog")
+    at = _postal_log_cache.get(str(path))
+    if at is None or at[2] is not log:
+        return None
+    with _JUDGE_USAGE_LOCK:
+        _judge_usage_rows()
+        read = max(0, _JUDGE_USAGE_CACHE["size"])
+    return {"mail": [str(path), at[0]], "usage": [str(jd.STATE / "judge-usage.jsonl"), read], "captions": _msg_summaries_scoped(),
+            "anchors": _thread_anchors(alive_sids), "clock": time.time(), "runs": jd.active_runs()}
+
+
+class _TimelineDrawn(dict):
+    """A full timeline build the other side made (_timeline_drawn): the lanes frame's body, its three heavy collections empty as
+    _timeline_skeleton leaves them, and those apart, split as _delta_parts splits them (`colls`): _bars_fill has nothing left to encode."""
+    __slots__ = ("colls",)
+
+
+class _Drawn:
+    """An entry of a split that came as text: `(value, text)` as _delta_split has it, the value read when a delta carries it."""
+    __slots__ = ("text",)
+
+    def __init__(self, text):
+        self.text = text
+
+    def __getitem__(self, i):
+        return self.text if i else json.loads(self.text)
+
+
+_tl_held = [None, {}]         # the drawn build held last: its number at the other side, and {collection: {lane: (keys, {key: _Drawn})}}
+
+
+def _timeline_take(a):
+    """The answer to a drawing, put together with what is held of the one before it (rust/crates/romp-read/src/draw.rs): a lane that is
+    named and no more is as it was there, and of another the entries that moved came. Under _TL_BUILD_LOCK."""
+    if a["base"] is not None and a["base"] != _tl_held[0]:
+        raise ValueError("drawn over another page than the one held")
+    was, held, colls = _tl_held[1] if a["base"] is not None else {}, {}, {}
+    for name in ("turns", "judging", "messages"):
+        old, mine, ents, order = was.get(name) or {}, {}, {}, []
+        for lane, *new in a[name]:
+            if new:
+                keys, texts = new
+                had = old[lane][1] if lane in old else {}
+                mine[lane] = (keys, {k: _Drawn(texts[k]) if k in texts else had[k] for k in keys})
+            else:
+                mine[lane] = old[lane]
+            ents.update(mine[lane][1]); order += mine[lane][0]
+        held[name], colls[name] = mine, (ents, order)
+    _tl_held[:] = [a["n"], held]
+    tl = _TimelineDrawn(a["frame"])
+    tl.colls = colls
+    return tl
+
+
+def _timeline_lane_here(sid, name, path, tm, branch, ctx_stops, now, live_map):
+    """A living session's lane as build_timeline makes it, for a page the other side draws without it: `(row, bars, marks, prompts)`, and
+    what the lane was made of (rust_shadow.fetch)."""
+    since, head, prompts, marks = time.time(), _msg_scan_head(path), {}, []
+    parsed = _parse(path, sid, now)
+    session = _merge_live_atoms(parsed, sid)
+    goals, fault = jd.load_goals_shared_or_fault(sid)
+    if fault is not None:
+        _bars_complain(sid, "goals", fault)
+    cap_key = _stat_key(jd.CAPDIR / (sid + ".jsonl"))
+    value = _lane_memo(sid, parsed, session, goals, _captions(sid), cap_key, True, (branch or {}).get("t"), True, prompts, head=head, seen=(path, since))
+    bars, _ends, last_t, compactions, cap_marks, other_marks = value[:6]
+    _judging_assemble(cap_marks, other_marks, now - TL_HORIZON, marks)
+    state, aw_open = _timeline_state(sid, path, tm, session, _session_working(session["turns"]), goals, True, now)
+    row = _timeline_row(sid, name, path, tm, state, aw_open, last_t, ctx_stops, compactions, branch, now, live_map)
+    return (row, bars, marks, prompts), (session, value, since)
+
+
+def _timeline_drawn(now, live_map, rs, fetch=True):
+    """The full timeline build made by romp-read (`rs`, its shadow, says when): of a living session it is told the parse, the live
+    messages, the live row and what only this process knows, and makes the bars, the row, the arrows and the band itself. The lane of one
+    that has ended goes along as it is kept here, and that of one it does not hold, or cannot be asked about, as this kernel makes it; with
+    `fetch` it is then asked to read one it does not hold. None: build_timeline makes the page. Under _TL_BUILD_LOCK."""
+    try:
+        alive, id2name, branch_of = _timeline_lanes(now, live_map)
+        cmap = _colormap()
+        page, unread, ended, ctx_stops = [], [], {}, cm.stops_for(cmap)
+        for s in alive:                                   # first what stops the page
+            if live_map.get(s["sid"]) is None:
+                goals, fault = jd.load_goals_shared_or_fault(s["sid"])
+                key = _dead_lane_key(s["sid"], s["path"], branch_of.get(s["sid"])) if fault is None else None
+                hit = _dead_lane_memo.get(s["sid"])
+                if key is None or hit is None or hit[0] != key:
+                    return rs.not_kept(s["sid"], key)
+                ended[s["sid"]] = goals, hit[1]
+        for s in alive:
+            sid, name, path, tm, branch = s["sid"], s["name"], s["path"], live_map.get(s["sid"]), branch_of.get(s["sid"])
+            if tm is not None:
+                note = rs.row_begin(sid)
+                why = rs.draw_lane(page, note, sid, path, lambda: _merge_live_atoms(_parse(path, sid, now), sid), tm, now, cmap, (branch or {}).get("t"),
+                                   {**_TL_ROW, **_timeline_given(sid, name, tm, branch)})
+                if why:
+                    lane, made = _timeline_lane_here(sid, name, path, tm, branch, ctx_stops, now, live_map)
+                    rs.kept_lane(page, sid, now, *lane)
+                    if why == "not held":
+                        unread.append((sid, path, *made, lane[3], (branch or {}).get("t")))
+                continue
+            goals, kept = ended[sid]
+            state, aw_open = _timeline_state(sid, path, None, None, False, goals, True, now)
+            row = _timeline_row(sid, name, path, None, state, aw_open, kept["last_t"], ctx_stops, kept["compactions"], branch, now, live_map)
+            rs.kept_lane(page, sid, now, row, kept["bars"], _dead_lane_marks(kept["marks"], now - TL_HORIZON), kept.get("prompts") or {})
+        note = _timeline_note(set(id2name))
+        if note is None:
+            return rs.undrawn("a line of the postal log is being written")
+        views = _views_payload()
+        frame = {"type": "timeline", **views, "palette": pal.colors(_palette_name()), "activeChat": None, "focus": None, "hover": None, "usage": _usage_for_client()}
+        keys = ["type", "now", "sessions", "turns", *views, "palette", "messages", "judging", "cmapGrad", "activeChat", "focus", "hover", "usage"]
+        a = rs.draw(page, note, now, now - TL_HORIZON, cmap, keys, frame, _tl_held[0])
+        if fetch and a is not None:                       # not where the page is asked for once more: that would wait for the reading
+            rs.fetch(unread)
+        return _timeline_take(a) if a is not None else None
+    except Exception as e:                                # Python makes it
+        _tl_held[:] = [None, {}]
+        return rs.rest_from_drawing("raised %s" % type(e).__name__)
+
+
+def _timeline_said(tl):
+    """What a full build tells a browser, as text, to hold two of them together: the lanes frame, each entry beside its key, and the bars
+    frame whole. A judge's call still running ends at the clock, which moved between the two: it goes without its end, and the whole
+    frame with it."""
+    _bars, whole, _sig, (colls, _rest, _rest_sig) = _bars_fill(tl, False)
+    out = {"page": json.dumps(_timeline_skeleton(tl), default=str)}
+    for name, (ents, order) in colls.items():
+        out[name] = [[k, ents[k][1]] for k in order]
+    running = [pair for pair in out["judging"] if '"u": true' in pair[1]]
+    for pair in running:
+        call = json.loads(pair[1])
+        if call.pop("u", None):
+            call.pop("t1", None); pair[1] = json.dumps(call)
+    out["whole"] = whole.text() if not running else ""
+    return out
+
+
+def _timeline_place(ours, theirs):
+    """Where two of those part, by keys and indexes alone."""
+    k = next(k for k in ours if ours[k] != theirs[k])
+    a, b = (json.loads(x[k]) if k == "page" else x[k] for x in (ours, theirs))
+    return rsh.differ(a, b, "timeline." + k) or "timeline.%s: the text alone" % k
+
+
+def _timeline_held_together(now, live_map, rs, drawn, mine):
+    """The verdict on a page both made, and the page to serve. Where they differ all is made once more, Python's between two drawings: two
+    that are alike say that nothing moved, and Python reads the subagents' folder anew, not as its cycle first saw it."""
+    ours, theirs = _timeline_said(mine), _timeline_said(drawn)
+    if ours == theirs:
+        rs.drew("same")
+        return mine
+    trees, _live_scope.subagent_trees = getattr(_live_scope, "subagent_trees", None), None
+    try:
+        before = _timeline_drawn(now, live_map, rs, False)
+        mine = build_timeline(now, live_map)
+        after = _timeline_drawn(now, live_map, rs, False)
+    finally:
+        _live_scope.subagent_trees = trees
+    if before is not None and after is not None:
+        ours, theirs = _timeline_said(mine), _timeline_said(after)
+        if ours != theirs and _timeline_said(before) == theirs:
+            rs.drew("diff", _timeline_place(ours, theirs))
+            return mine
+    rs.drew("raced", "never the same page in %d looks" % rsh.RACED_MOST)
+    return mine
+
+
+def _timeline_made(now, live_map):
+    """The full timeline build a push needs: drawn by romp-read where the setting says so, else build_timeline's. Every hundred seconds the
+    two are made one after the other and held together (_timeline_held_together), and the page is Python's. Under _TL_BUILD_LOCK."""
+    rs = _rust_shadow()
+    due = rs.draw_due() if rs is not None else ""
+    if not due:
+        return build_timeline(now, live_map)
+    rs.moved = False
+    drawn = _timeline_drawn(now, live_map, rs, due == "draw")
+    if drawn is None and rs.moved:                        # a line was written between the parse and the drawing
+        drawn = _timeline_drawn(now, live_map, rs, due == "draw")
+    if drawn is not None and due == "draw":
+        return drawn
+    mine = build_timeline(now, live_map)
+    if drawn is not None:
+        try:
+            return _timeline_held_together(now, live_map, rs, drawn, mine)
+        except Exception as e:                            # the page stands
+            rs.rest_from_drawing("not compared: %s" % type(e).__name__)
+    return mine
 
 
 # ───────────────────────── WebSocket (stdlib, hand-rolled) ─────────────────────────
@@ -79596,7 +79823,7 @@ def _cached_timeline(now, live_map, sig, connect=False):
         _VIEW_STATS["tlBuild"] += 1
         started = time.time()
         _t0 = time.monotonic()
-        tl = build_timeline(now, live_map)
+        tl = _timeline_made(now, live_map)
         _PERF_STATS.build("timeline", False, time.monotonic() - _t0)
         _built_timeline[:] = [sig, tl, time.time(), started]
         return tl
@@ -79687,6 +79914,20 @@ def _tl_cold_lanes_at_send(m):
     return cur if cur is not None and _tl_cold_newer(cur, m) else m
 
 
+def _drawn_text(tl, bars):
+    """The whole bars frame of a drawn build, its entries' texts put together again: `turns` and `judging` by lane, an empty lane being one
+    entry under the lane's bare name."""
+    def lanes(ents, order):
+        by = {}
+        for k in order:
+            lane, _, rest = k.partition(_DELTA_SEP)
+            by.setdefault(lane, []).extend([ents[k][1]] if rest else ())
+        return "{%s}" % ", ".join("%s: [%s]" % (json.dumps(lane), ", ".join(v)) for lane, v in by.items())
+    ents, order = tl.colls["messages"]
+    return '{"type": "bars", "turns": %s, "judging": %s, "messages": [%s], "now": %s, "warming": %s}' % (
+        lanes(*tl.colls["turns"]), lanes(*tl.colls["judging"]), ", ".join(ents[k][1] for k in order), json.dumps(bars["now"]), json.dumps(bars["warming"]))
+
+
 def _bars_fill(timeline, tl_warming):
     """The bars frame of one timeline build as (bars, ms, sig, parts), filled once per build and warming flag and kept in
     _bars_wire, keyed on the build's identity and the flag: the pusher's fill (a connect push's too), and since round two
@@ -79698,6 +79939,12 @@ def _bars_fill(timeline, tl_warming):
     w = _bars_wire                                       # tuple snapshot: rebound whole, never mutated
     if w is not None and w[0] is timeline and w[1] == tl_warming:
         return w[2], w[3], w[4], w[5]
+    if isinstance(timeline, _TimelineDrawn):             # split already, by the side that made it
+        bars = {"type": "bars", "now": timeline["now"], "warming": tl_warming}
+        bars_parts = (timeline.colls, bars, json.dumps({"type": "bars", "warming": tl_warming}, sort_keys=True))
+        bars_ms = _LazyWire(lambda: _drawn_text(timeline, bars), _parts_est(bars_parts), "bars_body")
+        _bars_wire = (timeline, tl_warming, bars, bars_ms, _parts_sig(bars_parts), bars_parts)
+        return _bars_wire[2:]
     bars = {"type": "bars", "turns": timeline["turns"], "judging": timeline["judging"],
             "messages": timeline["messages"], "now": timeline["now"], "warming": tl_warming}
     bars_parts = _delta_parts("bars", bars)              # the one per-entry encode, handed down to the delta path
