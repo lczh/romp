@@ -29,6 +29,7 @@ import stat
 import sys
 import tempfile
 import unittest
+from unittest import mock
 from contextlib import redirect_stderr
 from romp_load import load_source
 from pathlib import Path
@@ -253,6 +254,23 @@ class TheSamePairIsAnnouncedOnce(_Base):
         km._prompt_answered(WEB)
         self.assertEqual((build(None), build("permission")), (0, 1), "and a permission prompt after it")
         self.assertEqual((build(None), build("permission")), (0, 0), "with nothing of the user's in between: told once")
+
+    def test_the_prompt_after_a_canceled_one_is_news_too(self):
+        card, saved = WEB + ":g1", list(km._built_feed)
+        self.addCleanup(lambda: km._built_feed.__setitem__(slice(None), saved))
+        def build(state):
+            km._built_feed[1] = _feed(_card(card, WEB, "needs_input" if state else "working", blocked=state and {"state": state}), sessions=[WEB])
+            return len(km._feed_notifications(km._built_feed[1]))
+        self.boot(_feed(_card(card, WEB, "working"), sessions=[WEB]))
+        for heard, told in ((False, 0), (True, 1)):          # a cancel nobody took is no act
+            self.assertEqual(build("picker"), 1 if not heard else 0)
+            be = mock.Mock(on_ask=mock.Mock(return_value=heard))
+            with mock.patch.object(km.Sessions, "backend_for", return_value=be), mock.patch.object(km, "_kernel_knows", return_value=True), \
+                    mock.patch.object(km, "_predict_working") as moved:
+                km._drive({"type": "cancelAsk", "id": WEB}, {"send": lambda m: None})
+            be.on_ask.assert_called_once_with(WEB, "cancel")
+            moved.assert_not_called()
+            self.assertEqual((build(None), build("picker")), (0, told))
 
     def test_the_prompt_behind_the_answered_one_is_news_though_the_card_never_moved(self):
         """Two calls that ask at once: the second prompt stands the moment the first is answered, the card in its column all

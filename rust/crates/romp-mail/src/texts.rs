@@ -1,7 +1,7 @@
 //! The mail service's texts, copied out of postal/postal_service.py. Written by scripts/mail_texts.py: change them there, then run it.
 
 /// The file these are from (handoff::fingerprint): the one whose work this program does.
-pub const FINGERPRINT: &str = "437959 6d8cf654bf4ea423";
+pub const FINGERPRINT: &str = "438136 20cdc7481b1d95d3";
 pub const HOST: &str = "127.0.0.1";
 pub const REPLY_HINT: &str = "To reply (only if you have something substantive to add, not just to acknowledge): romp mail send --kind delegate|coordinate|question <name> \"<text>\" — put the whole point in your first sentence.";
 pub const NOT_RECORDED_TEXT: &str = "the send was not recorded (the message log could not be written), so it was not delivered — nothing is lost; retry";

@@ -237,7 +237,9 @@ impl Bus {
 
     fn new_id(&self) -> Result<String, Stop> {
         let random = sys::random::<16>().map_err(fault(Path::new("/dev/urandom")))?;
-        Ok(format!("{}.{}_{}.{}", self.clock.seconds(), std::process::id(), sys::hex(&random), self.host()))
+        let now = self.clock.now();
+        let micros = (now.fract() * 1e6) as u32; // a box is read in the order of its names, and one second holds several letters
+        Ok(format!("{}.{}_{micros:05x}{}.{}", now as i64, std::process::id(), sys::hex(&random), self.host()))
     }
 
     /// This moment as the Date header has it.

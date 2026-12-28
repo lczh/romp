@@ -6420,6 +6420,10 @@ def _debt_backstop_tick(now):
         if _ask_returned(asker, debtor, ts):           # came back → retired, never escalated (see above)
             drop.append(key)
             continue
+        # the hours this machine slept are nobody's silence (2026-12-28: a night with the lid closed, and in the morning the card
+        # was on the user, before the peer had had a chance to answer)
+        if isinstance(fire_t, (int, float)) and math.isfinite(fire_t):
+            fire_t += sum(end - max(start, fire_t) for start, end in _downtime if end > fire_t)
         if isinstance(fire_t, (int, float)) and now - fire_t > NUDGE_DEFER_BACKSTOP_SECS:
             _debt_escalate(asker, debtor, ts, now)
             drop.append(key)
@@ -26062,6 +26066,11 @@ def _prompt_answered(sid):
     picker or a permission answer writes no row in the override journal, so _notify_user_acted_since cannot see it. A
     new snapshot, as the sweep's: the last one is what the file is compared with."""
     _predict_working("answer", sid=sid)
+    _prompt_spent(sid)
+
+
+def _prompt_spent(sid):
+    """_prompt_answered's half for the announcement, which a cancel shares: it answers nothing, but the user was there."""
     with _notify_prev_lock:
         prev = _NOTIFY_PREV[0] or {}
         spent = {i: dict(prev[i], announced=None, announcedAt=None) for i in _prompt_cards(sid)
@@ -26501,7 +26510,9 @@ def _drive(msg, client):
             _ask_lost(sid, client)
         _mark_views_dirty()
     elif t == "cancelAsk":
-        be.on_ask(sid, "cancel"); _mark_views_dirty()     # a cancel answers nothing — no Working prediction
+        if be.on_ask(sid, "cancel"):                      # a cancel answers nothing — no Working prediction
+            _prompt_spent(sid)
+        _mark_views_dirty()
     elif t == "askText" and msg.get("text"):
         _mid = _picker_mid_series(sid)
         if be.on_ask(sid, "text", str(msg["text"])):
@@ -57319,10 +57330,13 @@ def _feed_session_entry(s, ctx):
         # provisional working placeholder — a duplicate. A floored perm_top already covers the live prompt.
         # store_faulted excluded: "the planner has not placed this yet" is an inference from placements we
         # could not read, so a session whose store faulted gets no provisional card (its row says why).
-        pc = _provisional_card(s, name, color, fsid, live, now, store) if not store_faulted else None
+        # The prompt comes first: a session that asks before its ask is filed waits on the user, and its card said Working
+        # (2026-12-28).
+        prompt = perm_state in _NEEDS_INPUT_STATES
+        pc = _provisional_card(s, name, color, fsid, live, now, store) if not (store_faulted or prompt) else None
         if pc:
             ent_asks.append(pc)
-        elif perm_state in _NEEDS_INPUT_STATES:      # perm_top is None here (outer guard) → no goal to floor
+        elif prompt:                                 # perm_top is None here (outer guard) → no goal to floor
             # Hard-blocked on a live permission/picker prompt but with NO goal to floor (the planner hasn't
             # run — nothing to plan until the ask is answered). Surface a needs-input placeholder so the
             # block reaches the Blocked column instead of being invisible (the user 2026-06-27). Replaced
@@ -75641,13 +75655,15 @@ def _build_feed_locked(now, live_map, sig):
     #                                                       stand-in frame (off, empty) never feeds a writer that prunes by absence: the
     #                                                       diff pruned every mute whose card was not in the empty frame (round three)
     _buzzed = []
+    _prompts = {a.get("itemId") for a in feed.get("asks") or [] if (a.get("blocked") or {}).get("state") in _NEEDS_INPUT_STATES} if _fired else ()
     for _t, _b, _sid, _iid in _fired:
         _system_notify(_t, _b)
         # ONE phone buzz per session per turn end (the 2026-09-05 rule, see _buzz_claim): a card
         # moving because its session just stopped shares that stop with the turn-finished push —
         # whichever of the two files first buzzes, the other yields. The desktop notice above and
-        # the badge below are not the buzz and never yield.
-        if not _buzz_claim(_sid, _turn_end_key(_sid), "bell"):
+        # the badge below are not the buzz and never yield. A card a live prompt holds has no turn end to share: the
+        # turn is in the middle, and its question came without a sound, taken for the end of the turn before (2026-12-28).
+        if _iid not in _prompts and not _buzz_claim(_sid, _turn_end_key(_sid), "bell"):
             # the turn push already buzzed for this turn end, but carried no badge — and a CLOSED
             # installed app learns the needs-you count only from a push (review find on #937,
             # 2026-09-07). Send the card push QUIET: no sound, no re-alert; where the device honours
@@ -85712,7 +85728,7 @@ function fmtUsd(v){return '$'+Math.round(v).toLocaleString('en-US');}
 // estimated part wears the approx mark. The two windows nest, so neither can read above the other.
 var COST_WINS=[['today','today'],['monthToDate','this month']];
 var COST_GRAIN=0.00005;   // the kernel's _SPEND_GRAIN: dollars below this are rounding, not spend
-var VIEW_TZ=(function(){try{return Intl.DateTimeFormat().resolvedOptions().timeZone||'';}catch(e){return '';}})();   // the zone the windows are built in
+function viewTz(){try{return Intl.DateTimeFormat().resolvedOptions().timeZone||'';}catch(e){return '';}}   // the zone the windows are built in, asked each time: a laptop travels with its page open
 // the machines whose usage is NOT in the figures (/usage/fleet's `missing`: down, a failed read, no reading yet, an older
 // build, an unreadable ledger), each named with why and when it was last read: the cell never under-reports silently
 var MISSING=[];
@@ -85948,7 +85964,7 @@ sets.forEach(function(e){var c=e.det._cost;if(c&&c.at&&c.at>at)at=c.at;if(c&&c.t
 var gaps=costGaps(sets);if(!s&&!gaps.length)return '';
 var h='<div class="ru-tip-win ru-tip-cost"><div class=ru-tip-name><span>Usage at API prices</span>'
 // the windows are this browser's day and month; a kernel that could not build them in this zone says whose they are
-+(tz&&VIEW_TZ&&tz!==VIEW_TZ?'<span class=ru-tip-reset>in '+esc(tz)+'</span>':'')+'</div>';
++(tz&&viewTz()&&tz!==viewTz()?'<span class=ru-tip-reset>in '+esc(tz)+'</span>':'')+'</div>';
 if(s){var rows=costRows(sets),anyEst=false,tk={},kinds={tokCacheR:0,tokCacheW:0,tokIn:0,tokOut:0},hosts=[],shown={};
 COST_WINS.forEach(function(w){shown[w[0]]=lrRound(rows.map(function(r){return r.v[w[0]].usd;}));});
 h+='<table class=ru-ctab><thead><tr><th></th>'+COST_WINS.map(function(w){return '<th>'+w[1]+'</th>';}).join('')+'</tr></thead><tbody>';
@@ -86035,7 +86051,7 @@ var _ruBusy=false;
 // /usage/fleet is /usage plus one row per OTHER Claude account in the fleet (the remote readings come from
 // the tunnel supervisor's own cached poll, so this never dials anything). It collapses to a single row \u2014
 // today's exact rendering \u2014 whenever every machine is signed into the same login.
-function pullFleet(){return fetch('/usage/fleet'+(VIEW_TZ?'?tz='+encodeURIComponent(VIEW_TZ):''),{cache:'no-store'}).then(function(r){return r.ok?r.json():null;})
+function pullFleet(){return fetch('/usage/fleet'+(viewTz()?'?tz='+encodeURIComponent(viewTz()):''),{cache:'no-store'}).then(function(r){return r.ok?r.json():null;})
 .then(function(d){var rows=(d&&d.rows)||[];SELF=(d&&d.host)||SELF;NOREPORT=(d&&Array.isArray(d.noReport))?d.noReport:[];
 ACCTS=(d&&Array.isArray(d.accounts))?d.accounts:[];MISSING=(d&&Array.isArray(d.missing))?d.missing:[];
 var local=rows.length?rows[0].usage:null;
@@ -86203,7 +86219,7 @@ spPanel.innerHTML=spHead()+'<div class=rsp-load>'+__ROMP_LOADER__+'</div>';   //
 if(spPending){try{spPending.abort();}catch(e){}}
 var spAbort=new AbortController(),ms=(window.__rompSpendTimeoutMs|0)||20000;spPending=spAbort;
 var spTimer=setTimeout(function(){spAbort.abort();},ms);
-fetch('/spend/detail'+(VIEW_TZ?'?tz='+encodeURIComponent(VIEW_TZ):''),{cache:'no-store',signal:spAbort.signal}).then(function(r){if(!r.ok)throw new Error('HTTP '+r.status);return r.json();})
+fetch('/spend/detail'+(viewTz()?'?tz='+encodeURIComponent(viewTz()):''),{cache:'no-store',signal:spAbort.signal}).then(function(r){if(!r.ok)throw new Error('HTTP '+r.status);return r.json();})
 .then(function(d){clearTimeout(spTimer);var mine=(spPending===spAbort);if(mine)spPending=null;if(!SP.open||!mine)return;SP.data=d;renderSpend();},
 // a SUPERSEDED fetch (a re-open aborted it) yields whatever it carries: its AbortError rejects on the
 // next tick, while the successor is still loading and SP.data is null — a guard that leaned on SP.data

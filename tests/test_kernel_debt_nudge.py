@@ -9,6 +9,7 @@ releases the asker's wait. All fixtures SYNTHETIC (placeholder UUIDs, the notes-
 import json
 import os
 import unittest
+from unittest import mock
 from romp_load import load_source
 from pathlib import Path
 import tempfile
@@ -198,6 +199,17 @@ class ReminderOutcomes(DebtBase):
         km._debt_backstop_tick(NOW)
         self.assertEqual(self._esc, [(ASKER, DEBTOR, T_ASK)])
         self.assertEqual(self._d["debtNudged"], {})
+
+    def test_a_night_with_the_lid_closed_is_no_silence(self):
+        # 2026-12-28: the hours the machine slept counted, and in the morning the wait was the user's before the peer had woken
+        fire = NOW - km.NUDGE_DEFER_BACKSTOP_SECS - 60
+        for naps, told in (([(fire + 100, NOW - 300)], 0), ([(fire - 500, fire - 10)], 1), ([(fire - 500, fire + 50)], 1), ([(fire - 500, fire + 70)], 0)):
+            with self.subTest(naps=naps), mock.patch.object(km, "_downtime", naps):
+                self._esc.clear()
+                self._ask()
+                self._armed(fire_t=fire)
+                km._debt_backstop_tick(NOW)
+                self.assertEqual((len(self._esc), len(self._d["debtNudged"])), (told, 1 - told))
 
     def test_the_backstop_leaves_a_young_reminder_alone(self):
         self._ask()

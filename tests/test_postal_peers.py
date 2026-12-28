@@ -8,6 +8,7 @@ import tempfile
 import threading
 import time
 import unittest
+from unittest import mock
 from http.server import ThreadingHTTPServer
 from romp_load import load_source
 
@@ -458,6 +459,13 @@ class ExchangeRelaysAreBudgeted(_TwoBusHarness):
         box = pmb.read_box("sid-b", consume=True)
         self.assertEqual(len(box), 12, "every message arrived exactly once")
         self.assertEqual(sorted(len(m["body"]) for m in box), [100_000] * 12)
+
+    def test_the_letters_of_one_second_keep_their_order(self):
+        # a box is read in the order of its names, and only random digits told them apart (2026-12-28)
+        with mock.patch.object(pmb.time, "time", side_effect=[1781100000 + i / 1000 for i in range(0, 1000, 7)]):
+            ids = [pmb._unique() for _ in range(0, 1000, 7)]
+        self.assertEqual(ids, sorted(ids))
+        self.assertTrue(all(pmb._safe_id(i) and i.startswith("1781100000.") for i in ids))
 
     def test_a_name_collision_on_the_dialed_side_loses_no_message(self):
         """The drain test above failed once on CI with 11 of 12 (2026-09-08, on a PR that touched no postal

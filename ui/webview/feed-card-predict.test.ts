@@ -72,7 +72,7 @@ test("kernel: every reply-shaped drive op fans the cardPredict frame; cancel doe
   // the four answer-shaped picker ops resolve sid → live-blocked card(s); cancel answers nothing
   assert.equal((KERNEL.match(/if not _mid: _prompt_answered\(sid\)/g) || []).length, 4);
   assert.match(KERNEL, /def _prompt_answered\(sid\):[\s\S]{0,900}\n    _predict_working\("answer", sid=sid\)/);
-  assert.match(KERNEL, /be\.on_ask\(sid, "cancel"\); _mark_views_dirty\(\)\s+# a cancel answers nothing — no Working prediction/);
+  assert.match(KERNEL, /if be\.on_ask\(sid, "cancel"\):\s+# a cancel answers nothing — no Working prediction\n\s+_prompt_spent\(sid\)\n/);
   // the sid → card map reads the LAST BUILT feed payload and skips apiError floors (an answer lifts no API error)
   assert.match(KERNEL, /a\.get\("column"\) == "needs_input"/);
   assert.match(KERNEL, /\(a\.get\("blocked"\) or \{\}\)\.get\("state"\) in _NEEDS_INPUT_STATES/);

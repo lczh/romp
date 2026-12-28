@@ -52,8 +52,9 @@ class BlockedNoGoal(unittest.TestCase):
         src = inspect.getsource(km._feed_session_entry)
         # the synthesis is gated: no working card AND no top goal to floor under BLOCKED (perm_top None) ...
         self.assertIn("if not had_working and perm_top is None and ps:", src)
-        # ... and only as the fallback when there's no provisional card and a live perm/picker state
-        self.assertIn("elif perm_state in _NEEDS_INPUT_STATES:", src)
+        # ... and ahead of the provisional card, which says Working, while a prompt waits on the user
+        self.assertIn("if not (store_faulted or prompt) else None", src)
+        self.assertIn("elif prompt:", src)
         self.assertIn("_blocked_placeholder(s, name, color, fsid, live, now, perm_state", src)
 
     def test_picker_card_titles_with_the_live_questions_actual_text(self):

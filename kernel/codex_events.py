@@ -20,6 +20,7 @@ error settles) carry a monotonic sequence for the same reason.
 from __future__ import annotations
 
 import json
+import re
 import time
 from datetime import datetime, timezone
 
@@ -526,6 +527,8 @@ class ThreadNormalizer:
                                   [{"type": "text", "text": err.get("message") or "turn failed"}],
                                   stop="end_turn")
             rec["isApiErrorMessage"] = True
+            if self._for_the_user(err):
+                rec["rompNoRetry"] = True
             out.append(rec)
             return out
         if status == "interrupted":
@@ -609,6 +612,14 @@ class ThreadNormalizer:
         return self._boundary("cb-%s" % (wire_tid or self.turn_id or "0"), None,
                               p.get("trigger") or "auto")
 
+    @staticmethod
+    def _for_the_user(err):
+        """Whether a Codex failure stays until the user acts: a full context, a login that ended, a model the plan lacks (Codex
+        tells the last two only in words). Retried like a passing one, each came back every time, for ever (2026-12-28). Not a
+        usage limit: that one ends by itself."""
+        return err.get("codexErrorInfo") == "contextWindowExceeded" or bool(re.search(
+            r"401 Unauthorized|is not supported when using Codex", err.get("message") or ""))
+
     def _error(self, p):
         if p.get("willRetry"):
             return []   # transient — the backend may chip it; the transcript records outcomes
@@ -621,5 +632,7 @@ class ThreadNormalizer:
                               [{"type": "text", "text": err.get("message") or "error"}],
                               stop="end_turn")
         rec["isApiErrorMessage"] = True
+        if self._for_the_user(err):
+            rec["rompNoRetry"] = True
         out.append(rec)
         return out
