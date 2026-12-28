@@ -310,6 +310,32 @@ class TheStandingBoard(Base):
         km._live_scope.board_print = None
         self.assertFalse(km._tab_stands("s1", False), "an event's cycle has no print")
 
+    def test_an_answer_a_tab_leaned_on_counts_from_when_it_was_given(self):
+        """A background tab's answers may be CHAT_DEPS_REST_S old (_chat_sig_deps): what stands on them stands so much shorter."""
+        self.addCleanup(setattr, km._live_scope, "board_print", None); self.addCleanup(setattr, km._live_scope, "deps_at", None)
+        km._live_scope.board_print = km._board_print(self.live)
+        now = time.monotonic()
+        km._live_scope.deps_oldest, km._live_scope.deps_at = None, now - 1.5
+        km._tab_checked("s1", True)
+        km._live_scope.deps_at = now - 0.5
+        km._tab_checked("s2", True)
+        self.assertEqual((km._TAB_CHECKED["s1"][0], km._TAB_CHECKED["s2"][0], km._live_scope.deps_oldest), (now - 1.5, now - 0.5, now - 1.5))
+        self.cycle(1)                                      # a push that leaned on nothing begins its own count
+        self.assertGreater(km._BOARD["at"], now)
+        leans = lambda sid, shown=False: self.stood.append(km._tab_stands(sid, shown))    # noqa: E731
+        for push, stood, at in ((lambda live_map=None: setattr(km._live_scope, "deps_oldest", now - 1.5), [], now - 1.5),
+                                (lambda live_map=None: (leans("s2"), leans("s1", True)), [True, False], now - 0.5),      # a tab that stands is as old as its answer
+                                (lambda live_map=None: (leans("s1"), leans("s2")), [True, True], now - 1.5)):
+            self.stood, km._BOARD["print"] = [], None
+            with mock.patch.object(km, "_push_all", push):
+                km._pusher_cycle_jobs(int(time.time()), self.live, True)
+            self.assertEqual((self.stood, km._BOARD["at"]), (stood, at))
+        # the push that is made because the board's time is up leans on nothing
+        self.stood, km._BOARD["at"] = [], now - km.BOARD_STAND_S - 1
+        with mock.patch.object(km, "_push_all", lambda live_map=None: (leans("s1"), self.stood.append(km._live_scope.board_floor))):
+            km._pusher_cycle_jobs(int(time.time()), self.live, True)
+        self.assertEqual((self.stood, km._live_scope.board_floor), ([False, True], False))
+
     def test_a_component_the_print_missed_is_named(self):
         self.addCleanup(setattr, km._live_scope, "board_print", None)
         km._live_scope.board_print = km._board_print(self.live)
