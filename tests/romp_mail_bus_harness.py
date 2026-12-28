@@ -962,8 +962,8 @@ class BusTrouble(Exception):
     """The harness could not do its own part: no verdict about the two programs."""
 
 
-_ID = re.compile(r"(\d{9,11})\.(\d+)_([0-9a-f]{32})\." + HOST_NAME)
-_CUT_ID = re.compile(r"\b\d{9,11}\.\d+_[0-9a-f]{0,32}(?:\.[a-z]*)?")
+_ID = re.compile(r"(\d{9,11})\.(\d+)_([0-9a-f]{32,37})\." + HOST_NAME)
+_CUT_ID = re.compile(r"\b\d{9,11}\.\d+_[0-9a-f]{0,37}(?:\.[a-z]*)?")
 _REF = re.compile(r"<(id\d+)>")
 _CRASH = re.compile(r"^-{40}\nException occurred during processing.*?^-{40}\n", re.M | re.S)
 

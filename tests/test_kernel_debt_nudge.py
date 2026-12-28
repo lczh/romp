@@ -13,6 +13,7 @@ from unittest import mock
 from romp_load import load_source
 from pathlib import Path
 import tempfile
+import time
 
 BIN = os.path.join(os.path.dirname(os.path.dirname(os.path.realpath(__file__))), "bin")
 os.environ["ROMP_KERNEL_NO_OPEN"] = "1"
@@ -210,6 +211,19 @@ class ReminderOutcomes(DebtBase):
                 self._armed(fire_t=fire)
                 km._debt_backstop_tick(NOW)
                 self.assertEqual((len(self._esc), len(self._d["debtNudged"])), (told, 1 - told))
+
+    def test_the_backstop_records_the_sleep_itself_when_it_wakes_first(self):
+        # it runs every half second and the producer's look comes seconds later: the night was not on record yet
+        fire = NOW - km.NUDGE_DEFER_BACKSTOP_SECS - 60
+        clock = mock.Mock(wraps=time, time=lambda: NOW, monotonic=lambda: 5000.0)
+        with mock.patch.object(km, "_downtime", []), mock.patch.object(km, "_awake_at", [fire + 30, 4999.0]), \
+                mock.patch.object(km, "time", clock), mock.patch.object(km, "_downtime_owed", []):
+            self._ask()
+            self._armed(fire_t=fire)
+            km._debt_backstop_tick(NOW)
+            self.assertEqual((self._esc, km._downtime), ([], [(fire + 31, NOW)]))
+            km._note_sleep()
+            self.assertEqual(len(km._downtime), 1, "the producer, second, has nothing to add")
 
     def test_the_backstop_leaves_a_young_reminder_alone(self):
         self._ask()

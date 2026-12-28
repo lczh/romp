@@ -337,7 +337,7 @@ class MessageIdsNeverCollide(unittest.TestCase):
     def test_the_id_carries_128_bits_of_randomness(self):
         mid = pm._unique()
         self.assertTrue(pm._safe_id(mid), "still a path component the outbox accepts")
-        self.assertRegex(mid, r"^\d+\.\d+_[0-9a-f]{32}\.TESTHOST$")
+        self.assertRegex(mid, r"^\d+\.\d+_[0-9a-f]{37}\.TESTHOST$", "five digits of microseconds, then the 128 bits")
         self.assertEqual(len({pm._unique() for _ in range(10000)}), 10000, "ten thousand mints, zero collisions")
 
     def test_a_standing_message_is_never_replaced(self):

@@ -614,11 +614,11 @@ class ThreadNormalizer:
 
     @staticmethod
     def _for_the_user(err):
-        """Whether a Codex failure stays until the user acts: a full context, a login that ended, a model the plan lacks (Codex
-        tells the last two only in words). Retried like a passing one, each came back every time, for ever (2026-12-28). Not a
-        usage limit: that one ends by itself."""
-        return err.get("codexErrorInfo") == "contextWindowExceeded" or bool(re.search(
-            r"401 Unauthorized|is not supported when using Codex", err.get("message") or ""))
+        """Whether a Codex failure stays until the user acts: a login that ended, a key refused or out of credit, a model the plan
+        lacks (Codex tells all but the first only in words). Retried like a passing one, each came back every time, for ever
+        (2026-12-28). Not a plan's usage limit, which ends by itself, nor a full context: the next turn begins by compacting."""
+        return err.get("codexErrorInfo") == "unauthorized" or bool(re.search(
+            r"401 Unauthorized|Quota exceeded|is not supported when using Codex", err.get("message") or ""))
 
     def _error(self, p):
         if p.get("willRetry"):

@@ -370,7 +370,10 @@ class Chain(unittest.TestCase):
 
     def test_a_failure_only_the_user_can_mend_is_not_for_a_retry(self):
         # each came back every time, for ever (2026-12-28); the words are Codex's own (runtime 0.177.1)
-        cases = (({"message": "Codex ran out of room in the model's context window.", "codexErrorInfo": "contextWindowExceeded"}, True),
+        cases = (({"message": "Codex ran out of room in the model's context window.", "codexErrorInfo": "contextWindowExceeded"}, False),
+                 ({"message": "Your access token could not be refreshed because your refresh token has expired. Please log out and sign in again.",
+                   "codexErrorInfo": "unauthorized"}, True),
+                 ({"message": "Quota exceeded. Check your plan and billing details.", "codexErrorInfo": "usageLimitExceeded"}, True),
                  ({"message": "unexpected status 401 Unauthorized: Your token has expired", "codexErrorInfo": "other"}, True),
                  ({"message": "The 'gpt-5-test' model is not supported when using Codex with a ChatGPT account.", "codexErrorInfo": "other"}, True),
                  ({"message": "You've hit your usage limit.", "codexErrorInfo": "usageLimitExceeded"}, False),

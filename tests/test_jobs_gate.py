@@ -2598,6 +2598,7 @@ class TheSevenFaults(_GateLab):
         fire = T0 - 100
         self._walk_world(debtNudged={"%s>%s:%d" % (ASKER, SID, T0 - 200): fire})
         due = math.floor(fire + km.NUDGE_DEFER_BACKSTOP_SECS) + 1
+        self.stub("_note_sleep", lambda: None)             # this clock jumps, as a machine's does over a sleep
         self.passes(2, T0)
         self.assertEqual((self.last()["autoNudge"], self.rec("autoNudge")["dues"]), ("closed", [due]), "the backstop's instant")
         self.owed_fault_after("autoNudge", lambda: self.fault_once("_debt_backstop_tick"), T0 + 1)
