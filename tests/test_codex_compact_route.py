@@ -1626,7 +1626,7 @@ class RealBackendCompact(unittest.TestCase):
         km._end_on_idle_save({sid})
         with mock.patch.object(km, "_send_to_app", lambda app, m: broadcast.append((app, m))), \
              mock.patch.object(km, "_parse", lambda path, sid, now: {"turns": []}), \
-             mock.patch.object(km, "_session_working", lambda turns: False):
+             mock.patch.object(km, "_session_working", lambda turns, tm=None: False):
             km._end_on_idle_sweep(int(time.time()), km.Sessions.live())
         self.assertEqual(km._end_on_idle_load(), set(), "the wish is spent")
         self.assertIn(("chat", {"type": "closed", "id": sid}), broadcast)
@@ -1700,7 +1700,7 @@ class RealBackendCompact(unittest.TestCase):
         km._end_on_idle_save({sid})
         with mock.patch.object(km, "_send_to_app", lambda app, m: broadcast.append((app, m))), \
              mock.patch.object(km, "_parse", lambda path, sid, now: {"turns": []}), \
-             mock.patch.object(km, "_session_working", lambda turns: False):
+             mock.patch.object(km, "_session_working", lambda turns, tm=None: False):
             km._end_on_idle_sweep(int(time.time()), km.Sessions.live())
         self.assertEqual(km._end_on_idle_load(), set(), "the wish is spent")
         return [m for app, m in broadcast if app == "chat" and m.get("type") == "err" and m.get("copy") == text]

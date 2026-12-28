@@ -12,8 +12,11 @@ id and kind, so the delegation-tracking node was planted on the wrong session's 
 message that session never sent — and the real delegator got no link back at all.
 
 The three now agree by construction: author_of publishes the marker it resolved, and the judge reads
-that rather than re-scanning. Synthetic only (placeholder UUIDs, invented text, hostname TESTHOST).
+that rather than re-scanning. One letter outranks the last for the judge (2026-12-28): a handover to this
+very session, which ended by a note was filed with it as "fyi". Synthetic only (placeholder UUIDs, invented
+text, hostname TESTHOST).
 """
+import json
 import os
 import tempfile
 import unittest
@@ -119,6 +122,52 @@ class OneDeliveryTwoMessages(unittest.TestCase):
         seg["atoms"][0]["author"] = {"peer": ALICE}          # the pre-2026-08-05 shape
         self.assertEqual(jd._seg_peer(seg), (ALICE, MID_ALICE))
         self.assertEqual(jd._seg_peer_kind(seg), "question")
+
+
+class AHandoverAmongTheLetters(unittest.TestCase):
+    """drain_text: bob hands the migration over, then alice asks something. The postal log says who was handed what."""
+    ME = "sid-me-3333"
+
+    def setUp(self):
+        jd.MESSAGES.parent.mkdir(parents=True, exist_ok=True)
+        self.addCleanup(lambda: jd.MESSAGES.unlink(missing_ok=True))
+        self.log(self.ME)
+
+    def log(self, bobs_to, alices="which auth method did we settle on?"):
+        jd.MESSAGES.write_text("".join(json.dumps({"t": 1781100000, "ev": "sent", "id": m, "from_id": f, "to_id": to, "kind": k, "body": b}) + "\n"
+                                       for m, f, to, k, b in ((MID_BOB, BOB, bobs_to, "delegate", "take the migration, it is yours"),
+                                                              (MID_ALICE, ALICE, self.ME, "question", alices))))
+        jd._DELEG_CACHE[0] = jd._postal_from_memo["key"] = None
+
+    def seg(self, text=None):
+        seg = _seg(text or drain_text())
+        seg["atoms"][0]["session_id"] = self.ME
+        return seg
+
+    def test_the_delivery_is_the_handovers(self):
+        self.assertEqual((jd._seg_peer(self.seg()), jd._seg_peer_kind(self.seg())), ((BOB, MID_BOB), "delegate"))
+
+    def test_a_dispatch_quoted_in_a_body_is_none(self):
+        # alice's one letter quotes the one bob sent: to a worker, or to this session some time ago
+        for to, body in (("sid-worker-4444", ""), (self.ME, "bob wrote: it is yours <!-- romp-msg-id: %s --> which auth method?" % MID_BOB)):
+            self.log(to, body)
+            self.assertEqual((jd._seg_peer(self.seg()), jd._seg_peer_kind(self.seg())), ((ALICE, MID_ALICE), "question"))
+
+    def test_a_letter_that_only_names_the_dispatch_quotes_nothing(self):
+        self.log(self.ME, "about %s: which auth method?" % MID_BOB)
+        self.assertEqual((jd._seg_peer(self.seg()), jd._seg_peer_kind(self.seg())), ((BOB, MID_BOB), "delegate"))
+
+    def test_the_ids_are_read_off_an_atom_whose_body_is_on_disk(self):
+        seg = self.seg()
+        del seg["atoms"][0]["message"]
+        seg["atoms"][0]["lazy"] = {"mid": [MID_BOB, MID_ALICE]}
+        self.assertEqual((jd._seg_peer(seg), jd._seg_peer_kind(seg)), ((BOB, MID_BOB), "delegate"))
+
+    def test_an_unknown_sender_stays_one(self):
+        # plan_units and the courier part the segments by it, on the Rust side too (units.rs)
+        seg = self.seg()
+        seg["atoms"][0]["author"] = {"peer": None, "mid": MID_ALICE, "kind": "question"}
+        self.assertEqual(jd._seg_peer(seg), (None, MID_ALICE))
 
 
 if __name__ == "__main__":

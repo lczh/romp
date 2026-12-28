@@ -483,12 +483,13 @@ class TwoPrograms(unittest.TestCase):
         registry = {API: {"tid": "live"}, "s2": {"tid": "ended", "dead": True}, "s3": {"tid": "two"}, "s4": {"tid": "two"}, "../s": {"tid": "bad"}}
         cases = []
 
-        def case(name, *lines, files=(), modes=(), falls=False, working=None, peers=(), more=(), own=None, **env):
+        def case(name, *lines, files=(), modes=(), falls=False, working=None, peers=(), more=(), own=None, kernel=("lists",), **env):
             for line in lines:
                 w = self.plain(**env)
                 for path, data in dict(files).items():
                     w.put(path, data)
                 w.modes.update(modes)
+                w.kernel = kernel
                 w.working, w.peers, w.rows = working or w.working, dict(peers), ([own, *w.rows[1:]] if own else w.rows) + list(more)
                 cases.append((name, w, line if isinstance(line, list) else line.split(), falls))
         for thread in ("live", "ended", "two", "bad", "unknown", " "):
@@ -517,6 +518,10 @@ class TwoPrograms(unittest.TestCase):
         case("after a clear", "drain --id " + WEB_NOW, "wake --id " + WEB_NOW, files={"sdk/%s.json" % WEB: {"lastSid": WEB_NOW}}, ROMP_SID=WEB)
         case("a child of the session", "drain --id " + STRANGER, "wake --id " + STRANGER, files={"sdk/%s.json" % WEB: {"lastSid": WEB_NOW}}, ROMP_SID=WEB)
         case("a record that cannot be read", "drain --id " + WEB_NOW, files={"sdk/%s.json" % WEB: "{"}, ROMP_SID=WEB)
+        for who in (WEB_NOW, STRANGER):
+            case("after a clear, or a child, and a silent kernel", "inbox", "sent", "agents", "recall api", "send api hi", kernel=("hangs up",), ROMP_SID=WEB, CLAUDE_CODE_SESSION_ID=who,
+                 files={"sdk/%s.json" % WEB: {"lastSid": WEB_NOW}, "names/" + WEB: "web\t/w/web\n", "postal/mail/%s/new/m1" % WEB: "From: api\n\nhello\n",
+                        "timeline/messages.jsonl": json.dumps({"t": NOW, "ev": "sent", "id": "m2", "from_id": WEB, "to_id": API}) + "\n"})
         case("said once, by the one that ends it", "drain --id " + WEB_NOW, files={"sdk/%s.json" % WEB: "{"}, falls=True, ROMP_SID=WEB, ROMP_POSTAL_PORT=str(NOWHERE))
         case("white space of Python's", ["send", "api", "\x1f \u3000"], ["send", "--from", "\x1cok", "api", "hi"], ["working", "\x1f"])
         case("twenty sent", "sent", files={"timeline/messages.jsonl": "".join(json.dumps({"t": NOW + 60 * i, "ev": "sent", "id": "m%d" % i, "from_id": WEB, "to_id": API}) + "\n" for i in range(20))})

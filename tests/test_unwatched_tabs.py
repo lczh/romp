@@ -1730,7 +1730,7 @@ class WhatNeverReadABackgroundBuild(_Base):
                                                          {"sid": "s3", "name": "tests", "path": "/p3"}, {"sid": "s4", "name": "docs", "path": "/p4"}]
             km._parse_cached = lambda path: {"turns": [path]} if path == "/p1" else None
             km._merge_live_atoms = lambda ps, sid, shown_texts=(): ps
-            km._session_working = lambda turns: False        # web's cached parse: its last turn is closed
+            km._session_working = lambda turns, tm=None: False        # web's cached parse: its last turn is closed
             km._session_awaiting = lambda sid, path, idle, stamp=False: {"why": "a delegate"} if sid == "s3" else None
             live = {"s1": {"state": "working"}, "s2": {"state": "working"}, "s3": {"state": "waiting"}}
             self.assertEqual(km._chat_dots_off(0, live), (["api"], ["tests"]),

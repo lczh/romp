@@ -62,7 +62,7 @@ def turn_completed(turn="t1", status="completed", error=None):
     return "turn/completed", {"threadId": TID, "turn": t}
 
 
-def token_usage(inp=1000, out=50, cached=800, reasoning=25, last_total=1875, window=272000,
+def token_usage(inp=1000, out=50, cached=800, reasoning=25, last_total=1050, window=272000,
                 cum_total=999999):
     # last != total on purpose: `last` is the context-occupancy proxy, `total` the thread-cumulative
     # cost number — a fixture where they coincide would hide a reader picking the wrong one
@@ -132,17 +132,19 @@ class Chain(unittest.TestCase):
         self.assertEqual(a["parentUuid"], u["uuid"])
         self.assertEqual(a["message"]["stop_reason"], "end_turn")     # held, flushed by turn end
         self.assertEqual(a["message"]["model"], "gpt-5-test")
-        self.assertEqual(a["message"]["usage"]["input_tokens"], 1000)
-        self.assertEqual(a["message"]["usage"]["output_tokens"], 75)  # output + reasoning folded
-        self.assertEqual(a["message"]["usage"]["cache_read_input_tokens"], 800)
+        # Codex counts the cached part inside its input and the reasoning inside its output (2026-12-28): filed once
+        # each, the parts add up to the frame's own total
+        self.assertEqual(a["message"]["usage"], {"input_tokens": 200, "output_tokens": 50, "cache_read_input_tokens": 800,
+                                                 "cache_creation_input_tokens": 0})
+        self.assertEqual(sum(a["message"]["usage"].values()), token_usage()[1]["tokenUsage"]["last"]["totalTokens"])
         self.assertEqual(u["cwd"], "/TESTDIR")
         self.assertTrue(u["timestamp"].endswith("Z"))
 
     def test_multi_call_turn_sums_usage(self):
         # Codex sends one tokenUsage frame per model call, `last` = THAT call's numbers, and a tool
         # round trip is a further call — so a turn's settle must carry the frames' SUM. Keeping only
-        # the newest frame reported about 1/N of an N-call turn (1200 / 35 / 900 here, not 2200 /
-        # 110 / 1700), and the kernel's analytics sum one usage per assistant record, so a session's
+        # the newest frame reported about 1/N of an N-call turn (300 / 30 / 900 here, not 500 /
+        # 80 / 1700), and the kernel's analytics sum one usage per assistant record, so a session's
         # Codex turns under-counted by their call count with nothing to flag it.
         n = norm()
         recs = feed(n,
@@ -159,8 +161,8 @@ class Chain(unittest.TestCase):
         settle = recs[-1]
         self.assertEqual(settle["message"]["stop_reason"], "end_turn")
         usage = settle["message"]["usage"]
-        self.assertEqual(usage["input_tokens"], 2200)
-        self.assertEqual(usage["output_tokens"], 110)               # (50+25) + (30+5), reasoning folded
+        self.assertEqual(usage["input_tokens"], 500)                # (1000-800) + (1200-900), the cached part apart
+        self.assertEqual(usage["output_tokens"], 80)                # 50 + 30, the reasoning inside it
         self.assertEqual(usage["cache_read_input_tokens"], 1700)
         mid = [r for r in recs if r["type"] == "assistant" and
                r["message"]["content"][0].get("type") == "text"][0]
@@ -174,7 +176,7 @@ class Chain(unittest.TestCase):
                      item_completed(agent_item("Still fine", "a3")),
                      token_usage(inp=500, out=10, cached=100, reasoning=0),
                      turn_completed("t2"))
-        self.assertEqual(recs2[-1]["message"]["usage"]["input_tokens"], 500)
+        self.assertEqual(recs2[-1]["message"]["usage"]["input_tokens"], 400)
         self.assertEqual(recs2[-1]["message"]["usage"]["output_tokens"], 10)
 
     def test_mid_turn_text_flushes_null(self):
@@ -458,7 +460,7 @@ class Chain(unittest.TestCase):
                 self.assertEqual(end["message"]["stop_reason"], "end_turn")
                 self.assertTrue(cx.ends_turn(end))
                 self.assertEqual(end["message"]["content"], [], "renders nothing, counts as no work")
-                self.assertEqual(end["message"]["usage"]["input_tokens"], 1000,
+                self.assertEqual(end["message"]["usage"]["input_tokens"], 200,
                                  "the turn's usage lands on the end record")
                 self.assertGreaterEqual(cx.record_ms(end["timestamp"]),
                                         max(cx.record_ms(r["timestamp"]) for r in recs),
@@ -481,7 +483,7 @@ class Chain(unittest.TestCase):
         self.assertEqual([(r["type"], r["uuid"], r["message"].get("stop_reason")) for r in recs],
                          [("user", "u1", None), ("assistant", "a1", "end_turn")])
         self.assertEqual(recs[-1]["message"]["content"], [{"type": "text", "text": "Fixed."}])
-        self.assertEqual(recs[-1]["message"]["usage"]["input_tokens"], 1000, "the reply carries the turn's usage")
+        self.assertEqual(recs[-1]["message"]["usage"]["input_tokens"], 200, "the reply carries the turn's usage")
         self.assertFalse([r["uuid"] for r in recs if r["uuid"].endswith("-end")], "no end record")
         self.assertEqual(feed(n, turn_completed("t1")), [],
                          "a repeat after the held reply ended the turn writes no second end")
@@ -941,7 +943,7 @@ class ParseIntegration(unittest.TestCase):
                                  (None, ["cc1", "t1-end"], True),
                                  ("u2", ["u2", "a2"], True)])
         end = next(a for a in s["turns"][1]["atoms"] if a.get("uuid") == "t1-end")
-        self.assertEqual(end["message"]["usage"]["input_tokens"], 1000, "the turn's usage rides the end")
+        self.assertEqual(end["message"]["usage"]["input_tokens"], 200, "the turn's usage rides the end")
 
     def test_a_completion_delivered_twice_writes_no_second_end(self):
         """A turn/completed delivered twice (2026-09-23, the post-merge review of the restart-cut
@@ -977,7 +979,7 @@ class ParseIntegration(unittest.TestCase):
                          [("u1", True), ("u2", True)])
         ends = [a for a in s["turns"][0]["atoms"] if a.get("uuid", "").startswith("t1-end")]
         self.assertEqual([a["uuid"] for a in ends], ["t1-end"])
-        self.assertEqual(ends[0]["message"]["usage"]["input_tokens"], 1000, "the turn's usage, carried once")
+        self.assertEqual(ends[0]["message"]["usage"]["input_tokens"], 200, "the turn's usage, carried once")
 
     def test_a_late_completion_for_the_previous_turn_ends_nothing(self):
         """A stale turn/completed (2026-09-23, the post-merge review of the restart-cut fix): t1 settles,
@@ -1019,7 +1021,7 @@ class ParseIntegration(unittest.TestCase):
                 self.assertEqual([((t["trigger"] or {}).get("uuid"), t["ended"]) for t in s["turns"]], final)
                 reply = recs[-1]
                 self.assertEqual((reply["uuid"], reply["message"]["stop_reason"]), ("a2", "end_turn"))
-                self.assertEqual(reply["message"]["usage"]["input_tokens"], 1000,
+                self.assertEqual(reply["message"]["usage"]["input_tokens"], 200,
                                  "t2's usage, which the late completion did not take")
 
     def test_a_turn_with_no_item_at_all_ends_on_its_end_record_alone(self):
@@ -1035,7 +1037,7 @@ class ParseIntegration(unittest.TestCase):
         recs = feed(n, turn_started("t1"), token_usage(), turn_completed("t1"))
         self.assertEqual([(r["type"], r["uuid"], r["message"]["content"], r["message"]["stop_reason"])
                           for r in recs], [("assistant", "t1-end", [], "end_turn")])
-        self.assertEqual(recs[0]["message"]["usage"]["input_tokens"], 1000)
+        self.assertEqual(recs[0]["message"]["usage"]["input_tokens"], 200)
         m, p = token_usage()
         recs += feed(n, turn_started("t2"),
                      item_completed(user_item("now lint", "u2"), MS + 300000, turn="t2"),

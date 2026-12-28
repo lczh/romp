@@ -27,10 +27,12 @@ import json
 import os
 import tempfile
 import threading
+import time
 import unittest
 import uuid
 import urllib.error
 import urllib.request
+from unittest import mock
 from http.server import ThreadingHTTPServer
 from romp_load import load_source
 
@@ -46,6 +48,7 @@ SID = "11111111-2222-3333-4444-555555555555"
 PEER = "22222222-3333-4444-5555-666666666666"
 MID1 = "1700000000.111111.TESTHOST"
 MID2 = "1700000001.222222.TESTHOST"
+MID3 = "1700000002.333333.TESTHOST"
 
 
 def _banner(*mids, body="the pod is up; please take the next fire"):
@@ -268,6 +271,178 @@ class StrandedMailGoesBackToTheBus(_StrandWorld):
         self.assertEqual(sb.postal_mids(None), [])
 
 
+class TheMailOfAnEndedSessionGoesBack(_StrandWorld):
+    """The user ends a session (SdkBackend.kill, behind every End door) while peer mail waits in its queue: the mail goes back to
+    the bus by id, once the session's thread has ended. Until 2026-12-28 it stayed in the ended session's queue, its sender told
+    it was read."""
+
+    def setUp(self):
+        super().setUp()
+        self.handed = []
+        self.be.postal_restore = lambda sid, mids: (self.handed.extend(mids), set(mids))[1]
+
+    def _queue(self):
+        return (sb.read_reg(self.be.state_dir, SID) or {}).get("queue")
+
+    def _waiting(self):
+        """A session in one long command: the CLI holds the first letter, the rest waits behind it, among the user's own words. What
+        an End schedules on its loop is done at once."""
+        s = self._sess(queue=[_banner(MID2), "typed by the user", _banner(MID3)])
+        s.loop, s.client = mock.Mock(call_soon_threadsafe=lambda f, *a: f(*a)), object()
+        s._untaken = {"text": _banner(MID1), "item": _banner(MID1), "fresh": False, "settled": False, "t": 100, "off": 0, "fsid": SID}
+        return s
+
+    def _thread_ends(self, s):
+        async def over():
+            pass
+        with mock.patch.object(s, "_amain", over):
+            s._run()
+
+    def _hand_backs(self):
+        for t in [t for t in threading.enumerate() if t.name.startswith("end-mail:")]:
+            t.join(10)
+
+    def test_the_letters_go_back_once_the_thread_has_ended_and_the_users_words_stay(self):
+        s = self._waiting()
+        self.be.kill(SID)
+        self.assertEqual(self.handed, [], "the CLI may still take the letter it holds")
+        self._thread_ends(s)
+        self.assertEqual(self.handed, [MID1, MID2, MID3], "each letter once, the held one too")
+        self.assertEqual(self._queue(), ["typed by the user"], "a revive finds the letters in the box, not here as well")
+
+    def test_words_that_quote_a_letters_marker_stop_no_letter(self):
+        quote = "it writes <!-- romp-msg-id: <id> --> under each letter"
+        s = self._waiting()
+        sb.write_reg(self.be.state_dir, SID, dict(sb.read_reg(self.be.state_dir, SID), queue=[_banner(MID2) + quote, quote, _banner(MID3)]))
+        self.be.kill(SID)
+        self._thread_ends(s)
+        self.assertEqual([m for m in self.handed if m != "<id>"], [MID1, MID2, MID3])
+        self.assertEqual(self._queue(), [quote], "the user's own words, for a revive")
+
+    def test_a_letter_the_cli_took_before_the_end_is_not_handed_back(self):
+        s = self._waiting()
+        with open(sb.transcript_path(self.cwd, SID), "a") as f:
+            f.write(json.dumps({"type": "user", "message": {"role": "user", "content": [{"type": "text", "text": _banner(MID1)}]}}) + "\n")
+        self.be.kill(SID)
+        self._thread_ends(s)
+        self.assertEqual(self.handed, [MID2, MID3])
+        self.assertEqual(self._queue(), ["typed by the user"])
+
+    def _revive(self):
+        self.be.resume("web", SID)
+        s = self.be.sessions[SID] = sb.SdkSession(self.be, sb.read_reg(self.be.state_dir, SID))
+        return s
+
+    def test_a_session_revived_while_its_thread_was_ending_keeps_the_queue_it_read(self):
+        s = self._waiting()
+        self.be.kill(SID)
+        s2 = self._revive()
+        self._thread_ends(s)
+        self.assertEqual(self.handed, [])
+        self.assertEqual(s2.pending(), [_banner(MID1), _banner(MID2), "typed by the user", _banner(MID3)],
+                         "the letter the old CLI held too, each once and in order")
+
+    def test_a_letter_held_across_a_reconnect_reaches_the_session_revived_before_its_old_thread_ended(self):
+        s = self._waiting()
+        s.client = None                                  # between two connections: no CLI to stop, the hold is carried
+        self.be.kill(SID)
+        self._revive()
+        with mock.patch.object(self.be, "deliver") as deliver:
+            self._thread_ends(s)
+        self.assertEqual(deliver.mock_calls, [mock.call(SID, _banner(MID1))])
+
+    def test_a_session_revived_while_the_bus_does_not_answer_loses_and_repeats_nothing(self):
+        s, revived = self._waiting(), []
+
+        def stalled(sid, mids):
+            revived.append(self._revive())
+            revived[0].unqueue(0)                        # its CLI is fed the first letter
+            raise TimeoutError("timed out")
+        self.be.postal_restore = stalled
+        self.be.kill(SID)
+        self._thread_ends(s)
+        self.assertEqual(len(revived), 1, "asked about the first letter only: the session lives")
+        self.assertEqual(self._queue(), [_banner(MID2), "typed by the user", _banner(MID3)], "the running session's queue, as it saved it")
+        self.assertEqual(revived[0].pending(), self._queue())
+
+    def test_a_letter_the_bus_took_as_the_session_was_revived_leaves_the_queue_it_runs_on(self):
+        s, revived = self._waiting(), []
+        self.be.postal_restore = lambda sid, mids: (revived.append(self._revive()), self.handed.extend(mids), set(mids))[2]
+        self.be.kill(SID)
+        self._thread_ends(s)
+        self.assertEqual(self.handed, [MID1], "it comes from the mailbox now")
+        self.assertEqual(revived[0].pending(), [_banner(MID2), "typed by the user", _banner(MID3)])
+        self.assertEqual(self._queue(), revived[0].pending())
+
+    def test_a_kernel_that_dies_as_it_asks_the_bus_leaves_the_letters_to_the_next_one(self):
+        class Dies(BaseException):
+            pass
+        s = self._waiting()
+        self.be.postal_restore = mock.Mock(side_effect=Dies)
+        self.be.kill(SID)
+        with self.assertRaises(Dies):
+            self._thread_ends(s)
+        self.assertEqual(self._queue(), [_banner(MID1), _banner(MID2), "typed by the user", _banner(MID3)])
+
+    def test_the_next_kernel_hands_back_what_an_end_left_but_not_the_letters_of_long_ago(self):
+        new = ["%d.1_a.TESTHOST" % (time.time() - ago) for ago in (3600, 60)]
+        queue = [_banner(MID1), _banner(new[0]), "typed by the user", _banner(new[1])]
+        self._sess(queue=queue, alive=False)
+        sb.write_reg(self.be.state_dir, PEER, {"sid": PEER, "name": "api", "alive": True, "cwd": self.cwd, "queue": [_banner(new[0])]})
+        with mock.patch.object(sb, "BOOT_MAIL_WAIT_S", 0), mock.patch.object(self.be, "_ensure"), mock.patch.object(self.be, "_start_test_root_sweep"):
+            self.be._boot_reconcile(sb.list_regs(self.be.state_dir))
+            for t in [t for t in threading.enumerate() if t.name == "boot-mail"]:
+                t.join(10)
+        self.assertEqual(self.handed, new, "of the ended session alone")
+        self.assertEqual(self._queue(), [_banner(MID1), "typed by the user"], "the old letter waits for a revive, as it did")
+
+    def test_a_registry_from_before_it_named_its_session_loses_nothing(self):
+        self._waiting()
+        del self.be.sessions[SID]
+        reg = sb.read_reg(self.be.state_dir, SID)
+        del reg["sid"]
+        sb.write_reg(self.be.state_dir, SID, reg)
+        self.be.kill(SID)
+        self._hand_backs()
+        self.assertEqual((self.handed, self._queue()), ([MID2, MID3], ["typed by the user"]))
+
+    def test_mail_that_waited_for_a_cli_that_never_came_up_goes_back_too(self):
+        self._waiting()
+        del self.be.sessions[SID]                        # no thread: the queue is in the registry alone
+        self.be.kill(SID)
+        self._hand_backs()
+        self.assertEqual((self.handed, self._queue()), ([MID2, MID3], ["typed by the user"]))
+
+    def test_a_second_end_while_the_first_is_under_way_hands_nothing_back_twice(self):
+        s, over = self._waiting(), threading.Event()
+
+        async def until_over():
+            over.wait(10)
+        with mock.patch.object(s, "_amain", until_over):
+            s.start()
+            self.be.kill(SID)
+            self.be.kill(SID)                            # the dashboard's End and a `romp end`
+            self._hand_backs()
+            over.set()
+            s.thread.join(10)
+        self.assertEqual((self.handed, self._queue()), ([MID1, MID2, MID3], ["typed by the user"]))
+
+    def test_a_bus_that_does_not_answer_leaves_the_letters_for_a_revive(self):
+        s = self._waiting()
+        self.be.postal_restore = mock.Mock(side_effect=ConnectionRefusedError("no bus on the port"))
+        self.be.kill(SID)
+        self._thread_ends(s)
+        self.assertEqual(self._queue(), [_banner(MID1), _banner(MID2), "typed by the user", _banner(MID3)])
+
+    def test_a_thread_that_ends_for_another_reason_keeps_its_queue(self):
+        # the kernel's own shutdown, or an idle CLI closed to save memory: the session lives and its next CLI is fed the letters
+        s = self._waiting()
+        with mock.patch.object(s, "_stop_for_end"):
+            s.shutdown()
+        self._thread_ends(s)
+        self.assertEqual((self.handed, self._queue()), ([], [_banner(MID1), _banner(MID2), "typed by the user", _banner(MID3)]))
+
+
 class TheBusPutsAStrandedMessageBack(unittest.TestCase):
     """The bus side of the hand-back: POST /restore {id, mids} moves each named message from cur/ back to new/
     under its ORIGINAL id (restore), retracts the exec row, and wakes the session so it re-delivers."""
@@ -305,6 +480,18 @@ class TheBusPutsAStrandedMessageBack(unittest.TestCase):
         rows = [json.loads(ln) for ln in (pm.TLDIR / "messages.jsonl").read_text().splitlines() if ln.strip()]
         self.assertEqual([r["ev"] for r in rows if r.get("id") == m1], ["sent", "exec", "unexec"],
                          "the claim is retracted on the ledger, so the sender's receipt reads pending again")
+
+    def test_the_grace_of_an_ended_sessions_mail_counts_from_the_hand_back(self):
+        # it had waited behind a long command for longer than the grace, and the first sweep after the End sent it back (2026-12-28)
+        mid = self._claimed("behind a long command")
+        f = pm.MAILROOT / self.sid / "cur" / mid
+        os.utime(f, (time.time() - 2 * pm.ORPHAN_GRACE,) * 2)
+        pm.restore_stranded({"id": self.sid, "mids": [mid]})
+        new = pm.MAILROOT / self.sid / "new" / mid
+        pm._sweep_box(new.parent.parent, [], {}, {}, time.time() + pm.ORPHAN_GRACE - 60)
+        self.assertTrue(new.is_file(), "a revive still finds it")
+        pm._sweep_box(new.parent.parent, [], {}, {}, time.time() + pm.ORPHAN_GRACE + 60)
+        self.assertFalse(new.exists())
 
     def test_nothing_to_restore_wakes_nobody(self):
         payload, status = pm.restore_stranded({"id": self.sid, "mids": ["1700000003.444444.TESTHOST"]})

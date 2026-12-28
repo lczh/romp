@@ -27,6 +27,7 @@ import tempfile
 import time
 import types
 import unittest
+from unittest import mock
 from pathlib import Path
 
 HERE = os.path.dirname(os.path.realpath(__file__))
@@ -569,7 +570,7 @@ class ThePushWhileOff(_Base):
                                                          {"sid": "s3", "name": "tests", "path": "/p3"}, {"sid": "s4", "name": "docs", "path": None}]
             km._parse_cached = lambda path: None if path == "/p3" else {"turns": [path]}
             km._merge_live_atoms = lambda ps, sid, shown_texts=(): ps
-            km._session_working = lambda turns: turns == ["/p1"]
+            km._session_working = lambda turns, tm=None: turns == ["/p1"]
             km._session_awaiting = lambda sid, path, idle, stamp=False: {"why": "a delegate"} if sid == "s2" else None
             def boom(*a, **k):
                 raise AssertionError("build_feed called")
@@ -579,6 +580,14 @@ class ThePushWhileOff(_Base):
         finally:
             for k, v in saved.items():
                 setattr(km, k, v)
+
+
+    def test_the_dot_of_a_command_that_outlives_a_host_sleep_stays(self):
+        # the live row says the turn is still in flight; the transcript says nothing until the command ends (2026-12-28)
+        turns = [{"t": 100, "end": 105, "ended": False, "atoms": [{"type": "user"}, {"type": "assistant"}]}]
+        with mock.patch.multiple(km, _alive_sessions=lambda now, live_map: [{"sid": "s1", "name": "web", "path": "/p1"}], _parse_cached=lambda path: {"turns": turns},
+                                 _merge_live_atoms=lambda ps, sid, shown_texts=(): ps, _session_awaiting=lambda *a, **k: None, _downtime=[(200, 500)]):
+            self.assertEqual([km._chat_dots_off(600, {"s1": {"state": s}})[0] for s in ("working", "idle")], [["web"], []])
 
 
 class TheClearAllOp(_Base):

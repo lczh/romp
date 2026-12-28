@@ -76,10 +76,15 @@ class PredictWorkingFanOut(unittest.TestCase):
             _ask(SID + ":g4", SID, "working"),                                           # not blocked at all
             _ask(PEER + ":g9", PEER, "needs_input", {"state": "picker", "what": "…"}),   # someone else's block
         ]}, 0.0]
+        # what the bells announced of those cards (the notify snapshot); g4 was told before it went back to Working
+        self.told = {a["itemId"]: {"sid": a["sid"], "board": "feed", "column": "needs_input" if a["column"] == "needs_input" else None,
+                                   "announced": "needs_input", "announcedAt": 1} for a in km._built_feed[1]["asks"]}
+        km._NOTIFY_PREV[0] = dict(self.told)
 
     def tearDown(self):
         (km._send_to_app, built, km.Sessions.backend_for,
          km._send_or_park, km.jd.optimistic_followup) = self._saved
+        km._NOTIFY_PREV[0] = None
         km._name_of = self._saved_name_of
         km._built_feed[:] = built
 
@@ -115,6 +120,10 @@ class PredictWorkingFanOut(unittest.TestCase):
             fr = self._feed_frames()
             self.assertEqual(len(fr), 1, op["type"])
             self.assertEqual(fr[0]["flavor"], "answer", op["type"])
+            self.assertEqual({i[-2:]: e["announced"] for i, e in km._NOTIFY_PREV[0].items()},
+                             {"g1": None, "g2": None, "g3": "needs_input", "g4": "needs_input", "g9": "needs_input"},
+                             "%s: what was told of the cards the prompt sat on is spent, no other card's" % op["type"])
+            km._NOTIFY_PREV[0] = dict(self.told)
         # a CANCEL answers nothing — the session is still waiting on you, so no Working prediction
         self.frames.clear()
         self.assertTrue(km._drive({"type": "cancelAsk", "id": SID}, client))
@@ -136,6 +145,7 @@ class PredictWorkingFanOut(unittest.TestCase):
                 self.frames.clear()
                 self.assertTrue(km._drive(op, client))
                 self.assertEqual(self._feed_frames(), [], "i=%d of 3, %s should not flip" % (i, op["type"]))
+                self.assertEqual(km._NOTIFY_PREV[0], self.told, "nor is what was told of the card spent: the same prompt holds it")
         # question 3 of 3 → the last answer DOES flip (the set is done, the session is really going to work)
         self.be.ask = {"progress": {"i": 3, "n": 3}}
         for op in answer_ops:

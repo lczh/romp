@@ -1,5 +1,5 @@
 //! Layer 3 against Python's own answers on synthetic cases (tests/fixtures/layer3_edge.json, written by
-//! `python3 tools/rust-spike/dump_layer3.py --edge-cases <that path>`): 112 session cases (7 of them shapes the
+//! `python3 tools/rust-spike/dump_layer3.py --edge-cases <that path>`): 115 session cases (7 of them shapes the
 //! loader must refuse) answered as the per-card build reads them (_session_working, _open_turn_progress, the anchor
 //! walk and its plain-prompt time, every key's `seg_turn` answer, each segment's anchors), 11 direct _FeedSegTurns
 //! cases over hand-made positions and 12 direct _suspended_after reads, built to reach the branches neither dumped
@@ -83,7 +83,7 @@ fn every_case_answers_as_python_does() {
         }
     }
     assert!(diffs.is_empty(), "{} differences:\n{}", diffs.len(), diffs.join("\n"));
-    assert_eq!((loaded, refused, refused_raises), (129, 7, 3));
+    assert_eq!((loaded, refused, refused_raises), (131, 7, 3));
 }
 
 #[test]
@@ -123,7 +123,7 @@ fn the_cases_reach_the_branches_the_worlds_do_not() {
         (want("working"), want("suspended"), want("walkNotOk"), want("overwrites"), want("plainFloat"),
          want("faults"), want("raisingTurns"))
     );
-    assert_eq!((working, suspended, not_ok, overwrites, plain_float, faults, raising), (20, 4, 6, 35, 6, 5, 6));
+    assert_eq!((working, suspended, not_ok, overwrites, plain_float, faults, raising), (22, 4, 6, 35, 6, 5, 6));
 }
 
 #[test]

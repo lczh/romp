@@ -66,6 +66,8 @@ def _user_input_texts(content):
         t = (c or {}).get("type")
         if t == "text" and c.get("text"):
             parts.append(c["text"])
+        elif t == "localImage" and any(c.get("path") in p for p in parts):
+            pass                           # a picture the text beside it names already (codex_backend._inputs)
         elif t in ("image", "localImage"):
             parts.append("[Image: %s]" % (c.get("path") or c.get("url") or "pasted"))
         elif t in ("skill", "mention") and c.get("name"):
@@ -122,15 +124,18 @@ def _mcp_text(item):
 
 def usage_from_token_usage(token_usage):
     """ThreadTokenUsage.last → the Anthropic usage keys the cost/token readers already understand
-    (kernel _session_tokens). reasoningOutputTokens is folded into output (that is what it is).
+    (kernel _session_tokens). Codex counts the cached part inside inputTokens and the reasoning inside
+    outputTokens (its totalTokens is those two alone), where the Anthropic keys are separate parts: until
+    2026-12-28 both were counted twice, and a cached conversation showed about double.
     `last` is ONE model call's numbers — Codex sends a frame per call within a turn, every tool
     round trip adding one — so the caller sums the frames: a turn's settle carries the whole turn."""
     last = (token_usage or {}).get("last") or {}
     if not last:
         return None
-    return {"input_tokens": last.get("inputTokens", 0),
-            "output_tokens": last.get("outputTokens", 0) + last.get("reasoningOutputTokens", 0),
-            "cache_read_input_tokens": last.get("cachedInputTokens", 0),
+    cached = last.get("cachedInputTokens", 0)
+    return {"input_tokens": max(0, last.get("inputTokens", 0) - cached),
+            "output_tokens": last.get("outputTokens", 0),
+            "cache_read_input_tokens": cached,
             "cache_creation_input_tokens": 0}
 
 

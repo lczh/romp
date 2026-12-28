@@ -25,7 +25,7 @@ test("build_session gates the API-error (chip 'blocked') on NOT busy — mirrors
 });
 
 test("build_session computes open_now + the awaiting signal BEFORE the gate consumes them", () => {
-  const onow = KERNEL.indexOf('open_now = _session_working(session["turns"])');
+  const onow = KERNEL.indexOf('open_now = _session_working(session["turns"], tm0)');
   const awaiting = KERNEL.indexOf('_aw = _session_awaiting(sid, sess["path"], not open_now, stamp=True)');
   const unpack = KERNEL.indexOf('awaiting_why = _aw["why"] if _aw else None');
   assert.ok(unpack !== -1 && awaiting < unpack, "the {kind, why} unpack follows the one call");

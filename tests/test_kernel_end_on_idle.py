@@ -11,6 +11,7 @@ import threading
 import types
 import unittest
 import urllib.request
+from unittest import mock
 from http.server import ThreadingHTTPServer
 from pathlib import Path
 from romp_load import load_source
@@ -52,7 +53,7 @@ class EndOnIdle(unittest.TestCase):
         km.Sessions.backend_for = staticmethod(lambda sid: self.be)
         km._parse = lambda path, sid, now: {"turns": []}
         km._path_of = lambda sid, now=None: "/p"
-        km._session_working = lambda turns: False
+        km._session_working = lambda turns, tm=None: False
         self.deaths = []
         km._record_death = lambda sid, now, by: self.deaths.append((sid, by))
         km._comment_kill_all = lambda sid, be: None
@@ -81,11 +82,23 @@ class EndOnIdle(unittest.TestCase):
         self.assertEqual(km._end_on_idle_load(), set(), "the wish is spent")
 
     def test_an_open_turn_defers_the_kill(self):
-        km._session_working = lambda turns: True
+        km._session_working = lambda turns, tm=None: True
         km._end_on_idle_save({SID})
         km._end_on_idle_sweep(1000, {SID: {"state": ""}})
         self.assertEqual(self.be.killed, [], "the turn it asked from is still open — its end is the event")
         self.assertEqual(km._end_on_idle_load(), {SID}, "the wish stands for the next sweep")
+
+    def test_a_command_that_outlives_a_host_sleep_defers_the_kill(self):
+        """Nothing is written while the command runs, so after a sleep the transcript alone reads as closed: the session was
+        killed in the middle of its command right after the wake (2026-12-28). Its CLI says the turn is in flight."""
+        km._session_working = self.saved["_session_working"]
+        km._parse = lambda path, sid, now: {"turns": [{"t": 900, "end": 905, "ended": False, "atoms": [{"type": "assistant"}]}]}
+        km._end_on_idle_save({SID})
+        with mock.patch.object(km, "_downtime", [(950, 1250)]):
+            km._end_on_idle_sweep(1260, {SID: {"state": "working"}})
+            self.assertEqual((self.be.killed, km._end_on_idle_load()), ([], {SID}))
+            km._end_on_idle_sweep(1270, {SID: {"state": "waiting"}})
+        self.assertEqual(self.be.killed, [SID], "the CLI has nothing in flight: the turn is over")
 
     def test_a_sid_already_dead_retires_its_request_without_a_kill(self):
         km._end_on_idle_save({SID})
@@ -150,7 +163,7 @@ class ThreadSelfClose(unittest.TestCase):
         self.working = True                                     # the turn that ran `romp end self` is still open
         km._parse = lambda path, sid, now: {"turns": [path]}
         km._path_of = lambda sid, now=None: "/TESTDIR/" + sid
-        km._session_working = lambda turns: self.working
+        km._session_working = lambda turns, tm=None: self.working
         self.deaths = []
         km._record_death = lambda sid, now, by: self.deaths.append((sid, by))
         km._comment_kill_all = lambda sid, be: None
@@ -186,6 +199,14 @@ class ThreadSelfClose(unittest.TestCase):
         self.assertEqual(self.killed, [THREAD], "ended at its settle, as a tab session is")
         self.assertEqual(self.deaths, [(THREAD, "kill")])
         self.assertEqual(km._end_on_idle_load(), set(), "the request is spent")
+
+    def test_a_threads_command_that_outlives_a_host_sleep_defers_the_kill(self):
+        km._session_working = self.saved["_session_working"]
+        km._parse = lambda path, sid, now: {"turns": [{"t": 900, "end": 905, "ended": False, "atoms": [{"type": "assistant"}]}]}
+        km._end_on_idle_save({THREAD})
+        with mock.patch.object(km, "_downtime", [(950, 1250)]):
+            km._end_on_idle_sweep(1260, km.Sessions.live())
+            self.assertEqual((self.killed, km._end_on_idle_load()), ([], {THREAD}))
 
     def test_a_thread_whose_cli_is_not_running_retires_its_request_without_a_kill(self):
         del self.be.sessions[THREAD]                            # ended some other way: resolved, deleted, its parent ended

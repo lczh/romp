@@ -259,12 +259,12 @@ class CodexEndRecordTokens(unittest.TestCase):
             with open(p, "w") as f:
                 f.write("".join(json.dumps(r) + "\n" for r in recs))
             self.assertEqual(km._session_tokens(p, NOW - 3600),
-                             {"in": 1300, "out": 70, "cache_w": 0, "cache_r": 900},
-                             "both turns' usage, each once")
+                             {"in": 400, "out": 70, "cache_w": 0, "cache_r": 900},
+                             "both turns' usage, each once, and the cached part of Codex's input once (2026-12-28)")
             prices = {"gpt-5-test": {"in": 1e-6, "out": 1e-5, "cache_w": 0.0, "cache_r": 1e-7}}
             rows = km._spend_file_rows(p, NOW - 3600, prices, None)
             self.assertEqual(len(rows), 2, "one priced row per turn: %r" % rows)
-            self.assertAlmostEqual(sum(c for _t, c in rows), 1300 * 1e-6 + 70 * 1e-5 + 900 * 1e-7, places=12)
+            self.assertAlmostEqual(sum(c for _t, c in rows), 400 * 1e-6 + 70 * 1e-5 + 900 * 1e-7, places=12)
 
 
 class SubagentDirectoryMemo(unittest.TestCase):

@@ -267,7 +267,9 @@ author: "human" | "sdk" | "system"
 
 A peer author carries the marker it resolved, not just the sender: one delivery can
 hold several messages, so a later reader must be told WHICH one this author came
-from rather than re-scanning the text and landing on a different one.
+from rather than re-scanning the text and landing on a different one. (The judge
+files such a delivery under a handover to the session, when it holds one: see
+[the courier](judges.md#peer-mail-the-courier).)
 
 | author | derived from | opener? |
 |---|---|---|

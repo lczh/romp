@@ -209,7 +209,7 @@ class SessionLevelStamp(unittest.TestCase):
         # end to end: no live source, only the stamp → the shared _session_chip derivation still says awaiting
         self._seed(("g1", "the watcher it armed", 200))
         saved = (km._session_working, km._api_error, km._compacting, km._interrupting)
-        km._session_working = lambda turns: False
+        km._session_working = lambda turns, tm=None: False
         km._api_error = lambda path: None
         km._compacting = lambda *a, **k: False
         km._interrupting = lambda *a, **k: False
@@ -218,6 +218,22 @@ class SessionLevelStamp(unittest.TestCase):
         finally:
             km._session_working, km._api_error, km._compacting, km._interrupting = saved
         self.assertEqual(chip, "awaitingBg")
+
+    def test_an_api_error_the_session_is_stopped_on_outranks_the_stamp(self):
+        # the turn that died filed nothing, so the mark stood: the board said blocked while the chip, the chat and the
+        # lane said Awaiting, and the chat had no error card and so no Retry (2026-12-28). Work of its own still in
+        # flight goes on under the error, as before.
+        self._seed(("g1", "the sweep on the cluster", 200))
+        p = Path(self.td.name) / "t.jsonl"
+        said = {"type": "assistant", "uuid": "a1", "timestamp": "2026-06-10T12:00:00Z", "isApiErrorMessage": True, "error": "invalid_request",
+                "message": {"role": "assistant", "model": "<synthetic>", "content": [{"type": "text", "text": "Prompt is too long"}]}}
+        for err in (False, True):
+            p.write_text(json.dumps(dict(said, isApiErrorMessage=err)) + "\n")
+            aw = km._session_awaiting(SID, str(p), True, stamp=True)
+            chip = km._session_chip(SID, str(p), {"turns": []}, km._live_map()[SID], NOW)
+            self.assertEqual((aw and aw["why"], chip), (None, "blocked") if err else ("the sweep on the cluster", "awaitingBg"))
+        km._live_map = lambda: {SID: {"state": "", "since": None, "subagents": [{"agentId": "a1", "type": "Explore", "since": 1}], "bgTasks": []}}
+        self.assertEqual(km._session_awaiting(SID, str(p), True, stamp=True)["kind"], "agents")
 
     def test_the_cache_invalidates_when_the_store_changes(self):
         self._seed(("g1", "first wait", 200))
@@ -344,7 +360,7 @@ class SessionLevelDelegation(unittest.TestCase):
         # the shared _session_chip derivation (chat chip AND timeline lane) lights off the same arm
         self._seed(self._delegated_store())
         saved = (km._session_working, km._api_error, km._compacting, km._interrupting)
-        km._session_working = lambda turns: False
+        km._session_working = lambda turns, tm=None: False
         km._api_error = lambda path: None
         km._compacting = lambda *a, **k: False
         km._interrupting = lambda *a, **k: False

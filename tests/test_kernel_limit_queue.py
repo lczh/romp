@@ -26,6 +26,7 @@ import time
 import unittest
 from romp_load import load_source
 from pathlib import Path
+from unittest import mock
 
 HERE = os.path.dirname(os.path.realpath(__file__))
 BIN = os.path.join(os.path.dirname(HERE), "bin")
@@ -170,6 +171,52 @@ class LimitHold(_Base):
                               "pausing the retry storm is not the same as the account refusing work")
         finally:
             km._set_retry_paused(False)
+
+
+class ACodexSessionIsOnItsOwnAccount(_Base):
+    """The Claude account's limit held a Codex session's input too: a message typed to one sat queued, naming Claude's reset,
+    while the session answered anything it was handed (2026-12-28). What Codex itself refuses on holds it as before."""
+    CODEX = "11111111-2222-4333-8444-0c0de0000001"
+
+    def setUp(self):
+        super().setUp()
+        self.refused = None
+        self.cx = _FakeBackend()
+        self.cx.launch_error = lambda sid: self.refused
+        km.Sessions.backend_for = staticmethod(lambda sid: self.cx if sid == self.CODEX else self.be)
+        p = mock.patch.object(km, "_codex_backend", self.cx); p.start(); self.addCleanup(p.stop)
+
+    def _go(self):
+        """A message and a model pick for each session, then a pass of the drain: what reached the Codex one."""
+        self.be.calls.clear(); self.cx.calls.clear(); km._pending_ops.clear()
+        for be, sid, model in ((self.be, SID, "opus"), (self.cx, self.CODEX, "gpt-5.5")):
+            km._send_or_park(be, sid, "fix the README")
+            km._set_model_or_park(be, sid, model)
+        km._apply_pending_ops()
+        self.assertEqual((self.be.calls, len(km._pending_ops[SID])), ([], 2), "the Claude session's wait")
+        return self.cx.calls
+
+    def test_claudes_window_and_claudes_spend_cap_hold_no_codex_session(self):
+        went = [("send", "fix the README"), ("model", "gpt-5.5")]
+        self._usage(five=100, seven=20)
+        self.assertEqual(self._go(), went)
+        self.assertEqual(sorted(km._pending_ops), [SID])
+        self._usage(five=10, seven=10)
+        km._set_retry_paused(True, reason="spend")
+        try:
+            self.assertEqual(self._go(), went)
+        finally:
+            km._set_retry_paused(False)
+
+    def test_codexs_own_limit_holds_it(self):
+        self._usage(five=100, seven=20)
+        self.refused = {"text": "You have reached your usage limit.", "at": 1, "limit": True}
+        self.assertEqual(self._go(), [])
+        self.assertEqual(km._limit_hold(self.CODEX)["detail"], self.refused["text"])
+        self.refused = None
+        with mock.patch.object(km, "_path_of", lambda sid: "/its/transcript"), \
+             mock.patch.object(km, "_api_error", lambda path: {"spendLimit": True, "t": 1}):
+            self.assertEqual(km._limit_hold(self.CODEX)["reason"], "spend", "its own record of a cap")
 
 
 class LimitParksEverything(_Base):

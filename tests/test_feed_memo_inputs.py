@@ -143,6 +143,7 @@ HELPERS = {
     # by way of ctx["ps"]) and the store's seams (store); the plain-prompt time over the turns the walk did not hold
     "_feed_seg_walk": ("sig", ("transcript", "store")),
     "_feed_seg_plain_t": ("sig", ("transcript",)),
+    "_open_turn_answer_t": ("sig", ("transcript",)),
     "_summary_outrun": ("sig", ("store", "transcript")),   # T388: the T153 outrun rule on a node's stamps and its trail's segment times
     "_landing_inputs": ("sig", ("store",)),               # T388: the shown line and completed bit from a node's state and its brief fields
     "_heal_session_tops": ("sig", ("transcript", "store")),            # the background scan over the store's tops
@@ -219,7 +220,7 @@ CTX = {
     "ps": ("sig", ("parse", "transcript", "live", "cut", "states")),   # the cache-only, live-merged parse, re-read in place for a warm entry gone stale
     "leaf_ok": ("sig", ("transcript",)),               # the transcript's stat succeeded (2026-09-21): a gone leaf asks the warmer for nothing
     "leaf_head": ("sig", ("transcript",)),             # the leaf's (path, inode) from the same stat (2026-10-06): the head the anchor walk's held aggregate stands under
-    "who_working": ("sig", ("downtime", "parse")),     # _session_working over the open turn, suspension-aware
+    "who_working": ("sig", ("downtime", "parse", "row")),   # _session_working over the open turn, suspension-aware (the row's state: a turn that outlived one)
     "interrupting": ("sig", ("interrupting",)),
     "store": ("sig", ("store",)),                      # _feed_goals_keyed(fsid), read once in the key
     "closer": ("sig", ("closer", "jactive")),          # the settle gap under the body's gate

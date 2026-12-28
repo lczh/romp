@@ -66,6 +66,31 @@ class OutgoingGist(unittest.TestCase):
         self.assertEqual(out[0]["mid"], "m2")
         self.assertEqual(out[0]["summary"], "the later send's gist")
 
+    def test_the_same_words_to_several_sessions_join_each_its_own_letter(self):
+        # a manager's broadcast: calls of one message, so every letter is as near in time; one of them was read (2026-12-28)
+        ids = {"web": "11111111-2222-3333-4444-00000000000a", "api": "11111111-2222-3333-4444-00000000000b"}
+        km.NAMES.mkdir(parents=True, exist_ok=True)
+        for name, sid in ids.items():
+            (km.NAMES / sid).write_text(name + "\t/tmp\t#9cd2ff\t#0c1a2e\n")
+        idx = {"m1": dict(_row("m1", 100), toId=ids["web"], read=101), "m2": dict(_row("m2", 100), toId=ids["api"]),
+               "m3": dict(_row("m3", 100), toId="peer:TESTHOST", toName="TESTHOST:web", relayed=102)}
+        def card(to, ts="1970-01-01T00:01:40.000Z"):
+            ev = dict(_send_ev(ts=ts), input=json.dumps({"to": to, "body": BODY}))
+            c = self._hydrate([ev], idx, {})[0]
+            return c["mid"], c.get("receipt")
+        self.assertEqual(card("web"), ("m1", {"read": 101}))
+        self.assertEqual(card("api"), ("m2", None), "nobody has read api's letter: web's receipt is not its own")
+        self.assertEqual(card(ids["api"]), ("m2", None), "a peer named by its id")
+        self.assertEqual(card("TESTHOST:web"), ("m3", {"relayed": 102, "remote": True}), "a session on another host")
+        self.assertEqual(card("renamed-since")[0], "m1", "no letter is to that name now: the nearest, as before")
+        idx.update(m4=dict(_row("m4", 100), toId="peer:TESTHOST", toName="TESTHOST:db"), m5=dict(_row("m5", 100), toId="22222222-2222-3333-4444-00000000000c"))
+        for to, mid in (("22222222-2222", "m5"), ("thishost:api", "m2"), ("db", "m4")):
+            self.assertEqual(card(to)[0], mid, "a short id, this host's name in front, another host's session by its bare name: %s" % to)
+        # the names are today's: an old card joins the letter of its own time, whoever has that name since
+        idx = {"m1": dict(_row("m1", 100), toId=ids["api"], read=101), "m2": dict(_row("m2", 9000), toId=ids["web"])}
+        self.assertEqual(card("web"), ("m1", {"read": 101}))
+        self.assertEqual(card("api", "1970-01-01T02:30:00.000Z"), ("m2", None))
+
     def test_no_matching_row_leaves_the_card_plain(self):
         out = self._hydrate([_send_ev()], {"m9": _row("m9", 100, body="a different message")}, {})
         self.assertNotIn("mid", out[0])

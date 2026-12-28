@@ -324,7 +324,7 @@ class ChatBuildRowsLeaveWithTheCertifiedDeath(_Root):
         class _Be:
             def kill(self, sid):
                 pass
-        stubs = {"_parse": lambda path, sid, now: {"turns": []}, "_session_working": lambda turns: False, "_path_of": lambda sid: "",
+        stubs = {"_parse": lambda path, sid, now: {"turns": []}, "_session_working": lambda turns, tm=None: False, "_path_of": lambda sid: "",
                  "_comment_kill_all": lambda sid, be: None, "_send_to_app": lambda app, msg: None, "_push_soon": lambda: None}
         saved = {nm: getattr(km, nm) for nm in stubs}
         saved_be = km.Sessions.backend_for

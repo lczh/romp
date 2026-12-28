@@ -131,6 +131,44 @@ class CourierKindDemoteOnly(unittest.TestCase):
         self.assertEqual(planted, [], "the model may still demote a delegate that hands nothing over")
         self.assertEqual(placement, "fyi")
 
+    OTHER, NOTE = "bbbbbbbb-1111-4222-8333-444444444444", "1781100001.33333_44444.TESTHOST"
+
+    def _deliver_together(self, *letters):
+        """Letters (message id, sender, body, kind) that waited together and arrive as one text; the origins planted."""
+        jd.MESSAGES.write_text("".join(json.dumps({"t": T0 - 5, "ev": "sent", "id": m, "from": f[:8], "from_id": f, "to_id": RECIP, "body": b, "kind": k}) + "\n"
+                                       for m, f, b, k in letters))
+        text = "".join("%s\n<!-- romp-msg-id: %s -->\n<!-- romp-msg-kind: %s -->\n" % (b, m, k) for m, f, b, k in letters)
+        (self.proj_dir / (RECIP + ".jsonl")).write_text("\n".join(json.dumps(r) for r in [
+            uline(T0, text, "u1"), aline(T0 + 30, "On it.", "a1", "u1")]) + "\n")
+        jd.run_courier(now=T0 + 100)
+        return [(nd["origin"]["peer"], nd["origin"]["msgId"]) for nd in jd.load_goals(RECIP)["nodes"].values() if isinstance(nd.get("origin"), dict)]
+
+    def test_a_handover_with_a_note_behind_it_in_one_delivery_still_plants(self):
+        # 2026-12-28: ended by a peer's note, such a delivery was filed fyi whole, and the handover in it reached neither the
+        # recipient's board nor the sender's
+        planted = self._deliver_together((MID, SENDER, "take the subnet over", "delegate"), (self.NOTE, self.OTHER, "the build is green", "coordinate"))
+        self.assertEqual(planted, [(SENDER, MID)], "the goal names the handover's sender")
+        self.assertEqual([nd["handoff"]["msgId"] for nd in jd.load_goals(SENDER)["nodes"].values()], [MID], "and its board the tracker")
+        self.assertFalse(jd.load_goals(self.OTHER)["nodes"], "the note's sender has none")
+        self.assertEqual(self.calls, ["delegate"])
+
+    def test_the_courier_reads_the_handover_and_not_its_neighbors(self):
+        # the unit's text keeps the start and the end of a long delivery, so a handover in its middle was judged unseen
+        read = []
+        jd.courier_llm = lambda text, menu, declared="": read.append(text) or DELEGATING
+        long = lambda s: s + " and the details follow." * 60
+        planted = self._deliver_together(("1781100002.33333_44444.TESTHOST", self.OTHER, long("lane one is done"), "coordinate"),
+                                         (MID, SENDER, long("take the subnet over"), "delegate"),
+                                         (self.NOTE, self.OTHER, long("lane two is done"), "coordinate"))
+        self.assertEqual((planted, read), ([(SENDER, MID)], [long("take the subnet over")]))
+
+    def test_the_courier_reads_the_handover_alone_when_it_came_last_too(self):
+        read = []
+        jd.courier_llm = lambda text, menu, declared="": read.append(text) or DELEGATING
+        ask = "take the subnet over" + " and the details follow." * 60
+        planted = self._deliver_together((self.NOTE, self.OTHER, "lane one is done", "coordinate"), (MID, SENDER, ask, "delegate"))
+        self.assertEqual((planted, read), ([(SENDER, MID)], [ask]))
+
     def test_legacy_undeclared_mail_keeps_the_model_verdict(self):
         planted, placement = self._deliver("")
         self.assertEqual(len(planted), 1, "no declaration → the courier's verdict stands")

@@ -6,22 +6,22 @@
   "CITE_MIN_CHARS": 80
  },
  "coverage": {
-  "sessions": 106,
-  "turns": 148,
-  "segments": 152,
-  "keys": 114,
+  "sessions": 108,
+  "turns": 152,
+  "segments": 161,
+  "keys": 123,
   "overwrites": 35,
-  "working": 20,
+  "working": 22,
   "suspended": 4,
-  "progress": 25,
+  "progress": 27,
   "walkNotOk": 6,
   "raisingTurns": 6,
-  "jumpFallback": 31,
+  "jumpFallback": 33,
   "substantive": 10,
   "cite": 10,
   "plainFloat": 6,
   "faults": 5,
-  "segTurnHits": 123,
+  "segTurnHits": 132,
   "segTurnsCases": 11
  },
  "cases": [
@@ -3203,7 +3203,7 @@
      ]
     ],
     "cite": [],
-    "plainT": 0,
+    "plainT": 90,
     "segTurn": [
      [
       "eeeeeeee-0000-0000-0000-000000000002:af8f4d67",
@@ -4977,6 +4977,713 @@
    }
   },
   {
+   "name": "words typed into a turn a letter opened count at its start",
+   "kind": "session",
+   "tree": {
+    "turns": [
+     {
+      "atoms": [
+       {
+        "type": "user",
+        "uuid": "u1",
+        "t": 100,
+        "session_id": "eeeeeeee-0000-0000-0000-000000000002",
+        "author": "human",
+        "message": {
+         "role": "user",
+         "content": [
+          {
+           "type": "text",
+           "text": "please fix it"
+          }
+         ]
+        }
+       }
+      ],
+      "t": 100,
+      "end": 200,
+      "ended": true,
+      "id": "edge-turn",
+      "trigger": {
+       "uuid": "u1"
+      }
+     },
+     {
+      "atoms": [
+       {
+        "type": "user",
+        "uuid": "m1",
+        "t": 200,
+        "session_id": "eeeeeeee-0000-0000-0000-000000000002",
+        "author": {
+         "peer": "s002",
+         "host": "TESTHOST"
+        },
+        "message": {
+         "role": "user",
+         "content": [
+          {
+           "type": "text",
+           "text": "the batch is labeled"
+          }
+         ]
+        }
+       },
+       {
+        "type": "assistant",
+        "uuid": "a1",
+        "t": 210,
+        "session_id": "eeeeeeee-0000-0000-0000-000000000002",
+        "message": {
+         "role": "assistant",
+         "content": [
+          {
+           "type": "tool_use",
+           "id": "tu-a1-0",
+           "name": "Bash",
+           "input": {}
+          }
+         ],
+         "stop_reason": "tool_use"
+        }
+       },
+       {
+        "type": "user",
+        "uuid": "u2",
+        "t": 250,
+        "session_id": "eeeeeeee-0000-0000-0000-000000000002",
+        "author": "human",
+        "message": {
+         "role": "user",
+         "content": [
+          {
+           "type": "text",
+           "text": "keep the second"
+          }
+         ]
+        }
+       },
+       {
+        "type": "assistant",
+        "uuid": "a2",
+        "t": 260,
+        "session_id": "eeeeeeee-0000-0000-0000-000000000002",
+        "message": {
+         "role": "assistant",
+         "content": [
+          {
+           "type": "tool_use",
+           "id": "tu-a2-0",
+           "name": "Bash",
+           "input": {}
+          }
+         ],
+         "stop_reason": "tool_use"
+        }
+       }
+      ],
+      "t": 200,
+      "end": 270,
+      "ended": false,
+      "id": "edge-turn",
+      "trigger": {
+       "uuid": "m1"
+      }
+     }
+    ]
+   },
+   "store": null,
+   "downtime": [],
+   "expect": {
+    "working": true,
+    "suspended": false,
+    "progress": {
+     "since": 200,
+     "toolUses": 2
+    },
+    "walkOk": true,
+    "segUuid": [
+     [
+      "eeeeeeee-0000-0000-0000-000000000002:af8f4d67",
+      null
+     ],
+     [
+      "eeeeeeee-0000-0000-0000-000000000002:3db637ea",
+      "a1"
+     ],
+     [
+      "eeeeeeee-0000-0000-0000-000000000002:b0c36025",
+      "a2"
+     ]
+    ],
+    "segTrig": [
+     [
+      "eeeeeeee-0000-0000-0000-000000000002:af8f4d67",
+      "u1"
+     ],
+     [
+      "eeeeeeee-0000-0000-0000-000000000002:3db637ea",
+      "m1"
+     ],
+     [
+      "eeeeeeee-0000-0000-0000-000000000002:b0c36025",
+      "u2"
+     ]
+    ],
+    "segBest": [
+     [
+      "eeeeeeee-0000-0000-0000-000000000002:af8f4d67",
+      [
+       null,
+       false,
+       100
+      ]
+     ],
+     [
+      "eeeeeeee-0000-0000-0000-000000000002:3db637ea",
+      [
+       null,
+       false,
+       200
+      ]
+     ],
+     [
+      "eeeeeeee-0000-0000-0000-000000000002:b0c36025",
+      [
+       null,
+       false,
+       250
+      ]
+     ]
+    ],
+    "pos": [
+     [
+      "eeeeeeee-0000-0000-0000-000000000002:af8f4d67",
+      [
+       0,
+       0
+      ]
+     ],
+     [
+      "eeeeeeee-0000-0000-0000-000000000002:3db637ea",
+      [
+       1,
+       0
+      ]
+     ],
+     [
+      "eeeeeeee-0000-0000-0000-000000000002:b0c36025",
+      [
+       1,
+       1
+      ]
+     ]
+    ],
+    "cite": [],
+    "plainT": 200,
+    "segTurn": [
+     [
+      "eeeeeeee-0000-0000-0000-000000000002:af8f4d67",
+      true,
+      [
+       0,
+       [
+        0
+       ]
+      ]
+     ],
+     [
+      "eeeeeeee-0000-0000-0000-000000000002:3db637ea",
+      true,
+      [
+       1,
+       [
+        0,
+        1
+       ]
+      ]
+     ],
+     [
+      "eeeeeeee-0000-0000-0000-000000000002:b0c36025",
+      true,
+      [
+       1,
+       [
+        2,
+        3
+       ]
+      ]
+     ],
+     [
+      "absent-key",
+      false,
+      null
+     ]
+    ],
+    "faults": 0,
+    "turns": [
+     [
+      [
+       "eeeeeeee-0000-0000-0000-000000000002:af8f4d67",
+       null,
+       null,
+       null,
+       "u1",
+       null,
+       false,
+       100
+      ]
+     ],
+     [
+      [
+       "eeeeeeee-0000-0000-0000-000000000002:3db637ea",
+       "a1",
+       null,
+       "a1",
+       "m1",
+       null,
+       false,
+       200
+      ],
+      [
+       "eeeeeeee-0000-0000-0000-000000000002:b0c36025",
+       "a2",
+       null,
+       "a2",
+       "u2",
+       null,
+       false,
+       250
+      ]
+     ]
+    ]
+   }
+  },
+  {
+   "name": "a card reply, a command, a Stop and an echo inside such a turn do not",
+   "kind": "session",
+   "tree": {
+    "turns": [
+     {
+      "atoms": [
+       {
+        "type": "user",
+        "uuid": "u1",
+        "t": 100,
+        "session_id": "eeeeeeee-0000-0000-0000-000000000002",
+        "author": "human",
+        "message": {
+         "role": "user",
+         "content": [
+          {
+           "type": "text",
+           "text": "please fix it"
+          }
+         ]
+        }
+       }
+      ],
+      "t": 100,
+      "end": 200,
+      "ended": true,
+      "id": "edge-turn",
+      "trigger": {
+       "uuid": "u1"
+      }
+     },
+     {
+      "atoms": [
+       {
+        "type": "user",
+        "uuid": "m1",
+        "t": 200,
+        "session_id": "eeeeeeee-0000-0000-0000-000000000002",
+        "author": {
+         "peer": "s002",
+         "host": "TESTHOST"
+        },
+        "message": {
+         "role": "user",
+         "content": [
+          {
+           "type": "text",
+           "text": "the batch is labeled"
+          }
+         ]
+        }
+       },
+       {
+        "type": "user",
+        "uuid": "u2",
+        "t": 250,
+        "session_id": "eeeeeeee-0000-0000-0000-000000000002",
+        "author": "human",
+        "message": {
+         "role": "user",
+         "content": [
+          {
+           "type": "text",
+           "text": "x <!-- romp-goal-id: s1:g1 -->"
+          }
+         ]
+        }
+       },
+       {
+        "type": "user",
+        "uuid": "u3",
+        "t": 251,
+        "session_id": "eeeeeeee-0000-0000-0000-000000000002",
+        "author": "human",
+        "message": {
+         "role": "user",
+         "content": [
+          {
+           "type": "text",
+           "text": "/model opus"
+          }
+         ]
+        },
+        "command": "/model"
+       },
+       {
+        "type": "user",
+        "uuid": "u4",
+        "t": 252,
+        "session_id": "eeeeeeee-0000-0000-0000-000000000002",
+        "author": "human",
+        "message": {
+         "role": "user",
+         "content": [
+          {
+           "type": "text",
+           "text": "[Request interrupted by user]"
+          }
+         ]
+        }
+       },
+       {
+        "type": "user",
+        "uuid": "u5",
+        "t": 253,
+        "session_id": "eeeeeeee-0000-0000-0000-000000000002",
+        "author": "human",
+        "message": {
+         "role": "user",
+         "content": [
+          {
+           "type": "text",
+           "text": "hi"
+          }
+         ]
+        },
+        "_echo_text": "hi"
+       }
+      ],
+      "t": 200,
+      "end": 270,
+      "ended": false,
+      "id": "edge-turn",
+      "trigger": {
+       "uuid": "m1"
+      }
+     }
+    ]
+   },
+   "store": null,
+   "downtime": [],
+   "expect": {
+    "working": true,
+    "suspended": false,
+    "progress": {
+     "since": 200,
+     "toolUses": 0
+    },
+    "walkOk": true,
+    "segUuid": [
+     [
+      "eeeeeeee-0000-0000-0000-000000000002:af8f4d67",
+      null
+     ],
+     [
+      "eeeeeeee-0000-0000-0000-000000000002:3db637ea",
+      null
+     ],
+     [
+      "eeeeeeee-0000-0000-0000-000000000002:5df43b18",
+      null
+     ],
+     [
+      "eeeeeeee-0000-0000-0000-000000000002:a2b8d32c",
+      null
+     ],
+     [
+      "eeeeeeee-0000-0000-0000-000000000002:96d828ac",
+      null
+     ],
+     [
+      "eeeeeeee-0000-0000-0000-000000000002:c22b5f91",
+      null
+     ]
+    ],
+    "segTrig": [
+     [
+      "eeeeeeee-0000-0000-0000-000000000002:af8f4d67",
+      "u1"
+     ],
+     [
+      "eeeeeeee-0000-0000-0000-000000000002:3db637ea",
+      "m1"
+     ],
+     [
+      "eeeeeeee-0000-0000-0000-000000000002:5df43b18",
+      "u2"
+     ],
+     [
+      "eeeeeeee-0000-0000-0000-000000000002:a2b8d32c",
+      "u3"
+     ],
+     [
+      "eeeeeeee-0000-0000-0000-000000000002:96d828ac",
+      "u4"
+     ],
+     [
+      "eeeeeeee-0000-0000-0000-000000000002:c22b5f91",
+      "u5"
+     ]
+    ],
+    "segBest": [
+     [
+      "eeeeeeee-0000-0000-0000-000000000002:af8f4d67",
+      [
+       null,
+       false,
+       100
+      ]
+     ],
+     [
+      "eeeeeeee-0000-0000-0000-000000000002:3db637ea",
+      [
+       null,
+       false,
+       200
+      ]
+     ],
+     [
+      "eeeeeeee-0000-0000-0000-000000000002:5df43b18",
+      [
+       null,
+       false,
+       250
+      ]
+     ],
+     [
+      "eeeeeeee-0000-0000-0000-000000000002:a2b8d32c",
+      [
+       null,
+       false,
+       251
+      ]
+     ],
+     [
+      "eeeeeeee-0000-0000-0000-000000000002:96d828ac",
+      [
+       null,
+       false,
+       252
+      ]
+     ],
+     [
+      "eeeeeeee-0000-0000-0000-000000000002:c22b5f91",
+      [
+       null,
+       false,
+       253
+      ]
+     ]
+    ],
+    "pos": [
+     [
+      "eeeeeeee-0000-0000-0000-000000000002:af8f4d67",
+      [
+       0,
+       0
+      ]
+     ],
+     [
+      "eeeeeeee-0000-0000-0000-000000000002:3db637ea",
+      [
+       1,
+       0
+      ]
+     ],
+     [
+      "eeeeeeee-0000-0000-0000-000000000002:5df43b18",
+      [
+       1,
+       1
+      ]
+     ],
+     [
+      "eeeeeeee-0000-0000-0000-000000000002:a2b8d32c",
+      [
+       1,
+       2
+      ]
+     ],
+     [
+      "eeeeeeee-0000-0000-0000-000000000002:96d828ac",
+      [
+       1,
+       3
+      ]
+     ],
+     [
+      "eeeeeeee-0000-0000-0000-000000000002:c22b5f91",
+      [
+       1,
+       4
+      ]
+     ]
+    ],
+    "cite": [],
+    "plainT": 100,
+    "segTurn": [
+     [
+      "eeeeeeee-0000-0000-0000-000000000002:af8f4d67",
+      true,
+      [
+       0,
+       [
+        0
+       ]
+      ]
+     ],
+     [
+      "eeeeeeee-0000-0000-0000-000000000002:3db637ea",
+      true,
+      [
+       1,
+       [
+        0
+       ]
+      ]
+     ],
+     [
+      "eeeeeeee-0000-0000-0000-000000000002:5df43b18",
+      true,
+      [
+       1,
+       [
+        1
+       ]
+      ]
+     ],
+     [
+      "eeeeeeee-0000-0000-0000-000000000002:a2b8d32c",
+      true,
+      [
+       1,
+       [
+        2
+       ]
+      ]
+     ],
+     [
+      "eeeeeeee-0000-0000-0000-000000000002:96d828ac",
+      true,
+      [
+       1,
+       [
+        3
+       ]
+      ]
+     ],
+     [
+      "eeeeeeee-0000-0000-0000-000000000002:c22b5f91",
+      true,
+      [
+       1,
+       [
+        4
+       ]
+      ]
+     ],
+     [
+      "absent-key",
+      false,
+      null
+     ]
+    ],
+    "faults": 0,
+    "turns": [
+     [
+      [
+       "eeeeeeee-0000-0000-0000-000000000002:af8f4d67",
+       null,
+       null,
+       null,
+       "u1",
+       null,
+       false,
+       100
+      ]
+     ],
+     [
+      [
+       "eeeeeeee-0000-0000-0000-000000000002:3db637ea",
+       null,
+       null,
+       null,
+       "m1",
+       null,
+       false,
+       200
+      ],
+      [
+       "eeeeeeee-0000-0000-0000-000000000002:5df43b18",
+       null,
+       null,
+       null,
+       "u2",
+       null,
+       false,
+       250
+      ],
+      [
+       "eeeeeeee-0000-0000-0000-000000000002:a2b8d32c",
+       null,
+       null,
+       null,
+       "u3",
+       null,
+       false,
+       251
+      ],
+      [
+       "eeeeeeee-0000-0000-0000-000000000002:96d828ac",
+       null,
+       null,
+       null,
+       "u4",
+       null,
+       false,
+       252
+      ],
+      [
+       "eeeeeeee-0000-0000-0000-000000000002:c22b5f91",
+       null,
+       null,
+       null,
+       "u5",
+       null,
+       false,
+       253
+      ]
+     ]
+    ]
+   }
+  },
+  {
    "name": "the trigger names a later atom",
    "kind": "session",
    "tree": {
@@ -5199,7 +5906,7 @@
      ]
     ],
     "cite": [],
-    "plainT": 0,
+    "plainT": 100,
     "segTurn": [
      [
       "eeeeeeee-0000-0000-0000-000000000002:af8f4d67",
@@ -5456,7 +6163,7 @@
      ]
     ],
     "cite": [],
-    "plainT": 0,
+    "plainT": 100,
     "segTurn": [
      [
       "eeeeeeee-0000-0000-0000-000000000002:af8f4d67",
@@ -5826,7 +6533,7 @@
      ]
     ],
     "cite": [],
-    "plainT": 0,
+    "plainT": 100,
     "segTurn": [
      [
       "eeeeeeee-0000-0000-0000-000000000002:af8f4d67",

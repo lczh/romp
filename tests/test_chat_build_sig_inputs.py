@@ -174,7 +174,7 @@ CENSUS = {
     "_mail_off_fields": ("sig", "flags", "the effective mail state and its reason from ONE derivation (postalServiceOff, mailOffWhy): the record's readability and threadOf through _thread_reg (reg), then the mailbox flag with its legacy twin (flags) (T356)"),
     "_session_meta": ("pure", "over the transcript's records, memoized by record identity (transcript)"),
     "_session_retry_suppressed": ("sig", "retry"),
-    "_session_working": ("sig", "downtime", "over the turns, and the host suspensions recorded since boot"),
+    "_session_working": ("sig", "downtime", "over the turns, the host suspensions recorded since boot, and the live row's state (live), which says a turn outlived one"),
     "_sessions": ("sig", "names", "the cycle's discovery rows: the transcript path (transcript), the display name (names), and the 48 h discovery window (clock: a session that ages out leaves the roster and the tab list, so no signature is taken for it)"),
     "_space_paths": ("memo", "the first resolution of a message's spaced spans latches for the process's life"),
     "_spend_ceiling_parse": ("pure", "over a message's text (the spend guard's own sentence)"),

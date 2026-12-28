@@ -532,6 +532,13 @@ impl Bus {
         Restored::Back
     }
 
+    /// A claimed message's file as if written now, where it can be: the sweep of an ended session's mailbox counts from that (`sweep_box`).
+    pub fn freshen(&self, sid: &str, id: &str) {
+        if is_safe_id(sid) && is_safe_id(id) {
+            let _ = fs::File::open(mailbox(&self.postal, sid).join("cur").join(id)).and_then(|f| f.set_modified(std::time::SystemTime::now()));
+        }
+    }
+
     /// A message in cur/ with all of its head.
     pub fn claimed(&self, sid: &str, id: &str) -> Result<Mail, Stop> {
         let path = mailbox(&self.postal, sid).join("cur").join(id);

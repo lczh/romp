@@ -18,6 +18,7 @@ export interface ApiCardStatus {
   apiModelLimit?: boolean;
   apiAuthErr?: boolean;
   apiNoRetry?: boolean;          // a notice nothing retries: the card draws no line and no buttons at all (render.ts)
+  backend?: string;              // a pause Claude's own limit or spend cap set holds no "codex" session (_fire_api_retry)
   retrySuppressed?: boolean;
   retryNextAt?: number | null;   // epoch SECONDS of the kernel's next automatic retry for this session
   retryTries?: number | null;
@@ -96,7 +97,7 @@ export function apiCardSays(st: ApiCardStatus | null | undefined, pause: RetryPa
   if (st?.apiSpendLimit) return remedy(st.spendStill ? SPEND_STILL_REMEDY : SPEND_CAP_REMEDY);
   if (st?.apiModelLimit) return remedy(MODEL_LIMIT_REMEDY);
   if (st?.apiAuthErr) return remedy(AUTH_REMEDY);
-  if (pause.paused) return { line: retryPausedText(pause, nowMs, !!st?.spendStill), remedy: pause.reason === "spend" };
+  if (pause.paused && !(pause.reason && st?.backend === "codex")) return { line: retryPausedText(pause, nowMs, !!st?.spendStill), remedy: pause.reason === "spend" };
   if (st?.retrySuppressed) return remedy(SUPPRESSED_LINE);
   if (!nextAtMs) return short("retrying soon…");
   const left = Math.max(0, Math.ceil((nextAtMs - nowMs) / 1000));

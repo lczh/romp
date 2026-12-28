@@ -423,19 +423,22 @@ def _self_identity():
     beating every 30 s the heartbeat was nearly all of the kernel's GET /sessions traffic, and this
     pair two of the three fetches each beat cost; the by-fsid join _self_row adds for a stale
     pre-/clear id is one more small GET, and only when the listing matched nothing). Both fallbacks
-    kept: no row → the env fsid as the id (mail still routes by id) and the names registry for the
+    kept: no row → the env fsid as the id (mail still routes by id), or the session's own id where its
+    registry row says that fsid is its transcript now (_hook_box: after a /clear the fsid names a box
+    nobody delivers to, 2026-12-28; not after one more /clear since these tools were started, when the
+    row names a later transcript than they carry), and the names registry for the
     name (kernel-down fallback; a comment-thread session withholds its names entry, which is why the
     row comes first). (None, None) when not in a romp session. Nothing is
     memoized: a resolution that missed (kernel mid-restart) is retried in full by the next call."""
     fsid = _self_id()                     # once per command; a failed Codex lookup's reason is the refusing command's to say
     row = _self_row(fsid) if fsid else None
-    sid = row["id"] if row else fsid
+    sid = row["id"] if row else _hook_box(fsid)
     if row and row.get("name"):
         return sid, row["name"]
     if not fsid:
         return sid, None
     try:
-        return sid, ((NAMES_DIR / fsid).read_text().split("\t")[0].strip() or None)
+        return sid, ((NAMES_DIR / sid).read_text().split("\t")[0].strip() or None)
     except Exception:
         return sid, None
 
@@ -1129,7 +1132,8 @@ def restore_stranded(data):
     kernel's side, while this bus had retired its durable copy on `injected: true` (which only ever meant "queued
     in kernel memory"). Each named message goes back to new/ under its ORIGINAL id (restore, the same roll-back the
     not-injected push takes), and the session is woken so it re-delivers now; the retry pass covers a session that
-    cannot take the wake yet. Answers {ok, restored: [...], missing: [...]}: `missing` are ids no longer in cur/
+    cannot take the wake yet. Its file gets the time of now, so that a session that has ended has the whole grace from
+    here to come back for it (_sweep_box), however long it had waited in that session's queue. Answers {ok, restored: [...], missing: [...]}: `missing` are ids no longer in cur/
     (recalled, swept, never claimed, or unsafe as a path) — the caller's cue NOT to re-feed them on its own. 400
     for a malformed ask (no safe session id, mids not a list of strings). 503 when a message could be neither put
     back nor noted for the retry loop (a full disk): the kernel then keeps its copy of the whole banner and feeds it
@@ -1141,6 +1145,11 @@ def restore_stranded(data):
         return {"ok": False, "error": "id and a list of message ids required"}, 400
     restored, missing, unknown, unnamed = [], [], [], []
     for mid in mids:
+        if _safe_id(mid):
+            try:
+                os.utime(MAILROOT / sid / "cur" / mid)
+            except OSError:
+                pass                                         # not there, or not to be read: restore says which
         r = restore(sid, mid) if _safe_id(mid) else RESTORE_MISSING
         if r == RESTORE_UNKNOWN and not _hold_claim(sid, mid):   # the fourth UNKNOWN site: recorded for the retry loop,
             unnamed.append(mid)                                  # the exec row retracted; or on no file at all
@@ -3442,7 +3451,11 @@ class Handler(BaseHTTPRequestHandler):
             return self._send(peers_snapshot())
         if u.path == "/agents":
             me = (q.get("me") or [""])[0]
-            agents = [a for a in all_agents(threads=True) if not _postal_off(a["id"])]   # isolated sessions are invisible to peers
+            rows, answered = local_agents_checked(threads=True)
+            if not answered:                       # a kernel mid-restart is no word that nobody lives (2026-12-28), as in /send
+                return self._send({"error": "can't tell which sessions are live right now: %s. This is NOT a claim that there "
+                                            "are none. Retry shortly." % _listing_unanswered(answered)}, 503)
+            agents = [a for a in _with_remote_presence(rows) if not _postal_off(a["id"])]   # isolated sessions are invisible to peers
             for a in agents:                       # enrich with branch for display only
                 a["branch"] = _git_branch(a.get("dir", ""))
             if peers_on():
@@ -6572,7 +6585,10 @@ def _mcp_call(name, args):
             return "The mail service could not be reached just now; your mail waits and the next check retries.", True
         return (format_inbox(msgs, mid) or "No new messages."), False
     if name == "list_agents":
-        res = _http("GET", "/agents?me=%s" % urllib.parse.quote(me or ""))
+        try:
+            res = _http("GET", "/agents?me=%s" % urllib.parse.quote(me or ""))
+        except BusError as e:
+            return str(e), True
         return format_agents(res.get("agents", []), me, mid), False
     if name == "set_working":
         if not mid:
@@ -6921,7 +6937,8 @@ def cli_recall(argv):
     return 0
 
 def _hook_box(fsid):
-    """The mailbox a Claude hook's payload id `fsid` names, for the turn-end drain and the revive wake.
+    """The mailbox a Claude hook's payload id `fsid` names, for the turn-end drain and the revive wake (and a session's own
+    id while the kernel lists none: _self_identity).
 
     The payload carries the CLI's CURRENT transcript id. A /clear, or a resume onto a later transcript, moves that off
     the stable sid the bus files mail under, for good, so the drain read mail/<fsid>/new, a box nobody delivers to,

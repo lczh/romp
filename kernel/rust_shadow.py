@@ -130,6 +130,8 @@ class _Rows:
             mail["captions"] = {mid: said.get(mid) for mid in shown}
             for who in {r["fromId"] for r in mail["index"].values() if r["fromId"]}:
                 mail["names"][who], mail["colors"][who] = km._name_of(who), km._name_color(who)
+            for who in {r["toId"] for recs in mail["bodies"].values() for r in recs if r["toId"]}:
+                mail["names"][who] = km._name_of(who)      # the same words to several sessions: which letter is a card's
             uuids = {e.get("uuid") for e in events}
             self.msg["rows"]["finish"] = {"page": bool(page), "agents": self.stamps, "open": bool(is_open), "cuts": list(cuts), "seams": seams, "mail": mail,
                                           "streamed": sorted(u for u in streamed or () if u in uuids), "branch": branch}

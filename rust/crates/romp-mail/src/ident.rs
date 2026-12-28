@@ -81,7 +81,8 @@ pub struct Me {
 }
 
 /// Its stable id and its name, from one listing of the kernel's: the row with this id, else the one whose current transcript it is, else
-/// the kernel's word on who owned that transcript. Without a row, the id as given and the name in STATE/names.
+/// the kernel's word on who owned that transcript. Without a row, the id as given, or the session's own when its registry row says that
+/// this is its transcript now, and the name in STATE/names.
 pub fn me(root: &Path, kernel: &Kernel) -> Result<Me, Odd> {
     let id = match own_id(root)? {
         Own::Id(id) => id,
@@ -100,6 +101,7 @@ pub fn me(root: &Path, kernel: &Kernel) -> Result<Me, Odd> {
         let Some(Value::Str(name)) = row.get("name") else { return Err(Odd("a session name that is no text")) };
         return Ok(Me { id: Some(row.text("id").into()), name: Some(name.clone()), broken: None });
     }
+    let id = hook_box(root, &id)?;
     let name = kept_name(root, &id).ok().filter(|n| !n.is_empty());
     Ok(Me { id: Some(id), name, broken: None })
 }

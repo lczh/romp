@@ -18,6 +18,7 @@ import types
 import time
 import unittest
 from pathlib import Path
+from unittest import mock
 from romp_load import load_source
 
 HERE = os.path.dirname(os.path.realpath(__file__))
@@ -127,6 +128,21 @@ class HeldWorking(unittest.TestCase):
         self.assertEqual((self.parses, self._kinds()), (1, ["pending-ops.held-working"]), "said once; the version was read once")
         self.assertIn(SID, km._pending_ops, "the queue stays held: the belt says, it does not deliver")
         self.assertEqual(self.be.busy_calls, 0, "the belt reads no busy() of its own")
+
+    def test_a_command_that_outlived_a_host_sleep_is_no_stale_count(self):
+        # nothing is written until the command ends, so the sleep alone read its turn as closed, and the row advised ending the
+        # session that was running it (2026-12-28); a CLI that did not live through the sleep still gets the row
+        self.turns = [{"ended": False, "atoms": [{"type": "user"}, {"type": "assistant"}], "t": 1000, "end": 1005}]
+        km._suspended_after = lambda t: True
+        live = {SID: {"state": "working"}}
+        with mock.patch.object(km, "_live_map", lambda: live):
+            for t in (1010, 1011, 1012):
+                self._cycle(t)
+            self.assertEqual((self.parses, self._kinds()), (1, []))
+            live[SID]["state"] = "waiting"; self._touch("{}\n")
+            for t in (1013, 1014):
+                self._cycle(t)
+        self.assertEqual(self._kinds(), ["pending-ops.held-working"])
 
     def test_no_verdict_from_absence(self):
         # an open turn at rest: a real hold, nothing said

@@ -385,7 +385,10 @@ idempotent, self-healing against save-rebase republishes.
 
 ## Peer mail: the courier
 
-The courier owns peer-message segments; the planners skip them. The sender
+The courier owns peer-message segments; the planners skip them. Letters that
+waited together arrive as one segment, filed under the last one that hands
+work to this session, else under the last (2026-12-28). Of two handovers in
+one delivery only the last is tracked, a known limit. The sender
 declared each message delegate, coordinate, or question at send time
 (schema-required); the courier takes that as a strong prior and reads the
 body for whether work actually changed hands. Since 2026-08-25 minting is
@@ -454,8 +457,9 @@ event).
   never burn a retry cap, with three exceptions, each a call the same item
   would fail again identically. Two are the closer's, both adopting a turn
   loudly on their own event: a safeguards refusal of the turn's content,
-  and a *killed* call (one the timer ended; never an API error or a process
-  that ended any other way), each counted against the turn it happened on.
+  and a *killed* call (a reply the timer ended; never an API error, a process
+  that ended any other way, or an API that had not begun to answer), each
+  counted against the turn it happened on.
   The third is the planner's work run (2026-09-23): a content refusal of the
   segment (the safeguards flag or the classifier-stop envelope,
   `_REFUSAL_ENVELOPE_RE`) is struck against that segment's
@@ -463,6 +467,17 @@ event).
   a user message hard-placed and a non-user segment dropped, the `give-up`
   row naming the refusal. A transient failure (a rate limit, an auth blip,
   a dead CLI) still counts nothing. The kill streak is described below.
+- **No network is a transient failure too** (2026-12-28). The CLI does not
+  say so in time: it retries for about three minutes, so the timer ends the
+  call. The call therefore asks for the CLI's events as they come
+  (`--output-format stream-json`), and a kill is one whose reply had begun.
+  Codex waits for the network too, and its last line of output says so, as it
+  does for a cut connection, a server's error, a limit, a login, no credit or an
+  overload; its other failures strike.
+  The captioner and the archiver count empty and rejected replies, refusals,
+  kills and requests the API calls malformed (but not an account out of
+  credit). The sessions whose last call of theirs went unheard share one call
+  a pass until one of them is heard; every other session's calls go on.
 - **Every judge is capped.** Three genuine parse rejects on the same work
   item (`JUDGE_FAIL_CAP`) and the judge gives up loudly, one `give-up` row
   naming the re-arm event, instead of retrying every pass forever:
@@ -473,6 +488,7 @@ event).
 | planner (work run) | 3 parse rejects or content refusals, then hard-place a user message / drop a non-user segment | on its next segment |
 | placer | files at the card immediately | (no retries needed) |
 | closer | 3 parse rejects, or 3 killed calls, then skips the turn | when the turn gains atoms |
+| captioner | 3 tries, then the unit stays without a caption | (terminal; only new unit ids make new work) |
 | archiver | 3 tries, then keeps serving the old headline | when the session gains a turn |
 | grouper, consolidator | 3 tries, then leaves the board shape as is | when the top set changes |
 | courier | 3 tries, then resolves from the sender's declared kind | (terminal; never orphans a message) |
@@ -513,8 +529,8 @@ toward nothing.
   session's sweep for the pass with one `sweep-cut` row naming the turns left
   behind and the shape of the menu that died; parse rejects and pause-skips
   still walk on. Three *killed* calls on the same turn at the same size (the
-  timer ending the call; an API error, or a process that ended any way other
-  than the timer, cuts the walk too but leaves no strike) give that turn up
+  timer ending a reply that had begun; any other failure cuts the walk too but
+  leaves no strike) give that turn up
   loudly (one `give-up` row; the turn growing re-arms it) and the walk moves
   on, so a session whose one turn always dies still gets its later turns
   swept. A dead session cut this way keeps its marker pending and waits at

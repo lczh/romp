@@ -218,7 +218,11 @@ impl Bus {
     // ---- who there is
 
     fn agents(&self, me: &str) -> Answer {
-        let mut out = self.with_far(self.local()?);
+        let (rows, listing) = self.local_checked(true)?;
+        if let Some(why) = listing.unanswered() {
+            return no(503, &fill(texts::CANNOT_LIST, &[&why])); // a kernel that is starting is no word that nobody lives
+        }
+        let mut out = self.with_far(rows);
         out.retain(|a| self.why_off(a.text("id")).is_empty());
         let found = branches(&out.iter().map(|a| a.text("dir")).collect::<Vec<_>>());
         for (a, branch) in out.iter_mut().zip(found) {
@@ -588,7 +592,8 @@ impl Bus {
         Ok(hits)
     }
 
-    /// Banners the kernel took and lost with a connection: the messages go back to new/, and the session is woken for them. 503 when one can
+    /// Banners the kernel took and lost with a connection, or with the end of their session: the messages go back to new/, their files as
+    /// if written now (a session that has ended has the whole grace from here to come back for them), and the session is woken for them. 503 when one can
     /// be neither put back nor noted: the kernel then keeps its copy of the whole banner and feeds it again itself, so what this same call
     /// did put back can come twice, and nothing is lost.
     fn restore_stranded(&'static self, data: &Value) -> Answer {
@@ -599,6 +604,7 @@ impl Bus {
         }
         let (mut restored, mut missing, mut unknown, mut unnamed) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
         for mid in mids.iter().map(Look::str) {
+            self.freshen(&sid, &mid);
             match self.restore(None, &sid, &mid) {
                 Restored::Back => restored.push(mid),
                 Restored::Missing => missing.push(mid),

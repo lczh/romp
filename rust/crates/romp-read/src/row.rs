@@ -6,6 +6,7 @@ use crate::helpers::World;
 use crate::{get, int, list, num, obj, s, text, truthy};
 use romp_events::tree::Turn;
 use romp_json::Value;
+use romp_views::layer3::TURN_OPEN_STATES;
 use romp_views::layer4::{self, Answered, Ns};
 use romp_views::layer5::{PromptIndex, dictated_prompt_uuid, pure_delegation_top};
 use romp_views::layer7::{ramp, stops_for};
@@ -75,8 +76,8 @@ fn fullness(pct: f64) -> [i64; 3] {
     }
 }
 
-/// kernel._session_working, of the turns as shown.
-pub fn working(turns: &[Turn], naps: &[(Num, Num)]) -> bool {
+/// kernel._session_working, of the turns as shown; `state` is the live row's.
+pub fn working(turns: &[Turn], naps: &[(Num, Num)], state: &str) -> bool {
     let Some(last) = turns.last() else { return false };
     let mut i = last.atoms.len();
     while i > 0 && last.atoms[i - 1].rec.has("command") {
@@ -86,7 +87,7 @@ pub fn working(turns: &[Turn], naps: &[(Num, Num)]) -> bool {
         return false;
     }
     let at = if last.end.truthy() { last.end } else { Num::Int(0) };
-    !naps.iter().any(|(start, _)| at.py_lt(*start))
+    TURN_OPEN_STATES.contains(&state) || !naps.iter().any(|(start, _)| at.py_lt(*start))
 }
 
 /// Whether a compaction ended at or after `t`.
@@ -197,7 +198,8 @@ impl<'a> Row<'a, '_> {
         Ok(out)
     }
 
-    /// kernel._session_awaiting past what runs and what a hook said: a command of a blocked card, the judge's word, work handed on.
+    /// kernel._session_awaiting past what runs and what a hook said: a command of a blocked card, and unless the session is stopped
+    /// on an API error, the judge's word and work handed on.
     fn judged(&self) -> Res<Value> {
         let Some(both) = self.w.store else { return Ok(Value::Null) };
         let none = OMap::default();
@@ -206,6 +208,9 @@ impl<'a> Row<'a, '_> {
             && let Some(why) = self.yielded(&ns)?
         {
             return Ok(obj(vec![("kind", s("task")), ("why", s(&why)), ("since", Value::Null), ("count", Value::Int(1)), ("items", Value::Array(vec![]))]));
+        }
+        if truthy(&self.w.api_error()?) {
+            return Ok(Value::Null);
         }
         let peers = |ids: &[Value]| Value::Array(ids.iter().map(|d| {
             let name = text(get(d, "name")).unwrap_or("");
@@ -293,7 +298,8 @@ pub fn row(w: &World, ask: &Value, naps: &[(Num, Num)]) -> Res<Value> {
     let given = get(ask, "row");
     let (mut state, mut wait, mut items, mut described) = ("idle", Value::Null, Value::Array(vec![]), Value::Array(vec![]));
     if live {
-        let open = working(&w.shown.turns, naps);
+        let st = text(tm("state")).unwrap_or("");
+        let open = working(&w.shown.turns, naps, st);
         let tasks = w.live_tasks()?;
         let placed = w.placed(&tasks)?;
         let runs = w.running(&tasks, &placed)?;
@@ -309,11 +315,10 @@ pub fn row(w: &World, ask: &Value, naps: &[(Num, Num)]) -> Res<Value> {
             items = if items == Value::Null { Value::Array(vec![]) } else { items };
         }
         let since = num(tm("since")).filter(|t| t.truthy()).unwrap_or(Num::Int(0));
-        let st = text(tm("state")).unwrap_or("");
         let asked = num(get(ask, "clicked")).filter(|t| !compacted(&w.shown.turns, *t) && now.as_f64() - t.as_f64() <= COMPACT_S).is_some();
         let compacting = match get(ask, "word") {
             Value::Bool(b) => *b,
-            _ => (st == "compacting" || asked) && !open && !compacted(&w.shown.turns, since),
+            _ => (st == "compacting" || asked) && !working(&w.shown.turns, naps, "") && !compacted(&w.shown.turns, since),
         };
         state = if truthy(get(ask, "clearing")) {
             "clearing"
@@ -412,14 +417,15 @@ mod tests {
     }
 
     #[test]
-    fn a_turn_is_at_work_until_it_ends_idles_or_the_host_sleeps() {
+    fn a_turn_is_at_work_until_it_ends_idles_or_a_sleep_ended_it() {
         let naps = [(Num::Int(110), Num::Int(200))];
         let open = [("user", false), ("assistant", false)];
-        assert!(working(&turn(&open, 110, false), &[]) && working(&turn(&open, 110, false), &naps), "a sleep begun as it last spoke is not after it");
-        assert!(!working(&turn(&open, 109, false), &naps) && !working(&turn(&open, 110, true), &[]) && !working(&[], &[]));
-        assert!(!working(&turn(&[("user", false), ("idle", false)], 110, false), &[]));
-        assert!(!working(&turn(&[("user", false), ("idle", false), ("user", true), ("system", true)], 110, false), &[]), "a command after the idle stretch is no work");
-        assert!(working(&turn(&[("user", true)], 110, false), &[]));
+        assert!(working(&turn(&open, 110, false), &[], "") && working(&turn(&open, 110, false), &naps, ""), "a sleep begun as it last spoke is not after it");
+        assert!(!working(&turn(&open, 109, false), &naps, "idle") && !working(&turn(&open, 110, true), &[], "working") && !working(&[], &[], "working"));
+        assert!(working(&turn(&open, 109, false), &naps, "working"), "the command it runs goes on after the sleep");
+        assert!(!working(&turn(&[("user", false), ("idle", false)], 110, false), &[], "working"));
+        assert!(!working(&turn(&[("user", false), ("idle", false), ("user", true), ("system", true)], 110, false), &[], ""), "a command after the idle stretch is no work");
+        assert!(working(&turn(&[("user", true)], 110, false), &[], ""));
     }
 
     #[test]

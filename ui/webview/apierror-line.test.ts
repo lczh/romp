@@ -89,6 +89,8 @@ test("a Resume the cap refused is answered on the billing it was refused on: its
   assert.equal(apiCardLine({ apiAuthErr: true, ...STILL }, SPEND, undefined, NOW), AUTH_REMEDY);
   assert.equal(apiCardLine({ apiRefusal: true, ...STILL }, SPEND, undefined, NOW), REFUSAL_REMEDY);
   assert.equal(apiCardLine(STILL, LIMIT, NOW + 4_000, NOW), retryPausedText(LIMIT, NOW), "a usage-window pause has its own line");
+  for (const pause of [LIMIT, SPEND]) assert.match(apiCardLine({ backend: "codex" }, pause, NOW + 4_000, NOW), /^retrying in 4s/, "Claude's limit holds no Codex session");
+  assert.equal(apiCardLine({ backend: "codex" }, MANUAL, NOW + 4_000, NOW), retryPausedText(MANUAL, NOW), "the person's own stop holds every session");
   assert.equal(apiCardLine(STILL, MANUAL, undefined, NOW), "auto-retry off (global)");
   // it rides the session's status, never the pause frame: the page keeps no pause-wide copy of it
   assert.doesNotMatch(R, /globalRetryStill|m\.still\b/);

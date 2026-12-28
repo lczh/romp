@@ -67,6 +67,21 @@ class ForkedSelfIdentity(unittest.TestCase):
                          "no row and no lastSid match → the env value passes through (mail still routes by id)")
         self.assertIsNone(ps.my_name())
 
+    def test_while_the_kernel_is_silent_a_cleared_session_keeps_its_own_id(self):
+        # the kernel restarts and lists nobody: after a /clear the env id is a transcript's, and the session's registry row says
+        # so. Taken as it was, check_sent said "No messages sent yet" and check_inbox looked in a box nobody delivers to (2026-12-28)
+        os.environ["ROMP_SESSIONS_FILE"] = _SESS + ".none"
+        own, os.environ["ROMP_SID"] = os.environ.get("ROMP_SID"), STABLE
+        self.addCleanup(restore_env, "ROMP_SID", own)
+        for path, text in ((ps.STATE.parent / "sdk" / (STABLE + ".json"), json.dumps({"lastSid": FORK})), (ps.NAMES_DIR / STABLE, "web\t/tmp\n")):
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(text)
+        os.environ["CLAUDE_CODE_SESSION_ID"] = FORK
+        self.assertEqual(ps._self_identity(), (STABLE, "web"))
+        child = "abcdef00-0000-0000-0000-000000000000"            # a `claude -p` the session runs inherits ROMP_SID, and is not it
+        os.environ["CLAUDE_CODE_SESSION_ID"] = child
+        self.assertEqual(ps._self_identity(), (child, None))
+
     def test_no_env_means_not_a_romp_session(self):
         os.environ.pop("CLAUDE_CODE_SESSION_ID", None)
         self.assertIsNone(ps.my_id())

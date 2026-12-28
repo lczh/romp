@@ -16,7 +16,9 @@ Shape of the machine:
   notification → normalizer → append → poke the kernel.
 - Sends NEVER block on a running turn: mid-turn they steer (turn/steer with the active turn id as
   precondition), racing a just-ended turn falls back to the queue, and the queue drains into the
-  next turn_start — that is forwards_sends() on this backend.
+  next turn_start — that is forwards_sends() on this backend. A send is on disk until Codex has read
+  it (_Session.steered); one the turn ended without reading goes back to the queue, and a letter of a
+  session that was ended goes back to the mail server (_return_ended_mail).
 - Auth is machine-global (`codex login`): a missing login is surfaced PER SESSION via launch_error,
   loudly, the moment a session tries to run (the 2026-07-28 rule: never a silent non-start).
 
@@ -34,6 +36,7 @@ import errno
 import fcntl
 import json
 import os
+import pwd
 import re
 import sys
 import threading
@@ -59,6 +62,20 @@ _runtime = load_source("romp_codex_runtime", HERE / "codex_runtime.py")
 _contract = (sys.modules.get("romp_session_backend")
              or load_source("romp_session_backend_keys", HERE / "session_backend.py"))
 echo_text_key = _contract.echo_text_key
+_MAIL_ID_RE = re.compile(r"<!--\s*romp-msg-id:\s*(\S+?)\s*-->")      # event_model.POSTAL_RE, a letter's marker
+
+
+def _inputs(text, drops):
+    """A send as Codex takes it: its text and, as pictures beside it, the images it names in romp's `drops` folder, where a paste
+    or a drop on the composer is kept (kernel._save_dropped_file). The path alone was no use to a sandboxed session: it may not
+    open that folder, so it could not see what the user was showing it (2026-12-28). Codex itself reads the file, once, here."""
+    paths = dict.fromkeys(filter(os.path.isfile, re.findall(re.escape(str(drops)) + r"/[\w.-]+\.(?:png|jpe?g|gif|webp)\b", text, re.I)))
+    return [{"type": "text", "text": text}, *({"type": "localImage", "path": p} for p in paths)]
+
+
+def _speaker(text):
+    """Who event_model.author_of files a text under: a peer ("letter"), romp itself ("romp") or whoever typed it ("typed")."""
+    return "letter" if _MAIL_ID_RE.search(text) else "romp" if "<!-- romp-injected -->" in text else "typed"
 
 
 def _discover_moved():
@@ -102,8 +119,12 @@ def _workspace_profile_override(runtime_reads=()):
 _WORKSPACE_PROFILE_OVERRIDE = _workspace_profile_override()
 # 0.144.4 rejects any custom [permissions] table unless default_permissions is also selected.
 # Selecting it globally is a defense in depth; thread/resume/turn still name it explicitly.
+# features.goals (2026-12-28): on by default, and while a goal is active the app-server opens the next turn itself.
+# romp follows only the turns it opened, so those ran unseen: the chip read ready, Stop had no turn to stop, a restart
+# counted no work to cut. Off, Codex offers no goal tools and carries on no goal set before (checked on 0.169.0 and 0.177.1).
 CODEX_CONFIG_OVERRIDES = (_WORKSPACE_PROFILE_OVERRIDE,
-                          'default_permissions="romp_workspace"')
+                          'default_permissions="romp_workspace"',
+                          "features.goals=false")
 TURN_SANDBOX = None   # explicit smoke-only legacy override (for hosts unable to run the sandbox)
 APPROVAL_POLICY = "never"  # default: existing sessions remain sandboxed
 MODES = ("sandboxed", "auto")
@@ -504,7 +525,14 @@ def _codex_config(config_cls, codex_bin, state_dir=None):
     # Expose only the executable and known packaged assets, never its containing state/home dir.
     assets = (exe.parent / "codex-code-mode-host", package / "codex-package.json",
               package / "codex-resources", helpers)
-    reads = tuple(dict.fromkeys([exe, *(path.resolve() for path in assets if path.exists())]))
+    # Codex runs its commands in the login shell. A Homebrew one lies outside :minimal, and in the sandbox every command failed
+    # until the model named another shell by itself (2026-12-28): the folder it is started from and the program behind the link.
+    try:
+        shell = Path(pwd.getpwuid(os.getuid()).pw_shell)
+    except KeyError:
+        shell = Path("/bin/sh")            # a user without an account row, as in a container
+    own = () if str(shell.parent) in ("/bin", "/usr/bin") else (shell.parent, shell.resolve())
+    reads = tuple(dict.fromkeys([exe, *(path.resolve() for path in assets if path.exists()), *own]))
     overrides = (_workspace_profile_override(reads), *CODEX_CONFIG_OVERRIDES[1:])
     return config_cls(codex_bin=codex_bin, client_name="romp",
                       config_overrides=overrides, **extra)
@@ -691,6 +719,13 @@ class _Session:
         self.since = time.time()
         self.queue = []               # pending sends (persisted); drained into the next turn
         self.queue_ids = []           # stable durable identity parallel to queue (public API stays text-only)
+        self.steered = []             # sends handed to the running turn whose record has not landed, oldest first:
+                                      # {id, text, at (millis)}, in the registry row too (2026-12-28). Codex holds a
+                                      # steer in memory until its next model call, and the texts that open a turn until
+                                      # the compaction before it is done; a Stop or its own exit drops them: what is
+                                      # still here when the turn ends goes back to the head of the queue
+        self.behind = []              # those of them the worker has yet to hand over, the turn being just open: a send
+                                      # that comes meanwhile joins them, or it would overtake them
         self.echoes = []              # optimistic user-atom echoes ahead of the materialized file
         self.turn_id = None           # the active turn (interrupt/steer target), else None
         self.turn_mark = None         # the accepted turn as the registry row names it, {id, tid, at, after}, from its
@@ -730,6 +765,8 @@ class _Session:
         self.launch_error = None      # {text, at, limit, an optional noRetry (SessionBackend.launch_error's contract,
                                       # kernel/session_backend.py)}: why the session can't run, or None
         self.norm = None              # ThreadNormalizer, built by the worker on first need
+        self.context = None           # its context fill (used, window) as the last turn left it, in the registry row
+                                      # too, so the battery reads across a kernel restart (2026-12-28)
         self.worker = None
         self.kick = threading.Event() # wake the worker (new send / resume / shutdown)
         self.parked = threading.Event()  # the worker is inside its backoff wait: a kick from now on wakes it
@@ -744,7 +781,7 @@ class _Session:
 
 class CodexBackend:
     def __init__(self, state_dir, notify=None, poke=None, push=None, push_session=None,
-                 codex_bin=None, log=None, client_factory=None, postal=None):
+                 codex_bin=None, log=None, client_factory=None, postal=None, postal_restore=None):
         self.state = Path(state_dir)
         self.root = self.state / "codex"
         self.projects = self.root / "projects"
@@ -758,6 +795,9 @@ class CodexBackend:
         # six dynamic tools every thread registers (_postal_tools); None registers no tool, said once (_postal_params)
         self.postal = postal
         self._postal_unset_said = False
+        # postal_restore(sid, [message id, ...]) -> the ids the mail server holds again, or a raise: the kernel's, as
+        # SdkBackend has it; for the letters a session was ended with (_return_ended_mail)
+        self.postal_restore = postal_restore
         # where Codex's model caches live, for the context-window ceiling every thread opens at (_context_params);
         # None is CODEX_HOME as Codex resolves it (2026-11-27)
         self.codex_home = None
@@ -844,6 +884,8 @@ class CodexBackend:
                 queue_entries = self._registry_queue_entries(sid, r.get("queue"))
                 s.queue = [entry["text"] for entry in queue_entries]
                 s.queue_ids = [entry["id"] for entry in queue_entries]
+                s.steered = r.get("steered") or []
+                s.context = r.get("context")
                 s.note = r.get("note", "")
                 s.launch_error = r.get("launchError") if isinstance(r.get("launchError"), dict) else None
                 if bool(r.get("compacting")):
@@ -895,6 +937,14 @@ class CodexBackend:
             self.log("compaction of %s ended: %s" % (s.name, text))
         for s, mark in restart_cut:
             self._settle_restart_turn(s, mark)
+        for _, s in self._session_items():
+            if s.steered:                  # the turn they were handed to ended with the previous kernel's app-server
+                try:
+                    with s.lock:
+                        self._requeue_steered_locked(s, self._codex_read(s.tid, s.steered))
+                except Exception:
+                    self.log("mid-turn messages of %s: queued again, but the row could not say so: %s"
+                             % (s.name, traceback.format_exc()))
 
     # The notice a turn a kernel restart cut ends with (2026-09-22): in the transcript's end record and the launch error.
     CUT_TURN_TEXT = ("romp restarted while Codex was working on this and the turn was cut short; nothing picks it "
@@ -958,8 +1008,13 @@ class CodexBackend:
         landed, write_err = False, None
         try:
             norm = self._ensure_norm(s)
+            read = self._codex_read(tid, s.steered)
             with s.norm_lock:
-                recs = norm.abandoned(turn_id, self.CUT_TURN_TEXT, no_retry=True)
+                # What Codex read and the exit kept from this file goes in before the notice (2026-12-28): runtime 0.177.1
+                # reads the texts that open a turn as it exits, and the model had a message the chat never showed
+                recs = [r for e in s.steered if e["id"] in read for r in norm.handle("item/completed", {"item": {
+                    "type": "userMessage", "id": e["id"], "content": [{"type": "text", "text": e["text"]}]}})]
+                recs += norm.abandoned(turn_id, self.CUT_TURN_TEXT, no_retry=True)
                 if recs:
                     self._append(s, recs)
                     landed = True
@@ -1071,7 +1126,8 @@ class CodexBackend:
                     "compacting": s.compacting,   # the bracket, in the row since 2026-09-21 (_save_compacting_locked)
                     # the accepted turn, from its acknowledgement to its end (2026-09-22): a row still naming one at
                     # load is settled against the transcript (_settle_restart_turn)
-                    "turn": dict(s.turn_mark) if s.turn_mark else None}
+                    "turn": dict(s.turn_mark) if s.turn_mark else None,
+                    "steered": list(s.steered), "context": s.context}
 
     def _registry_rows_for_update(self):
         try:
@@ -1111,20 +1167,22 @@ class CodexBackend:
             except OSError:
                 pass
 
-    def _save_registry(self, s, *, fields=(), create=False, queue_append=None, queue_ack=None):
+    def _save_registry(self, s, *, fields=(), create=False, queue_append=None, queue_ack=None, queue_front=(), queue_drop=()):
         """Apply ONE row transaction against the latest on-disk registry.
 
         A former whole-memory snapshot let an overlapping old kernel erase a newer kernel's queued
         sends during an unrelated rename/save. The thread lock serializes this backend; flock
         serializes processes. Under both, reload the authoritative file and touch only the named
         metadata fields. Queue mutations are operations over stable entry ids: append one newly
-        accepted send, or remove the exact ids whose turn/start was ACKed. Thus a concurrent append
+        accepted send, remove the exact ids whose turn/start was ACKed, put back at the front the sends
+        a turn ended without reading (_requeue_steered_locked), or drop the letters an ended session
+        gives back (_return_ended_mail). Thus a concurrent append
         survives an ACK even when its text repeats an earlier send. Every production mutator retains
         its session RLock through this transaction, so same-process snapshots cannot commit out of
         order. Snapshotting still happens before the registry lock, so no reverse lock edge exists.
         """
         allowed = {"tid", "name", "cwd", "model", "effort", "mode", "dead", "note", "color",
-                   "launchError", "compacting", "turn"}
+                   "launchError", "compacting", "turn", "steered", "context"}
         fields = set(fields)
         unknown = fields - allowed
         if unknown:
@@ -1173,6 +1231,9 @@ class CodexBackend:
                         # Preserve at-least-once delivery on an overlap instead of deleting a queue
                         # whose provenance we cannot prove. The mismatch is actionable and visible.
                         ack_mismatch = True
+                queue_now = [entry for entry in queue_now if entry["id"] not in queue_drop]
+                held = {entry["id"] for entry in queue_now}
+                queue_now[:0] = [{"id": e["id"], "text": e["text"]} for e in queue_front if e["id"] not in held]
                 row["queue"] = queue_now
                 rows[s.sid] = row
                 self._write_registry_locked(rows)
@@ -1444,27 +1505,65 @@ class CodexBackend:
             return {}
         return {"config": {"model_context_window": ceiling}}
 
+    def _codex_record(self, tid):
+        """The file Codex keeps its own record of a thread in, or None. A thread's id begins with the milliseconds it was made
+        at, and its record lies in that day's folder: three folders are looked into, no more."""
+        if not re.fullmatch(r"[0-9a-f-]{36}", tid):
+            return None
+        made = int(tid.replace("-", "")[:12], 16) / 1000
+        root = Path(self.codex_home or _codex_home()) / "sessions"
+        for day in (0, -1, 1):
+            folder = root / time.strftime("%Y/%m/%d", time.localtime(made + day * 86400))
+            for f in folder.glob("rollout-*-%s.jsonl" % tid):
+                return f
+        return None
+
     def _helper_parent(self, tid):
         """The thread that started this one, from the first row of Codex's own record of it; "" for a thread nobody started, or
-        that has no record yet. A thread's id begins with the milliseconds it was made at, and its record lies in that day's
-        folder: three folders are looked into, no more (this runs on the SDK's reader thread). The first to start a helper counts,
+        that has no record yet (this runs on the SDK's reader thread). The first to start a helper counts,
         though another session's agent that knows its id may give it work later."""
         if tid in self._helper_of:
             return self._helper_of[tid]
         try:
-            made = int(tid.replace("-", "")[:12], 16) / 1000
-            root = Path(self.codex_home or _codex_home()) / "sessions"
-            for day in (0, -1, 1):
-                folder = root / time.strftime("%Y/%m/%d", time.localtime(made + day * 86400))
-                for f in folder.glob("rollout-*-%s.jsonl" % tid) if re.fullmatch(r"[0-9a-f-]{36}", tid) else ():
-                    with open(f, encoding="utf-8") as h:
-                        row = json.loads(h.readline())
-                    up = (row.get("payload") or {}).get("parent_thread_id") if isinstance(row, dict) else None
-                    self._helper_of[tid] = up if isinstance(up, str) else ""
-                    return self._helper_of[tid]
+            f = self._codex_record(tid)
+            if f:
+                with open(f, encoding="utf-8") as h:
+                    row = json.loads(h.readline())
+                up = (row.get("payload") or {}).get("parent_thread_id") if isinstance(row, dict) else None
+                self._helper_of[tid] = up if isinstance(up, str) else ""
+                return self._helper_of[tid]
         except (OSError, ValueError, AttributeError, OverflowError):
             pass
         return ""
+
+    def _codex_read(self, tid, sends):
+        """The ids of the steered `sends` that Codex's own record of the thread shows as read (2026-12-28). Asked where the
+        turn's notifications stopped short of its end (a kernel restart, a dead app-server), so a text Codex had read may have
+        no record here: sent again, the model would get it twice. Codex writes a steer into this file as it reads it, and a
+        resumed thread is loaded from it, so what is not in it the model does not have. A row counts for one send, the oldest
+        with its text sent before it was written. No file, nothing read."""
+        read = set()
+        try:
+            f = self._codex_record(tid) if sends else None
+            with open(f or os.devnull, encoding="utf-8", errors="replace") as h:
+                for line in h:
+                    if '"user"' not in line:
+                        continue
+                    try:
+                        row = json.loads(line)
+                    except ValueError:
+                        continue               # a line torn at the app-server's end
+                    p = row.get("payload") or {}
+                    if p.get("role") != "user":
+                        continue
+                    at = _events.record_ms(row.get("timestamp")) or 0
+                    for c in p.get("content") or []:
+                        hit = next((e for e in sends if e["id"] not in read and e["text"] == c.get("text") and e["at"] <= at), None)
+                        if hit:
+                            read.add(hit["id"])
+        except OSError as e:
+            self.log("Codex's record of thread %s: %s" % (tid, e))
+        return read
 
     def _session_above(self, tid):
         """(sid, name) of the live session whose agent started a helper, through the helpers between them; (None, None) without one."""
@@ -1650,6 +1749,7 @@ class CodexBackend:
                 s.norm = _events.ThreadNormalizer(s.tid, cwd=s.cwd, model=s.model,
                                                   version="codex", last_uuid=last,
                                                   seen_uuids=seen, floor_ms=newest_ms)
+                s.norm.context = s.context
             return s.norm
 
     def _append(self, s, recs):
@@ -1753,8 +1853,9 @@ class CodexBackend:
                        "compactPct": None, "backend": "codex", "name": s.name,
                        "cwd": s.cwd, "color": s.color or None}
             with s.norm_lock:
-                if s.norm and s.norm.context and s.norm.context[1]:
-                    used, window = s.norm.context
+                context = s.norm.context if s.norm else s.context      # no turn since the restart: the row's
+                if context and context[1]:
+                    used, window = context
                     row["context"] = max(0, min(100, round(100 * used / window)))
             out[sid] = row
         return out
@@ -1927,17 +2028,32 @@ class CodexBackend:
             # compare against. The uuid is kept: it names THIS send's echo on the dead path below.
             echo_uuid = "echo-%s" % uuidlib.uuid4().hex[:8]
             s.echoes.append({"text": echo_text_key(text), "t": int(time.time()), "uuid": echo_uuid})
-            turn_id = s.turn_id
+            turn_id = s.turn_id if c is not None else None
             tid = s.tid
-        if c is not None and turn_id:
+            entry_id = "q-%s" % uuidlib.uuid4().hex
+            if turn_id:
+                # kept until its record lands, and BEFORE Codex is asked, so neither the record nor the turn's end can
+                # come first (_Session.steered)
+                steer = {"id": entry_id, "text": text, "at": int(time.time() * 1000)}
+                s.steered.append(steer)
+                self._save_steered_locked(s)
+                if s.behind:
+                    s.behind.append(steer)     # the worker is handing over what was sent before it, and takes it along
+                    return True
+        if turn_id:
             # mid-turn: steer, with the active turn as precondition; a race with the turn's end
             # falls through to the queue (the worker delivers it in the next turn)
             try:
-                c.turn_steer(tid, turn_id, [{"type": "text", "text": text}])
+                self._steer(c, tid, turn_id, steer)
                 return True
             except Exception:
                 pass
         with s.lock:
+            if turn_id:
+                if steer in s.steered:
+                    s.steered.remove(steer)
+                elif not s.dead or _speaker(text) == "letter":
+                    return True            # the turn ended under the request and has put it back on the queue
             if s.dead:
                 # The session died during the steer RPC: take back THIS send's echo, by the uuid minted
                 # above, and no other. Retiring by text would take an earlier same-text send the
@@ -1945,13 +2061,12 @@ class CodexBackend:
                 # app-server never records stays visible, and no other send's failure retires it.
                 s.echoes = [e for e in s.echoes if e["uuid"] != echo_uuid]
                 return False
-            entry_id = "q-%s" % uuidlib.uuid4().hex
             s.queue.append(text)
             s.queue_ids.append(entry_id)
             # Keep append order identical in memory and on disk. _save_registry snapshots this RLock
             # reentrantly before taking either registry lock; it never takes a session lock afterward.
             try:
-                self._save_registry(s, queue_append={"id": entry_id, "text": text})
+                self._save_registry(s, fields=("steered",), queue_append={"id": entry_id, "text": text})
             except BaseException:
                 # A raising durable write publishes NOTHING, as every sibling mutator keeps it: the entry
                 # never reached disk, so it leaves memory too, and this send's echo with it — by its id
@@ -1968,6 +2083,35 @@ class CodexBackend:
         self._ensure_worker(s)
         s.kick.set()
         return True
+
+    def _steer(self, c, tid, turn_id, send):
+        """Hand one `steered` entry to the running turn. Its id goes along: the user item Codex writes once it has read the
+        text carries it back as clientId, which is what tells two sends of the same words apart. Raw, since the pinned
+        client's turn_steer has no place for the id (_model_list_page has the other raw request)."""
+        c._request_raw("turn/steer", {"threadId": tid, "expectedTurnId": turn_id, "clientUserMessageId": send["id"],
+                                      "input": _inputs(send["text"], self.state / "drops")})
+
+    def _save_steered_locked(self, s):
+        """Save the steered sends to the row; the caller holds s.lock. A failing save is logged, never raised: the text is
+        with Codex all the same, and only a restart before the turn's end could lose it, or send it again."""
+        try:
+            self._save_registry(s, fields=("steered",))
+        except Exception:
+            self.log("mid-turn message registry save (%s): %s" % (s.name, traceback.format_exc()))
+
+    def _requeue_steered_locked(self, s, read=(), fields=()):
+        """The turn the steered sends were handed to is over (2026-12-28): those Codex never read go back to the head of the
+        queue, in the order they were sent, letters as well as typed text; the caller holds s.lock. `read` names the ones
+        that do not: Codex read them and their record never came (_codex_read), or they opened a turn that ran to its own
+        end. An ended session gets its letters back alone, for _return_ended_mail: typed text ends with it. `fields` is
+        what the caller saves in the same write."""
+        back = [e for e in s.steered if e["id"] not in read and (not s.dead or _speaker(e["text"]) == "letter")]
+        s.steered = []
+        s.queue[:0] = [e["text"] for e in back]
+        s.queue_ids[:0] = [e["id"] for e in back]
+        if back:
+            self.log("%s: Codex had not read %d message(s) when the turn ended; queued again" % (s.name, len(back)))
+        self._save_registry(s, fields=("steered",) + tuple(fields), queue_front=back)
 
     def interrupt(self, sid):
         s = self._session(sid)
@@ -2204,7 +2348,7 @@ class CodexBackend:
                         touched.unlink(missing_ok=True)
                         s.clearing = False
                         return "this session has ended — revive it first"
-                    prior = (s.tid, s.model, s.loaded, s.loaded_client_generation, s.launch_error)
+                    prior = (s.tid, s.model, s.loaded, s.loaded_client_generation, s.launch_error, s.context)
                     s.tid = new_tid
                     # the row's CURRENT model, as _create_thread reads it (review find, 2026-09-19): nothing reads busy
                     # through the bracket and set_model never takes mode_lock, so a /model pick can land while
@@ -2215,10 +2359,11 @@ class CodexBackend:
                     s.loaded = True
                     s.loaded_client_generation = loaded_client_generation
                     s.launch_error = None      # the fresh thread starts clean; a parked rejection named the old one
+                    s.context = None
                     try:
-                        self._save_registry(s, fields=("tid", "model", "launchError"))
+                        self._save_registry(s, fields=("tid", "model", "launchError", "context"))
                     except BaseException:
-                        (s.tid, s.model, s.loaded, s.loaded_client_generation, s.launch_error) = prior
+                        (s.tid, s.model, s.loaded, s.loaded_client_generation, s.launch_error, s.context) = prior
                         raise
                     s.clearing = False         # THE deciding event: the new tid is durable
                     s.change_generation += 1   # re-arms a queue parked on a rejection of the old thread
@@ -2574,9 +2719,13 @@ class CodexBackend:
                         if recs:
                             self._append(s, recs)
                             wrote = True
+                        s.norm.context = None
+                    # the old fill is false now, and the new one is unknown until the next turn: the compaction's own
+                    # frames never reach romp (2026-12-28)
+                    s.context = None
                     self._end_compact_locked(s, "clean", "")
                     # the end is in the row (2026-09-21): compacting False
-                    self._save_compacting_locked(s)
+                    self._save_compacting_locked(s, "context")
                     queued = bool(s.queue) and not s.dead
             if not wrote:
                 self.log("compaction of %s ended with no normalizer to write its boundary" % s.name)
@@ -2802,12 +2951,16 @@ class CodexBackend:
                 # (2026-09-19). Recorded loud: revived, the row cannot vouch the thread was compacted (2026-09-21)
                 self._end_compact_locked(s, "loud", "This session was ended while it was compacting; the compaction "
                                          "finishes on Codex's side, and romp recorded no outcome for it")
+            # what the turn had not read ends with the session, and a revive brings none back; a letter goes back to the
+            # mail server, but the turn may still read it before it is stopped
+            s.steered = [e for e in s.steered if _speaker(e["text"]) == "letter"]
+            mail = s.steered or "letter" in map(_speaker, s.queue)
             turn_id, tid, worker = s.turn_id, s.tid, s.worker
             # Persist the lifecycle mutation before releasing the session lock. A concurrent resume
             # must order after this write instead of being overwritten by a delayed kill snapshot.
             try:
                 # compacting: a bracket kill ended, in the row (2026-09-21)
-                self._save_registry(s, fields=("dead", "compacting"))
+                self._save_registry(s, fields=("dead", "compacting", "steered"))
             except Exception as e:
                 save_error = e
         c = self._client
@@ -2817,6 +2970,8 @@ class CodexBackend:
             except Exception as e:
                 self.log("kill interrupt %s: %s" % (s.name, e))
         s.kick.set()                       # wake a retry wait or idle worker so it can exit
+        if mail and self.postal_restore:   # on a thread of its own: the turn, or the mail server, may be slow to answer
+            threading.Thread(target=self._return_ended_mail, args=(s, worker), name="end-mail:" + sid[:8], daemon=True).start()
         if worker and worker is not threading.current_thread():
             worker.join(WORKER_JOIN_TIMEOUT)
         worker_stopped = not worker or not worker.is_alive()
@@ -2835,6 +2990,41 @@ class CodexBackend:
         if save_error is not None:
             raise save_error
         return True
+
+    def _return_ended_mail(self, s, worker):
+        """The letters an ended session never read, queued or steered, go back to the mail server by id (2026-12-28,
+        SdkBackend._return_ended_mail for a Codex session): their senders had been told read, and nobody will read them.
+        Once the worker is gone nothing can, and the turn's end has put the steered ones back on the queue. A session
+        revived meanwhile has that queue, letters and all, and keeps it. A letter the mail server does not take (it cannot
+        be asked, or the letter came from another machine's) stays queued for a revive."""
+        if worker:
+            worker.join()
+        with s.lock:
+            mail = [{"id": i, "text": t} for i, t in zip(s.queue_ids, s.queue) if s.dead and _speaker(t) == "letter"]
+            if not mail:
+                return
+            ids = {e["id"] for e in mail}
+            self._save_registry(s, queue_drop=ids)     # off the queue first: a revive from here on must not read them too
+            s.queue = [t for i, t in zip(s.queue_ids, s.queue) if i not in ids]
+            s.queue_ids = [i for i in s.queue_ids if i not in ids]
+            s.echoes = [e for e in s.echoes if e["text"] not in {echo_text_key(m["text"]) for m in mail}]
+        kept = []
+        for e in mail:
+            try:
+                held, why = self.postal_restore(s.sid, _MAIL_ID_RE.findall(e["text"])), "it holds none of its ids"
+            except Exception as err:
+                held, why = None, err
+            if not held:
+                kept.append(e)
+                self.log("%s ended: a letter it never read could not go back to the mail server (%s); queued for a revive"
+                         % (s.name, why))
+        self.log("%s ended: %d letter(s) it never read went back to the mail server" % (s.name, len(mail) - len(kept)))
+        if kept:
+            with s.lock:
+                s.queue[:0] = [e["text"] for e in kept]
+                s.queue_ids[:0] = [e["id"] for e in kept]
+                self._save_registry(s, queue_front=kept)
+            self.wake(s.sid)                           # revived meanwhile: its worker has read a queue without them
 
     def rename(self, sid, new_name):
         s = self._session(sid)
@@ -3231,12 +3421,19 @@ class CodexBackend:
                 raise RuntimeError("Codex in-memory queue identity invariant failed for %s" % s.sid)
             if not batch:
                 return True
+            # One speaker opens the turn (2026-12-28): the app-server files the whole input as ONE user record, and a
+            # record with a peer's letter or a notice of romp's in it is that to every reader, so what the user had typed
+            # beside it was nowhere in the chat, or romp's. What waits behind the change of speaker is steered in once
+            # the turn runs, and with it what is sent while the request is out, which a later send, steered at once,
+            # would overtake
+            opens = next((i for i, t in enumerate(batch) if _speaker(t) != _speaker(batch[0])), len(batch))
             params = {**_approval_params(s.mode), "cwd": s.cwd,
                       **_execution_permissions(s.cwd)}
             if s.model:
                 params["model"] = s.model
             if s.effort:
                 params["effort"] = s.effort
+            params["clientUserMessageId"] = batch_ids[0]       # its user item carries it back, as a steer's does (_steer)
             tid = s.tid
             change_generation = s.change_generation
             compact_ends = s.compact_ends          # the bracket-end counter beside the request (_CompactionInFlight)
@@ -3244,8 +3441,9 @@ class CodexBackend:
         # Do not hold the lifecycle lock across an app-server RPC: kill must stay prompt even when
         # turn/start itself stalls. Sends may append meanwhile; the snapshotted prefix stays in place.
         client_generation = self._client_generation_for(c)
+        asked = int(time.time() * 1000)
         try:
-            started = c.turn_start(tid, [{"type": "text", "text": t} for t in batch], params)
+            started = c.turn_start(tid, [i for t in batch[:opens] for i in _inputs(t, self.state / "drops")], params)
         except Exception as e:
             if _is_compaction_refusal(e):
                 raise _CompactionInFlight(e, compact_ends, compact_idles) from e   # a state the worker latches, never a failure (2026-09-19)
@@ -3257,6 +3455,9 @@ class CodexBackend:
         ack_persisted = False
         stream_failed = False
         bracket_ended = None
+        # The ones not to send again when the turn ends (_requeue_steered_locked). The texts that opened it are sent again only
+        # if it was stopped, or its stream died: a turn that ran to its end without them would come round for ever
+        read = opening = set(batch_ids[:opens])
         try:
             # where this turn's records will begin: the file's last record now, the mark's anchor (2026-09-22). Read under
             # norm_lock and before s.lock, the order _append takes them; the turn's own notifications wait in its queue
@@ -3266,8 +3467,15 @@ class CodexBackend:
             with s.lock:
                 if s.queue[:len(batch)] != batch or s.queue_ids[:len(batch_ids)] != batch_ids:
                     raise RuntimeError("Codex send queue prefix changed during turn/start")
-                del s.queue[:len(batch)]
-                del s.queue_ids[:len(batch_ids)]
+                batch, batch_ids = s.queue, s.queue_ids       # with what was sent meanwhile
+                s.queue, s.queue_ids = [], []
+                now = time.time()
+                handed = [{"id": i, "text": t, "at": asked} for i, t in zip(batch_ids, batch)]
+                s.steered = s.steered + handed
+                for e in handed:
+                    # queued no more, so its bubble is its echo: a queue that a restart brought back has none
+                    if not any(x["text"] == echo_text_key(e["text"]) for x in s.echoes):
+                        s.echoes.append({"text": echo_text_key(e["text"]), "t": int(now), "uuid": "echo-%s" % uuidlib.uuid4().hex[:8]})
                 if s.compacting:
                     # An ACCEPTED turn is the exact event that no compaction is active on the thread (2026-09-19): a
                     # bracket compact() latched that the server never took up (acked, no active status ever), or
@@ -3301,14 +3509,16 @@ class CodexBackend:
                 try:
                     # compacting: a bracket this turn ended, in the row (2026-09-21)
                     ack_mismatch = self._save_registry(
-                        s, fields=("launchError", "compacting", "turn"), queue_ack=batch_ids)
+                        s, fields=("launchError", "compacting", "turn", "steered"), queue_ack=batch_ids)
                 except Exception:
                     # turn/start already succeeded, but the durable ACK did not. Restore the exact
                     # prefix before retrying so this process agrees with the still-queued disk row.
                     s.queue[:0] = batch
                     s.queue_ids[:0] = batch_ids
+                    s.steered = [e for e in s.steered if e not in handed]
                     raise
                 ack_persisted = True
+                s.behind = handed[opens:] if not killed_during_start else []
             if ack_mismatch:
                 self.log("registry queue ACK mismatch for %s; preserving durable queue" % s.sid)
             if bracket_ended:
@@ -3320,22 +3530,45 @@ class CodexBackend:
                 except Exception as e:
                     self.log("kill interrupt %s: %s" % (s.name, e))
             while True:
+                with s.lock:                       # with what was sent while the last one was handed over (send)
+                    if not s.behind:
+                        break
+                    e = s.behind[0]
+                try:
+                    self._steer(c, tid, turn_id, e)
+                except Exception as err:
+                    self.log("steer into %s: %s; it waits for the turn's end" % (s.name, err))
+                with s.lock:
+                    s.behind = s.behind[1:]
+            while True:
                 try:
                     n = c.next_turn_notification(turn_id)
                 except Exception:
                     stream_failed = True       # the transport is down: see the except below
+                    read = set()
                     raise
                 method = getattr(n, "method", "")
+                p = _dump(getattr(n, "payload", None))
                 wrote = False
                 with s.norm_lock:
-                    recs = norm.handle(method, _dump(getattr(n, "payload", None)))
+                    recs = norm.handle(method, p)
                     if recs:
                         self._append(s, recs)
                         wrote = True
+                landed = (p.get("item") or {}).get("clientId")
+                if landed:                         # a steered send's own record (_steer): read, so no longer kept
+                    gone = opening if landed in opening else {landed}
+                    with s.lock:
+                        left = [e for e in s.steered if e["id"] not in gone]
+                        if len(left) != len(s.steered):
+                            s.steered = left
+                            self._save_steered_locked(s)
                 if wrote:                          # notify OUTSIDE norm_lock (see _append)
                     self.poke()
                     self.push_session(s.sid)
                 if method == "turn/completed":
+                    if (p.get("turn") or {}).get("status") == "interrupted":
+                        read = set()
                     break
         except Exception as exc:
             # Whatever ended the loop, the app-server's turn is now UNTRACKED: unregister in finally
@@ -3376,6 +3609,7 @@ class CodexBackend:
                             self._append(s, recs)
                 except Exception:
                     self.log("abandoned turn settle %s: %s" % (s.name, traceback.format_exc()))
+                read = read | self._codex_read(tid, list(s.steered))   # its notifications stopped short: Codex's own record says
             raise
         finally:
             try:
@@ -3385,16 +3619,18 @@ class CodexBackend:
             end_save_err = None
             with s.lock:
                 s.turn_id = None
+                s.behind = []
                 s.state = "waiting"
                 s.since = time.time()
                 s.turn_ended = True        # _run_turn pokes and pushes once the turn lock is released (see there)
                 s.turn_mark = None
+                s.context = norm.context
                 if ack_persisted:
                     # the turn is over, its end written above: the row stops naming it (2026-09-22), one more
                     # registry write per turn. A failed clear leaves a stale mark, which the next load drops once
                     # the transcript shows the turn ended (_settle_restart_turn)
                     try:
-                        self._save_registry(s, fields=("turn",))
+                        self._requeue_steered_locked(s, read, fields=("turn", "context"))
                     except Exception:
                         end_save_err = traceback.format_exc()
             if end_save_err:

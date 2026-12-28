@@ -235,6 +235,46 @@ class TheSamePairIsAnnouncedOnce(_Base):
             clock += 10
             self.assertEqual(len(self._flap(WEB + ":g1", WEB, "needs_input", now=clock)), 1, op)
 
+    def test_the_next_prompt_after_an_answer_is_news(self):
+        """An answer to a picker or a permission prompt writes nothing in the journal; the next one on the same card was
+        announced nowhere, and the session waited until the user looked (2026-12-28)."""
+        card, saved = WEB + ":g1", list(km._built_feed)
+        self.addCleanup(lambda: km._built_feed.__setitem__(slice(None), saved))
+        def build(state):
+            f = _feed(_card(card, WEB, "needs_input" if state else "working", blocked=state and {"state": state}), sessions=[WEB])
+            km._built_feed[1] = f
+            return len(km._feed_notifications(f))
+        self.boot(_feed(_card(card, WEB, "working"), sessions=[WEB]))
+        self.assertEqual(build("picker"), 1, "the first question")
+        km._prompt_answered(WEB)
+        self.assertEqual(build("picker"), 0, "a build that still sees the answered question tells nothing")
+        self.assertEqual(self.disk()[card]["announced"], None)
+        self.assertEqual((build(None), build("picker")), (0, 1), "the second question, on the same card")
+        km._prompt_answered(WEB)
+        self.assertEqual((build(None), build("permission")), (0, 1), "and a permission prompt after it")
+        self.assertEqual((build(None), build("permission")), (0, 0), "with nothing of the user's in between: told once")
+
+    def test_the_prompt_behind_the_answered_one_is_news_though_the_card_never_moved(self):
+        """Two calls that ask at once: the second prompt stands the moment the first is answered, the card in its column all
+        along, and it was announced nowhere (2026-12-28). When each was raised (the row's `since`) tells them apart, for a
+        build that still saw the answered one too."""
+        card, saved, live = WEB + ":g1", (list(km._built_feed), km._live_map), {}
+        self.addCleanup(lambda: (km._built_feed.__setitem__(slice(None), saved[0]), setattr(km, "_live_map", saved[1])))
+        km._live_map = lambda: live
+        def feed(since):
+            live[WEB] = {"state": "permission", "since": since}
+            km._built_feed[1] = _feed(_card(card, WEB, "needs_input", blocked={"state": "permission"}), sessions=[WEB])
+            return km._built_feed[1]
+        tells = lambda since: len(km._feed_notifications(feed(since)))
+        self.boot(_feed(_card(card, WEB, "working"), sessions=[WEB]))
+        self.assertEqual((tells(100), tells(105)), (1, 0), "raised again with no answer between, as after a restart: told already")
+        km._prompt_answered(WEB)
+        self.assertEqual((tells(105), tells(110), tells(110)), (0, 1, 0), "the answered one never again, the next one once")
+        km._prompt_answered(WEB)
+        self.assertEqual((tells(110), self.disk()[card]["prompt"]), (0, 110))
+        self.assertEqual(len(self.boot(feed(110))[0]), 0, "the next kernel life knows the answered one too")
+        self.assertEqual((tells(120), tells(120)), (1, 0))
+
     def test_the_kernels_own_journal_rows_are_not_the_users(self):
         T = 1_700_000_000
         self.boot(_feed(_card(WEB + ":g1", WEB, "working"), sessions=[WEB], now=T))

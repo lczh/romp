@@ -133,6 +133,7 @@ CALLBACK_ALLOW = {
     ("CodexBackend", "log", "<lambda>"): "a stderr line",
     ("CodexBackend", "postal", "_codex_postal_call"): "loopback HTTP to the bus and a working-note file write; no session parse, "
                                                        "build or hydrate",
+    ("CodexBackend", "postal_restore", "_bus_restore_mail"): "a POST to the local postal bus, on a thread of its own",
     # handed by ATTRIBUTE assignment on the constructed backend (kernel.py, after the SDK constructor): the same rows
     ("SdkBackend", "login_ok", "<lambda>"): "reads the credential store's account state",
     ("SdkBackend", "postal_restore", "_bus_restore_mail"): "a POST to the local postal bus",

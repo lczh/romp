@@ -341,7 +341,10 @@ class MailAndItsReader(Lab):
         self.leaving("POST", "/restore", {"id": API, "mids": ids})
         self.assertTrue(until(lambda: "/restore: the client had gone" in self.logged()), self.logged())
         self.assertEqual((self.held("new"), self.held("cur")), ([], ids))
+        box = self.state / "postal/mail" / API
+        os.utime(box / "cur" / ids[0], (1, 1))
         self.assertEqual(self.ask("POST", "/restore", {"id": API, "mids": ids})[1]["restored"], ids)
+        self.assertGreater((box / "new" / ids[0]).stat().st_mtime, time.time() - 60, "an ended session's mail has its grace from the hand-back on")
 
     def test_mail_of_an_answer_that_was_not_read_to_its_end_is_unread_again(self):
         """Nobody uses a part of an answer. A client that dies leaves its system to say so: with a reset, when bytes were left."""
@@ -489,6 +492,13 @@ class MailAndItsReader(Lab):
             self.ask("POST", "/send", b'{"to": "api", "from": "web", "from_id": "%s", "body": "cut \\ud83d", "kind": "question"}' % WEB.encode())
         self.assertIn("can't encode character '\\ud83d'", self.logged())
         self.assertEqual((self.held("new"), len(self.rows("sent"))), ([], 1))
+
+    def test_a_kernel_that_does_not_answer_is_no_word_that_nobody_lives(self):
+        self.assertEqual([a["name"] for a in self.ask("GET", "/agents")[1]["agents"]], ["web", "api"])
+        self.kernel.shutdown(), self.kernel.server_close()
+        status, said, _ = self.ask("GET", "/agents")
+        self.assertEqual((status, list(said)), (503, ["error"]))
+        self.assertIn("can't tell which sessions are live right now: the liveness source (the romp kernel) didn't answer", said["error"])
 
     def test_the_sessions_branches_are_asked_for_a_few_at_a_time_and_come_in_order(self):
         git = self.dir / "gits"

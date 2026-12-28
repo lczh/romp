@@ -20,7 +20,7 @@ fm, km, jd, NOW, T0, REAL, until = crows.fm, crows.km, crows.jd, crows.NOW, crow
 
 ID, KIND = "<!-- romp-" + "msg-id: %s -->", "<!-- romp-" + "msg-kind: %s -->"        # apart: a whole one here would be read as mail
 BODIES = ("ok", "please look at the parser", "it's $HOME `now`", "two\nlines é", "asked " + KIND % "question", "said \"hi\"")
-PEERS = ("api", "web", "nobody", "host:far")
+PEERS = ("api", "web", "nobody", fm.SIDS[1], fm.SIDS[2][:13], "testhost:web", "host:far", "far:api")
 
 
 @unittest.skipUnless(REAL.exists(), "scripts/build-rust-ext.sh was not run")
@@ -36,6 +36,8 @@ class Finished(crows.ChatRows):
                          "t": r.choice((T0 + r.randrange(2000), T0 + r.random() * 2000, 0)), "park": r.random() < .3})
             if r.random() < .5:
                 rows[-1]["from_host"] = r.choice(("", "far"))
+            if rows[-1]["to_id"] == "peer:far":
+                rows[-1]["toName"] = r.choice(PEERS[-2:])
             for ev in ("exec", "relayed", "bounced", "recall"):
                 if r.random() < .2:
                     rows.append({"ev": ev, "id": "m%d" % i, "t": T0 + 9, "why": r.choice(("", "no such session"))})

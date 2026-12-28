@@ -948,7 +948,7 @@ class Replay:
             hide = bool((S["flags"] or {}).get("hideFromFeed"))
             ps = self.trees.get(sid) if not hide else None
             try:
-                who = km._session_working(ps["turns"]) if ps else False
+                who = km._session_working(ps["turns"], tm) if ps else False
             except Exception:
                 who = False
             inter = self.answer("_interrupting", "interrupting", 0, (sid,), {}) if not hide else False

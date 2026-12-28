@@ -3790,6 +3790,7 @@ BOOT_RESUME_CONCURRENCY = max(1, int(os.environ.get("ROMP_BOOT_RESUME_CONCURRENC
 # Backstop ONLY (never the mechanism): a CLI that wedges before init would otherwise hold its slot
 # forever and trap the whole sweep — after this long the sweep proceeds anyway, loudly.
 BOOT_RESUME_SLOT_S = float(os.environ.get("ROMP_BOOT_RESUME_SLOT_S", "180"))
+BOOT_MAIL_WAIT_S = 5.0    # a mail server that starts with the kernel answers by then (SdkBackend._return_mail_left_over)
 
 
 class _LaunchSlots:
@@ -4051,6 +4052,12 @@ def postal_mids(text) -> list[str]:
         if m not in out:
             out.append(m)
     return out
+
+
+def _mid_time(mid):
+    """When a letter was sent: its id begins with the seconds. -1 for what only has the marker's form, quoted in a body."""
+    head = mid.split(".")[0]
+    return int(head) if head.isdecimal() else -1
 
 
 # A CLI that cannot even START says so on the way out — and the ONE cause that reliably does this is the
@@ -7518,7 +7525,7 @@ class SdkSession:
         self._wake: asyncio.Event | None = None
         self._reconnect = False                 # the current break is a reconnect (not a shutdown)
         self._reconnect_when_idle = False        # a rewind asked for the relaunch mid-turn → apply at turn end
-        self._relaunch_term = False              # the armed reconnect is a Restart's or an Apply now's: end the CLI with SIGTERM
+        self._relaunch_term = False              # the teardown is a Restart's or an Apply now's (or an End's, _stop_for_end): end the CLI with SIGTERM
         self._relaunch_termed = None             # …and the CLI that was sent it, for the loop top's proof that it is gone
         self._cut_spend_mark = None              # …and where its transcript ended before the signal (_record_cut_spend)
         self._switch_wanted = ""    # a standing ask for a relaunch ("always fast", "retry upgrade", or a pick: "effort", "billing",
@@ -7565,6 +7572,7 @@ class SdkSession:
         # side effects (turn-completed, waiting, refreshes, the rename ping) off a turn that never was.
         self._move_settle_expected = False
         self.ended = False
+        self.killed = False    # …by the user (SdkBackend.kill): its queued peer mail goes back to the bus (_return_ended_mail)
         # input + ask bridging
         # Queued user turns are held in a VISIBLE list (not flushed into the SDK) until the
         # in-flight turn ends, so the kernel can render them as the chat's "queued" indicator
@@ -8175,18 +8183,34 @@ class SdkSession:
 
     def shutdown(self):
         self.ended = True
+        if self.loop and self.client and not self.detached:
+            # stop an in-flight turn promptly, and before the wake, whose teardown reads what this decides. NOT for a detached
+            # session (T315): the interrupt is a control request the SDK writes to the transport, and under a host that
+            # reaches the CLI's stdin before the detach and aborts the very turn the host exists to keep (the commit 2-3
+            # review's first finding)
+            self.loop.call_soon_threadsafe(self._stop_for_end)
         if self.loop:
             self.loop.call_soon_threadsafe(self._wake_set)   # break the receive loop even if idle (no msg coming)
             t = self._host
             if t is not None and getattr(t, "hello", None) is None and hasattr(t, "abort_connect"):
                 # an attach still waiting for its host's hello: ending the session ends that wait (the review of #233)
                 self.loop.call_soon_threadsafe(t.abort_connect, "the session was ended")
-        if self.loop and self.client and not self.detached:
-            # stop an in-flight turn promptly. NOT for a detached session (T315): the interrupt is a control
-            # request the SDK writes to the transport, and under a host that reaches the CLI's stdin before the
-            # detach and aborts the very turn the host exists to keep (the commit 2-3 review's first finding)
-            self.loop.call_soon_threadsafe(
-                lambda: asyncio.ensure_future(self._do_interrupt()))
+
+    def _stop_for_end(self):
+        """Stop the turn of a session that ends, on the loop: with the interrupt, or, when the USER ends it (SdkBackend.kill) while
+        its CLI holds a peer's letter it has not taken, with a Restart's SIGTERM (_term_for_relaunch, at the teardown). An
+        interrupted CLI opens a turn with the text it holds within about ten milliseconds, as a kernel child and under a host
+        (CLI 2.1.354, 2026-12-28), so the letter went into a turn of a session that was over, and its sender was told it was
+        read. A CLI ended by SIGTERM drops what it holds. The letter goes into the registry's queue now, not once the CLI is
+        gone: there a revive finds it, and the next kernel when this one stops meanwhile (_return_mail_left_over)."""
+        u = self._untaken
+        if self.killed and u and postal_mids(u["item"]):
+            self.backend._log("end (%s): the CLI holds a peer's letter it has not taken, so it is ended with SIGTERM, as for a "
+                              "relaunch, not interrupted" % self.name)
+            self._relaunch_term, self._untaken = True, None
+            self.backend._keep_held_letter(self.sid, u["item"])
+        else:
+            asyncio.ensure_future(self._do_interrupt())
 
     def _wake_set(self):
         if self._wake is not None:
@@ -8561,6 +8585,11 @@ class SdkSession:
                               % (self.sid[:8], "detached" if self.detached else "a live host lease, or one that cannot be read"))
             return
         item = u.get("item", u["text"])
+        if self.killed and postal_mids(item):
+            # peer mail of a session the user ended goes back to the bus with the queue's own (_return_ended_mail, 2026-12-28);
+            # here only when no CLI was connected at the End (_stop_for_end)
+            self.backend._keep_held_letter(self.sid, item)
+            return
         try:
             seen = self.backend._text_landed(self.sid, u["text"], u.get("t"), u.get("off"), u.get("fsid"),
                                              cursor=u)
@@ -8690,7 +8719,7 @@ class SdkSession:
             self.backend._mark_dropped_echoes(self.sid, self.pending_meta() or self.pending(), refeed=cli_gone)
         self.backend._poke()
 
-    def _return_stranded_mail(self, stranded) -> None:
+    def _return_stranded_mail(self, stranded, rehead=True) -> list:
         """Hand every POSTAL banner in `stranded` (fed to the abandoned client, never resulted) back to the bus by
         message id, so the mail re-delivers under its ORIGINAL identity instead of vanishing (2026-09-12).
 
@@ -8713,13 +8742,12 @@ class SdkSession:
         rule it out: a banner _text_landed FINDS in the transcript (the CLI wrote its user record before the
         teardown) is left where it is, since the resumed conversation carries it and a put-back would deliver the
         same mail twice; a False or None answer proceeds, a miss being no proof of loss. Never raises; one log line
-        per banner names its ids and their fate."""
+        per banner names its ids and their fate. Returns the banners the bus did not take, which `rehead=False` leaves to the
+        caller (_return_ended_mail: they are in the registry's queue still)."""
         mail = [(t, postal_mids(t)) for t in stranded if isinstance(t, str)]
         mail = [(t, mids) for t, mids in mail if mids]
-        if not mail:
-            return
         hook = getattr(self.backend, "postal_restore", None)
-        rehead = []
+        kept = []
         for text, mids in mail:
             # Landed before the teardown? A stream error or timeout can tear the client down AFTER the CLI wrote
             # the banner's user record; the resumed conversation then carries it, and a put-back would deliver the
@@ -8744,7 +8772,7 @@ class SdkSession:
                 except Exception as e:
                     why = "the bus could not be asked (%r)" % (e,)
             if back is None:
-                rehead.append(text)
+                kept.append(text)
                 self.backend._log("stranded mail (%s): a banner fed to the abandoned client never resulted, and %s; "
                                   "re-heading it (%s) so the new client is fed it"
                                   % (self.name, why, ", ".join(mids)), problem=True)
@@ -8755,7 +8783,7 @@ class SdkSession:
                 # only; the orphan sweep skips live boxes and touches new/ only), so this bus never held them:
                 # a session whose maildir sits on another host's bus (the wake-router forwarded the banner
                 # here). The banner text is the last copy of the mail; re-head it, the no-answer path.
-                rehead.append(text)
+                kept.append(text)
                 self.backend._log("stranded mail (%s): a banner fed to the abandoned client never resulted, and the "
                                   "bus holds none of its ids (%s); re-heading it so the new client is fed it"
                                   % (self.name, ", ".join(mids)), problem=True)
@@ -8769,10 +8797,11 @@ class SdkSession:
                                   "pending, the bus's retry puts them back once it reads): %s" % ", ".join(held_here)) if held_here else "",
                                  ("; no longer in the bus's box, not re-fed: %s" % ", ".join(gone)) if gone else ""),
                               problem=bool(held_here))
-        if rehead:
+        if kept and rehead:
             with self._lock:
-                self._q_prepend(rehead, self._unfeed_locked(rehead))   # back at the head under their own ids
+                self._q_prepend(kept, self._unfeed_locked(kept))   # back at the head under their own ids
             self._persist_queue()
+        return kept
 
     # ---- async internals (run inside the quarantined loop) ----
 
@@ -11805,9 +11834,9 @@ class SdkSession:
                                 waker = asyncio.ensure_future(self._wake.wait())
                                 continue
                             break
-                        if waker.done() and self._reconnect and self._relaunch_term and not self.ended:
-                            # a Restart's or an Apply now's relaunch: SIGTERM, before the teardown's EOF, never the
-                            # interrupt (relaunch_now says why)
+                        if waker.done() and self._relaunch_term and (self.killed or self._reconnect and not self.ended):
+                            # a Restart's or an Apply now's relaunch, or an End while the CLI holds a letter (_stop_for_end):
+                            # SIGTERM, before the teardown's EOF, never the interrupt (relaunch_now says why)
                             await self._term_for_relaunch(client)
                     finally:
                         for tk in (feeder, recv, waker):
@@ -16031,7 +16060,8 @@ class SdkBackend:
         #                                    first) (kernel._bus_restore_mail → the bus's POST /restore);
         #                                    raises when the bus could not be asked. Consulted ONLY by a resumable
         #                                    reconnect that stranded a fed postal banner (_return_stranded_mail,
-        #                                    2026-09-12); None (a stand-in, an older kernel) → the banner is re-headed
+        #                                    2026-09-12) and by the user's end of a session with mail still queued
+        #                                    (_return_ended_mail); None (a stand-in, an older kernel) → the banner is re-headed
         self._notify = notify              # notify(app, msg) -> push to clients (kernel._send_to_app)
         self._poke_cb = poke               # wake the kernel's producer/judges (optional)
         self._owns_memo: dict = {}         # sid -> ((reg mtime_ns, size), owns?) — see owns()
@@ -17905,6 +17935,9 @@ class SdkBackend:
         # the sessions a lease could not settle are decided again when it can, watched from here on: after the boot's own
         # starts, so a settled lease's start never jumps the stagger
         self._lease_watch_start()
+        ended = [r["sid"] for r in regs if r.get("sid") and not r.get("alive") and any(map(postal_mids, r.get("queue") or []))]
+        if ended:                                 # on a thread of its own: it waits, and the mail server may be slow to answer
+            threading.Thread(target=self._return_mail_left_over, args=(ended,), name="boot-mail", daemon=True).start()
         # Dead-owner test roots (see sweep_dead_test_roots) — LAST, and off this thread: the reap and
         # the resumes above close the two-writers window and re-deliver cut sessions' queues, and a
         # dead pile of roots is minutes of rmtree that must never sit in front of them. Budgeted per
@@ -21680,6 +21713,8 @@ class SdkBackend:
                     reg.pop("hostAttachFailed", None)   # a stand-down ends with the session (T315)
                     write_reg(self.state_dir, sid, reg)
             s = self.sessions.pop(sid, None)
+            if s:
+                s.killed = True                    # under the lock: a thread ending by itself has left `sessions` or sees it
         if s:
             _note_ended(s)                         # #1735: register the ended session; the controller measures cyclicity at the idle tick
             if s._host is not None:                # a kill is not graceful today: the host's `end` gets the short bound (T315)
@@ -21698,8 +21733,55 @@ class SdkBackend:
             # kill bound through its socket, the road the drain and a shutdown take, on a thread of its own; the
             # host ends the CLI, removes its lease and leaves (the commit-14 review's second item)
             self._end_host_or_cli(sid)
+            own = self.__dict__.get("_ending_threads", {}).get(sid)
+            if own is None or not own.is_alive():      # else a second End: the first one's thread hands the mail back
+                # mail may wait in the registry for a CLI that never came up (a usage limit, a crash); on a thread of its own,
+                # since the bus may be slow to answer
+                threading.Thread(target=self._return_ended_mail, args=(sid,), name="end-mail:" + sid[:8], daemon=True).start()
         self._poke()
         return True
+
+    def _return_ended_mail(self, sid: str, since: float = 0) -> None:
+        """The peer mail still queued for a session the user ENDED (what was sent after `since`) goes back to its mailbox by id
+        (_return_stranded_mail): nobody is left to read it, so the bus tells the sender a quarter of an hour later, and a revive
+        before that finds the mail in the box. Until 2026-12-28 it stayed in the ended session's queue: its receipt said read,
+        nobody had read it, and its sender never heard. Run when the session's thread has ended (_on_session_gone), so the
+        registry holds the queue as it stands. What the user typed stays there for a revive.
+
+        One letter at a time, and each leaves the queue only once the bus has it, so that neither a kernel that dies nor a bus
+        that does not answer loses one. A session revived meanwhile has read the queue, mail and all, or is about to: nothing more
+        is taken from it, and the letter the bus was being asked about leaves the queue it runs on (unqueue). Had its CLI been fed
+        that one already, it comes twice."""
+        reg = read_reg(self.state_dir, sid) or {}
+        mail = [t for t in reg.get("queue") or [] if any(_mid_time(m) >= since for m in postal_mids(t))]
+        if reg.get("alive") or not mail:
+            return
+        self._log("session ended (%s): handing its %d queued peer message(s) back to the bus" % (reg.get("name") or sid[:8], len(mail)))
+        s = SdkSession(self, dict(reg, sid=sid))       # never started: _return_stranded_mail is a session's
+        for text in mail:
+            if (read_reg(self.state_dir, sid) or {}).get("alive"):
+                return
+            if not s._return_stranded_mail([text], rehead=False):
+                self.unqueue(sid, 0, text)
+
+    def _keep_held_letter(self, sid: str, letter: str) -> None:
+        """The letter an ended session's CLI held untaken goes back to the head of its queue in the registry, from where the
+        hand-back takes it with the rest (_return_ended_mail), or to the session itself where it was revived meanwhile."""
+        with self._reg_lock:
+            reg = read_reg(self.state_dir, sid)
+            if reg and not reg.get("alive"):
+                reg["queue"] = [letter] + (reg.get("queue") or [])   # queueMeta is aligned by text (queue_meta_from_reg)
+                write_reg(self.state_dir, sid, reg)
+                return
+        self.deliver(sid, letter)                      # its queue was read without this one
+
+    def _return_mail_left_over(self, sids) -> None:
+        """What a kernel that stopped right after an End left in the queues of ended sessions goes back at the next start, a few
+        seconds in, when the mail server that starts with it answers. Only letters of the last day: each wakes its sender with a
+        note, an older one is of no use to anyone, and queues from before 2026-12-28 hold every letter an End ever caught."""
+        time.sleep(BOOT_MAIL_WAIT_S)
+        for sid in sids:
+            self._return_ended_mail(sid, since=time.time() - 86400)
 
     def _is_own_kernel(self, ident) -> bool:
         """Does a `busy` answer's kernel identity name THIS kernel process (its pid and start time)?"""
@@ -25196,6 +25278,8 @@ class SdkBackend:
             # unattached, an idle CLI is ended by the host once its grace runs out (session_host UNATTACHED_GRACE_DEFAULT_S),
             # its tasks with it, and nobody sees it: the mirror keeps naming tasks that are gone (2026-10-18)
             self._reattach_live_host(sess)
+        if sess.killed:
+            self._return_ended_mail(sess.sid)
         self._poke()
 
     def _reattach_live_host(self, sess: SdkSession) -> None:
