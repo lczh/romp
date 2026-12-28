@@ -3691,9 +3691,13 @@ The snapshot's fields, all plain numbers (`ms` is milliseconds of wall time):
   and skips the push and the sessions listing when it is the print of the
   last push, which sent nothing; `stood` counts those cycles and `pushes`
   the ones made. When only some sessions moved, the other tabs keep the
-  signature of their last full check (`tabStood`). Everything is checked in
-  full at least every three seconds, on every event's cycle, and for two
-  seconds after a page's word. `late` counts the pushes where that check
+  signature of their last full check (`tabStood`). What a cached chat depends
+  on outside its session (the output files of its tasks, the files its
+  messages name, its letters) is asked of the file system for a tab a page
+  shows at every push; for the others the last answer stands two seconds, on
+  an event's cycle too (`depsStood`). Everything else is checked in full on
+  every event's cycle and for two seconds after a page's word, and all of it
+  at least every three seconds. `late` counts the pushes where that check
   sent something under a print that had not moved (a pane's unchanged frame,
   sent again once a minute, counts too), `lateBy` the frames sent then by
   name, and `tabLate` the

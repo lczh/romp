@@ -1785,5 +1785,93 @@ class WhatNeverReadABackgroundBuild(_Base):
         self.assertEqual(self.built, [], "a feed pane alone needs no chat build either")
 
 
+
+class ABackgroundTabsAnswers(_Base):
+    """What a cached chat depends on outside its session (task files, files named in it, letters) is asked of the file system for the tab a
+    page shows at every push, for the others every CHAT_DEPS_REST_S under STATE/quiet-pace (2026-12-27)."""
+
+    def setUp(self):
+        super().setUp()
+        (km.jd.STATE / "quiet-pace").write_text("on\n"); self.addCleanup(km._QUIET.update, key=(), pace=0.0); km._QUIET["key"] = ()
+        self.clock, self.val, self.asked = 1000.0, 0, []
+        real = km._chat_build_deps
+
+        def deps(sid, payload):
+            d = real(sid, payload)
+            d["at_build"] = ((("out", self.val),),) + tuple(d["at_build"][1:])
+            return dict(d, whose=sid)
+
+        def now_(d):
+            self.asked.append(d["whose"])
+            return (("out", self.val),)
+        for name, value in (("_chat_build_deps", deps), ("_chat_taskout_now", now_)):
+            p = mock.patch.object(km, name, value); p.start(); self.addCleanup(p.stop)
+        p = mock.patch.object(km.time, "monotonic", lambda: self.clock); p.start(); self.addCleanup(p.stop)
+        self.page = {"app": "chat", "alive": True, "sent": {}, "send": lambda s: None, "ready": True, "proto": 2, "active": S1}
+
+    def push(self, after=0.0, **kw):
+        self.clock += after; del self.built[:], self.asked[:]
+        km._push([self.page], **kw)
+        return sorted(self.built), sorted(set(self.asked))
+
+    def test_the_tab_shown_is_asked_about_at_every_push_and_the_others_after_a_rest(self):
+        self.push(); self.push(0.1)
+        both = sorted((S2, S3))
+        self.assertEqual(self.push(0.5), ([], [S1]))
+        self.val += 1
+        self.assertEqual(self.push(0.5), ([S1], [S1]), "what moved shows at once where it is seen")
+        self.assertEqual(self.push(0.5)[0], [])
+        got = self.push(km.CHAT_DEPS_REST_S)
+        self.assertEqual((got[0], [x for x in got[1] if x != S1]), (both, both), "and for the others once their rest is over")
+
+    def test_a_tab_is_asked_about_as_it_comes_into_view(self):
+        self.push(); self.push(0.1); self.val += 1
+        self.page["active"] = S2
+        self.assertIn(S2, self.push(0.1)[0])
+        self.assertNotIn(S3, self.push(0.1)[0])
+
+    def test_a_tab_shown_never_stands_and_the_floors_push_asks_about_all(self):
+        self.push(); self.push(0.1); self.val += 1
+        with mock.patch.object(km, "_tab_stands", wraps=km._tab_stands) as stands:
+            km._live_scope.board_print = {"": (), S1: (1,), S2: (1,), S3: (1,)}; self.addCleanup(setattr, km._live_scope, "board_print", None)
+            for sid in TAB_ORDER:
+                km._TAB_CHECKED[sid] = (self.clock, (1,), ()); self.addCleanup(km._TAB_CHECKED.pop, sid, None)
+            self.assertEqual(self.push(0.1), ([S1], [S1]))
+            self.assertEqual({c.args for c in stands.call_args_list}, {(S1, True), (S2, False), (S3, False)})
+            km._live_scope.board_floor = True; self.addCleanup(setattr, km._live_scope, "board_floor", False)
+            self.assertEqual(self.push(0.1)[0], sorted((S2, S3)))
+
+    def test_an_answer_counts_from_the_pushs_beginning(self):
+        """A file two tabs recorded is read once a push: a slow build before a tab's turn makes the answer that old."""
+        self.push(); self.push(km.CHAT_DEPS_REST_S)
+        began, real = self.clock + 0.1, km._chat_build_sig
+
+        def slow(sess, *a, **k):
+            self.clock += 1.0
+            return real(sess, *a, **k)
+        self.clock += km.CHAT_DEPS_REST_S
+        with mock.patch.object(km, "_chat_build_sig", slow):
+            self.push(0.1)
+        self.assertEqual({km._built_chat[sid][3]["rest"][0] for sid in (S2, S3)}, {began + km.CHAT_DEPS_REST_S})
+        self.assertIsNone(km._live_scope.push_began)
+
+    def test_a_page_that_connects_and_no_pace_ask_about_all(self):
+        self.push(); self.push(0.1); self.val += 1
+        self.assertEqual(self.push(0.1, connect=True)[0], sorted(TAB_ORDER))
+        self.assertEqual((self.push(0.1), self.push(0.1)[1]), (([], sorted(TAB_ORDER)), [S1]))      # each has an answer that stands
+        (km.jd.STATE / "quiet-pace").write_text("off\n"); self.val += 1
+        self.assertEqual(self.push(0.1)[0], sorted(TAB_ORDER))
+
+    def test_nothing_is_left_on_for_the_next_who_asks(self):
+        self.push(); self.push(0.1)
+        self.assertFalse(getattr(km._live_scope, "deps_rest", False))
+        n = len(self.asked); d = km._built_chat[S3][3]
+        km._chat_sig_deps(S3, d)
+        self.assertEqual(len(self.asked), n + 1)
+        with mock.patch.object(km, "_chat_build_sig", side_effect=ValueError):
+            self.push(0.1)
+        self.assertFalse(km._live_scope.deps_rest)
+
+
 if __name__ == "__main__":
     unittest.main()

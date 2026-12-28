@@ -1510,7 +1510,7 @@ class _PerfStats:
         memos["ghostDropped"] = dict(_GHOST_DROPPED, restamped=dict(_GHOST_DROPPED["restamped"]))   # the spawned-at ghost
         #   floor's drops: bgTasks and agents (cumulative, once per build), and what a RE-STAMP dropped (2026-09-14)
         memos["quietPace"] = {"paceS": _quiet_pace(), "rests": _QUIET["rests"], "paced": _QUIET["paced"], "streak": _QUIET["streak"],
-                              "stood": _BOARD["stood"], "pushes": _BOARD["full"], "tabStood": _BOARD["tabStood"], "late": _BOARD["late"], "lateBy": dict(_BOARD["lateBy"]),
+                              "stood": _BOARD["stood"], "pushes": _BOARD["full"], "tabStood": _BOARD["tabStood"], "depsStood": _BOARD["depsStood"], "late": _BOARD["late"], "lateBy": dict(_BOARD["lateBy"]),
                               "tabLate": dict(_BOARD["tabLate"])}   # STATE/quiet-pace
         memos["rustShadow"] = _rust_shadow().report()
         memos["convergeDeclined"] = _CONVERGE_DECLINED[0]   # converges that asked no restart because this kernel was leaving
@@ -43561,6 +43561,7 @@ def _chat_push_scopes_open():
         _live_scope.subagent_trees = {}                   # one sample per subagents root across this push's chat loop and its
         owned.append("subagent_trees")                    #  viewer frames' agent-file re-walks (_push_subagents runs before the close), 2026-09-18
     _live_scope.chat_push_owned = owned                   # recorded before the read below can raise (2026-09-18): the close must
+    _live_scope.push_began = time.monotonic()
     _live_scope.chat_shared = _chat_sig_shared()          #  find every slot this open set, on the except path too
 
 
@@ -43570,7 +43571,7 @@ def _chat_push_scopes_close():
     left them set) and in _pusher_cycle's finally."""
     for k in getattr(_live_scope, "chat_push_owned", None) or ():
         setattr(_live_scope, k, None)
-    _live_scope.chat_push_owned = None
+    _live_scope.chat_push_owned = _live_scope.push_began = None
     _chat_inflight_release_all()                      # ...and the chat tab claims a raise left on this thread (single-flight)
 
 
@@ -44318,6 +44319,14 @@ def _chat_pl_precheck(sid, pending, prev=None):
     return (cwd, k, per_msg, idents)
 
 
+# Between two looks at what a background tab's cached build depends on outside its session (2026-12-27). With nothing changed a push asked
+# the file system 2,855 things for eleven tabs, two pushes a second while any session works: every task's output file ever shown in a chat,
+# and every directory a file named in one could appear in. The tab a page shows is asked about at every push, and one is as it comes into
+# view; the others' answers stand this long under STATE/quiet-pace, within the three seconds that promises (BOARD_STAND_S). A build asks
+# for itself, and the push after it asks once more.
+CHAT_DEPS_REST_S = 2.0
+
+
 def _chat_sig_deps(sid, deps):
     """The three dependency components evaluated NOW over a cached build's record (_chat_build_deps):
     each recorded file re-stat'd (taskout); each pending path token re-resolved with its pins (the retry
@@ -44328,9 +44337,16 @@ def _chat_sig_deps(sid, deps):
     postal revision (postal). No record (a cold tab) → the empty components, which a first build's record
     then replaces. The pre-check is taken BEFORE the re-resolve and stored on the record only when every
     answer held (stat-then-read): a file landing between the two is seen by the resolve, one landing
-    after moves the next pre-check."""
+    after moves the next pre-check. While _live_scope.deps_rest is set (the push's, for a tab no page shows) the last answer
+    stands for CHAT_DEPS_REST_S."""
     if not deps:
         return ((), (), None)
+    rest = deps.get("rest")
+    if rest is not None and getattr(_live_scope, "deps_rest", False) and time.monotonic() - rest[0] < CHAT_DEPS_REST_S and _quiet_pace():
+        _BOARD["depsStood"] += 1
+        _live_scope.deps_at = rest[0]                    # the tab was checked in full then, not now (_tab_checked)
+        return rest[1]
+    asked = getattr(_live_scope, "push_began", None) or time.monotonic()     # a path another tab asked about too is read once a push
     touts = _chat_taskout_now(deps)                      # a stat per path no sample, certificate or earlier tab covers
     pl = ()
     if deps["pl_pending"]:
@@ -44363,7 +44379,9 @@ def _chat_sig_deps(sid, deps):
         # cycle, where the log-identity key stat'd it once and _postal_index again
         idx = _postal_index()
         postal = (_chat_postal_rev(sid, idx), _postal_card_deps(deps["postal_cards"], idx, _msg_summaries_scoped))
-    return (touts, tuple(pl), postal)
+    out = (touts, tuple(pl), postal)
+    deps["rest"] = (asked, out)
+    return out
 
 
 # The liveness-row fields the chat build never reads (2026-09-18). snapT and interrupting as before (the row comment in
@@ -73716,11 +73734,17 @@ def _push(targets, connect=False, live_map=None, only=None):
                     continue
                 try:
                     _held = _built_chat.get(s["sid"])
-                    if _held is not None and _tab_stands(s["sid"], connect):
+                    _seen_now = connect or is_active or s["sid"] in _all_watched      # its tab is on a page: asked about in full, always
+                    if _held is not None and _tab_stands(s["sid"], _seen_now):
                         sig = _held[0]                   # THE STANDING BOARD: nothing of this tab moved since its last full check
                         _BOARD["tabStood"] += 1
                     else:
-                        sig = _chat_build_sig(s, _tm, now, live_map=live_map)
+                        _live_scope.deps_rest = not (_seen_now or getattr(_live_scope, "board_floor", False))
+                        _live_scope.deps_at = None
+                        try:
+                            sig = _chat_build_sig(s, _tm, now, live_map=live_map)
+                        finally:
+                            _live_scope.deps_rest = False
                         _tab_checked(s["sid"], _held is not None and _held[0] == sig, _held[0] if _held is not None else None, sig)
                     _chat_sig_ok(s["sid"])               # a signature that was taken ends its fault episode
                 except Exception as e:
@@ -82157,12 +82181,14 @@ def _job_stage(name, thunk):
 # them. While STATE/quiet-pace is on, a backstop cycle takes the board's PRINT first (_board_print: what moves when a session does
 # anything, from memory and a stat or two each), and when it is the print of the last push, which sent and wrote nothing, the push
 # and the listing are not made again. When only some sessions moved, the others' tabs keep the signature their last full check gave
-# (_tab_stands). An event's cycle always checks everything, and no answer stands longer than BOARD_STAND_S, so what can show later,
-# by at most that, is what neither an event nor the print announces (a git branch, a CLAUDE.md, a task file of a silent agent).
+# (_tab_stands), but for a tab a page shows, which every push checks in full. An event's cycle checks everything too, but what a tab no
+# page shows depends on outside its session (CHAT_DEPS_REST_S). No answer stands longer than BOARD_STAND_S, one that leans on another
+# counting from that one: so what can show later, by at most that, is what neither an event nor the print announces (a git branch, a
+# CLAUDE.md, a task file of a silent agent), and of a tab in the background a letter's state.
 BOARD_STAND_S = 3.0
 BOARD_TOUCH_S = 2.0                                # after a page's word every cycle checks everything for this long
 _BOARD = {"print": None, "at": 0.0, "standing": False, "stood": 0, "full": 0,   # the last push that changed nothing: its print and when it was made
-          "tabStood": 0, "late": 0, "lateBy": {}, "tabLate": {}}   # …and what the floor found under a print that had not moved: pushes that
+          "tabStood": 0, "depsStood": 0, "late": 0, "lateBy": {}, "tabLate": {}}   # …and what the floor found under a print that had not moved: pushes that
 #                                                              sent something, and tabs by the signature component the print missed
 _TAB_CHECKED = {}                                  # sid -> (when its signature was last taken in full, its part of the print, the shared part)
 _BOARD_DIRS = ("names", "sdk", "goals", "goals-archive", "archive", "overrides", "gone", "working", "notices", "captions", "narration",
@@ -82213,15 +82239,22 @@ def _board_stands(pr):
     return pr is not None and pr == _BOARD["print"] and time.monotonic() - _BOARD["at"] < BOARD_STAND_S
 
 
-def _tab_stands(sid, connect):
+def _tab_stands(sid, shown):
     """Whether the tab's cached signature may be read without taking it again: checked in full a moment ago, under the same shared
-    part and the same part of its own."""
+    part and the same part of its own. Never of a tab that is shown, nor in the push the floor makes (BOARD_STAND_S)."""
     pr = getattr(_live_scope, "board_print", None)
-    if pr is None or connect:
+    if pr is None or shown or getattr(_live_scope, "board_floor", False):
         return False
     seen = _TAB_CHECKED.get(sid)
-    return seen is not None and time.monotonic() - seen[0] < BOARD_STAND_S and seen[1] == pr.get(sid) and seen[1] is not None \
-        and seen[2] == pr[""]
+    if seen is None or time.monotonic() - seen[0] >= BOARD_STAND_S or seen[1] != pr.get(sid) or seen[1] is None or seen[2] != pr[""]:
+        return False
+    _leaned_on(seen[0])
+    return True
+
+
+def _leaned_on(at):
+    """An answer given at `at` was used in this push: the board that stands on the push counts from the oldest of them."""
+    _live_scope.deps_oldest = min(at, getattr(_live_scope, "deps_oldest", None) or at)
 
 
 def _tab_checked(sid, held, old=None, new=None):
@@ -82232,8 +82265,11 @@ def _tab_checked(sid, held, old=None, new=None):
     if not held and pr is not None and seen is not None and seen[1] == pr.get(sid) and seen[2] == pr[""]:
         for lab in _chat_sig_miss(old, new):
             _BOARD["tabLate"][lab] = _BOARD["tabLate"].get(lab, 0) + 1
+    at = getattr(_live_scope, "deps_at", None)
+    if at is not None:                                     # part of it stood (_chat_sig_deps): checked in full when that was
+        _leaned_on(at)
     if pr is not None and held:
-        _TAB_CHECKED[sid] = (time.monotonic(), pr.get(sid), pr[""])
+        _TAB_CHECKED[sid] = (at or time.monotonic(), pr.get(sid), pr[""])
     else:
         _TAB_CHECKED.pop(sid, None)
 
@@ -82280,13 +82316,14 @@ def _pusher_cycle_jobs(now, live_map, any_client):
         _BOARD["print"] = None
         _slots = _PERF_STATS.sent_by_slot() if _floor else {}
         _m_push = (_PERF_STATS.marks(), jd._GOAL_IO["saves"], jd._GOAL_IO["writes"])
-        _live_scope.board_print = _print
+        _live_scope.board_print, _live_scope.deps_oldest, _live_scope.board_floor = _print, None, _floor
         try:
             _push_all(live_map=live_map)
             if _PACE_DUE[0]:
                 pass                      # a view is held back by its pace: there is something to send, only not yet
             elif (_PERF_STATS.marks(), jd._GOAL_IO["saves"], jd._GOAL_IO["writes"]) == _m_push:
-                _BOARD["print"], _BOARD["at"] = _print, _t_push   # it sent and wrote nothing: this print's push is an empty one
+                # it sent and wrote nothing: this print's push is an empty one, as old as the oldest answer it leaned on
+                _BOARD["print"], _BOARD["at"] = _print, min(_t_push, getattr(_live_scope, "deps_oldest", None) or _t_push)
             elif _floor:
                 _BOARD["late"] += 1       # the floor found what the print had not seen move, or a pane's minutely repost was due
                 for _k, _n in _PERF_STATS.sent_by_slot().items():
@@ -82297,7 +82334,7 @@ def _pusher_cycle_jobs(now, live_map, any_client):
             #                               pusher thread for the process's life (see _push's wire section)
             sys.stderr.write("push: %s\n" % traceback.format_exc())
         finally:
-            _live_scope.board_print = None
+            _live_scope.board_print, _live_scope.board_floor = None, False
             _t_push = time.monotonic() - _t_push
             _PERF_STATS.stage("push", _t_push)
         try:
