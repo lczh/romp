@@ -980,6 +980,55 @@ class PostalTools(unittest.TestCase):
         self.assertFalse(out["success"])
         self.assertEqual(seen, [])
 
+    def _record(self, home, tid, parent, day=0):
+        """Codex's own record of a thread, in the folder of the day it was made."""
+        made = int(tid.replace("-", "")[:12], 16) / 1000 + day * 86400
+        d = Path(home) / "sessions" / time.strftime("%Y/%m/%d", time.localtime(made)); d.mkdir(parents=True, exist_ok=True)
+        payload = {"id": tid, **({"parent_thread_id": parent, "source": {"subagent": {"other": "x"}}} if parent else {"source": "vscode"})}
+        (d / ("rollout-2026-12-11T00-00-00-%s.jsonl" % tid)).write_text(json.dumps({"type": "session_meta", "payload": payload}) + "\n{not json\n")
+
+    def test_a_helper_looks_as_the_session_that_started_it_and_is_refused_the_rest_for_good(self):
+        """A Codex agent's helper carries the session's tools under a thread of its own (2026-12-28): a hundred calls of theirs were told to
+        try again in a moment, and did."""
+        seen = []
+        logs = []
+        be, fake, _ = build(); be.log = logs.append
+        be.codex_home = tempfile.mkdtemp()
+        be.postal = lambda *a: seen.append(a) or (True, "ok")
+        sid = be.spawn("web", "/TESTDIR"); be.spawn("api", "/TESTDIR")
+        a, b, c = ("01a26885-%04x-7ff1-928d-19e12fca19c2" % n for n in (1, 2, 3))
+        self._record(be.codex_home, a, "T-1"); self._record(be.codex_home, b, a, day=1); self._record(be.codex_home, c, None)
+        for tid in (a, b):                                 # and a helper's helper
+            del seen[:]
+            for tool in ("list_agents", "check_sent"):
+                self.assertTrue(be._handle_approval("item/tool/call", self._call(tid, tool, {}))["success"], tool)
+            self.assertEqual([x[:3] for x in seen], [("list_agents", sid, "web"), ("check_sent", sid, "web")])
+            for tool in ("check_inbox", "set_working", "send_message", "recall_message"):
+                for _ in range(2):
+                    out = be._handle_approval("item/tool/call", self._call(tid, tool, {"to": "api", "body": "x"}))
+                    self.assertFalse(out["success"])
+                    self.assertIn("do not call it again", out["contentItems"][0]["text"])
+            self.assertEqual(len(seen), 2, "none of it reached the bus")
+        self.assertEqual(sum("from a helper of web" in x for x in logs), 8, "each said once")
+        # a thread nobody started, one without a record, an id of another shape: as before, it may be matched in a moment
+        for tid in (c, "01a26885-0009-7ff1-928d-19e12fca19c2", "T-9", "../../x", "", None, 7):
+            out = be._handle_approval("item/tool/call", self._call(tid, "list_agents", {}))
+            self.assertFalse(out["success"]); self.assertIn("in a moment", out["contentItems"][0]["text"], tid)
+        # the session ended: its helper speaks for nobody
+        self.assertTrue(be.kill(sid))
+        out = be._handle_approval("item/tool/call", self._call(a, "list_agents", {}))
+        self.assertFalse(out["success"]); self.assertIn("has ended or was cleared", out["contentItems"][0]["text"])
+        out = be._handle_approval("item/tool/call", self._call(a, "check_inbox", {}))
+        self.assertIn("not for a helper", out["contentItems"][0]["text"])
+        self.assertEqual(len(seen), 2)
+
+    def test_helpers_that_name_each_other_end(self):
+        be, fake, _ = build(); be.codex_home = tempfile.mkdtemp()
+        be.postal = lambda *a: (True, "ok")
+        a, b = ("01a26885-%04x-7ff1-928d-19e12fca19c2" % n for n in (1, 2))
+        self._record(be.codex_home, a, b); self._record(be.codex_home, b, a)
+        self.assertFalse(be._handle_approval("item/tool/call", self._call(a, "list_agents", {}))["success"])
+
 
 class RestartWork(unittest.TestCase):
     """would_cut and busy_breakdown (2026-09-22, the review that found the kernel's /busy and its converge gate blind

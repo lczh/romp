@@ -170,6 +170,12 @@ POSTAL_TOOL_SPECS = [
 ]
 # the arguments each tool declares: the only ones _postal_tool_call forwards (a forged from_id or id is dropped)
 _POSTAL_TOOL_ARGS = {t["name"]: frozenset((t["inputSchema"].get("properties") or {}).keys()) for t in POSTAL_TOOL_SPECS}
+# What a helper thread may call on behalf of the session that started it: to look changes nothing. Its answer goes to that session, which
+# does the writing. Until 2026-12-28 a helper was told its session was not matched "yet" and to try again, which it did.
+HELPER_POSTAL_TOOLS = frozenset(("list_agents", "check_sent"))
+HELPER_REFUSAL = ("%s is for the session that started you, not for a helper: its mail and its working note are its own. Put what matters "
+                  "in your answer to it. This will not change, so do not call it again.")
+HELPER_ORPHAN = "The session that started you has ended or was cleared, and %s works for a helper only while it lives. Do not call it again now."
 
 POSTAL_INSTRUCTIONS = """\
 Messaging peer romp sessions. A peer shares none of your context, only the bytes you send.
@@ -755,6 +761,7 @@ class CodexBackend:
         # where Codex's model caches live, for the context-window ceiling every thread opens at (_context_params);
         # None is CODEX_HOME as Codex resolves it (2026-11-27)
         self.codex_home = None
+        self._helper_of, self._helpers_told = {}, set()      # helper thread -> the thread that started it; (thread, tool) refused and logged
         self._context_unset_said = False
         raw_log = log or (lambda m: sys.stderr.write("codex-backend: %s\n" % m))
 
@@ -1437,6 +1444,40 @@ class CodexBackend:
             return {}
         return {"config": {"model_context_window": ceiling}}
 
+    def _helper_parent(self, tid):
+        """The thread that started this one, from the first row of Codex's own record of it; "" for a thread nobody started, or
+        that has no record yet. A thread's id begins with the milliseconds it was made at, and its record lies in that day's
+        folder: three folders are looked into, no more (this runs on the SDK's reader thread). The first to start a helper counts,
+        though another session's agent that knows its id may give it work later."""
+        if tid in self._helper_of:
+            return self._helper_of[tid]
+        try:
+            made = int(tid.replace("-", "")[:12], 16) / 1000
+            root = Path(self.codex_home or _codex_home()) / "sessions"
+            for day in (0, -1, 1):
+                folder = root / time.strftime("%Y/%m/%d", time.localtime(made + day * 86400))
+                for f in folder.glob("rollout-*-%s.jsonl" % tid) if re.fullmatch(r"[0-9a-f-]{36}", tid) else ():
+                    with open(f, encoding="utf-8") as h:
+                        row = json.loads(h.readline())
+                    up = (row.get("payload") or {}).get("parent_thread_id") if isinstance(row, dict) else None
+                    self._helper_of[tid] = up if isinstance(up, str) else ""
+                    return self._helper_of[tid]
+        except (OSError, ValueError, AttributeError, OverflowError):
+            pass
+        return ""
+
+    def _session_above(self, tid):
+        """(sid, name) of the live session whose agent started a helper, through the helpers between them; (None, None) without one."""
+        for _ in range(8):
+            for _sid, s in self._session_items():
+                with s.lock:
+                    if s.tid == tid and not s.dead:
+                        return s.sid, s.name
+            tid = self._helper_parent(tid)
+            if not tid:
+                break
+        return None, None
+
     def _postal_tool_call(self, params):
         """Answer one `item/tool/call` server request (a postal tool the thread carries, _postal_tools) in the shape the
         app-server accepts: {"success", "contentItems": [{"type": "inputText", "text"}]} (2026-09-19).
@@ -1451,7 +1492,10 @@ class CodexBackend:
 
         The session is bound by the request's threadId ONLY. The backend minted the sid and started the thread, so
         the sender is exact by construction; a threadId no live session holds is refused with a retry sentence and
-        never resolved by name or by the only live session. No turnId fallback: the worker stores s.turn_id after
+        never resolved by name or by the only live session. A helper the session's agent started carries the same tools under a
+        thread of its own: Codex's record names the thread that started it (_helper_parent), and it may look
+        (HELPER_POSTAL_TOOLS) as that session; the rest is refused for good, since what it read of the mail, or noted, would
+        be the session's. No turnId fallback: the worker stores s.turn_id after
         turn_start returns, the call arrives on the reader thread, and an early call would miss. Only the arguments
         the tool's schema declares are forwarded, so a `from_id` or `id` a model puts into send_message's arguments
         is dropped here and the bus never sees a claimed sender. A call can arrive with no callable installed (the
@@ -1477,6 +1521,14 @@ class CodexBackend:
                         if s.tid == tid and not s.dead:
                             sid, name = s.sid, s.name
                             break
+            if sid is None and isinstance(tid, str) and (up := self._helper_parent(tid)):
+                # a helper the session's own agent started (2026-12-28): it carries the session's tools and is no session
+                sid, name = self._session_above(up)
+                if sid is None or tool not in HELPER_POSTAL_TOOLS:
+                    if (tid, tool) not in self._helpers_told:
+                        self._helpers_told.add((tid, tool))
+                        self.log("codex tool call refused: %s from a helper of %s" % (tool, name or "a thread no live session holds"))
+                    return answer(False, (HELPER_REFUSAL if tool not in HELPER_POSTAL_TOOLS else HELPER_ORPHAN) % tool)
             if sid is None:
                 self.log("codex tool call refused: %s from thread %r, which no live session holds" % (tool, tid))
                 return answer(False, "This session is not matched to its thread yet; try %s again in a moment."

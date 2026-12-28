@@ -139,7 +139,10 @@ kernel posts to the postal bus as that session, so no credential is ever
 exposed to the commands the session runs, the sender is always the session
 itself, and the bus's rules (live-only addressing, the per-session mailbox
 toggle) apply exactly as they do to Claude sessions. Sandboxed and Auto mail
-the same way; no reviewer is involved. The shell command `romp mail` is
+the same way; no reviewer is involved. A helper the session's agent starts
+carries the tools too, but it is no session: it may look (`list_agents`,
+`check_sent`), as the session that started it, and is refused the rest, with
+the advice to put what matters in its answer. The shell command `romp mail` is
 refused inside the sandbox (its identity lookup and the serve token both live
 outside the mounts) or, in a workspace without a romp checkout, not there at
 all; either way a Codex session mails through the tools. Note what the
