@@ -3725,7 +3725,8 @@ The snapshot's fields, all plain numbers (`ms` is milliseconds of wall time):
   had only just moved asks for none for five seconds, then ten, up to ten
   minutes. The lane of a session the process does not hold, or refused a page
   for, is the kernel's (`drawn lanes kept`): the first is read, one session at
-  a time, and the second tried again after two minutes, then four, up to an
+  a time (one that is put out again for want of room after two minutes, then
+  four, up to an hour), and the second tried again after two minutes, then four, up to an
   hour. Every hundred seconds both make the page: `drawn same`, `drawn raced`
   where something moved between the two, or `drawn diff`, which ends the
   drawing (`why`) until the file is written again, as eight `raced` in a row

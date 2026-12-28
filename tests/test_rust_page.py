@@ -445,9 +445,21 @@ class Drawn(Pages):
         n = self.sh.n["lane same"]
         self.drawn(NOW + 4, kept=2)
         self.assertEqual(self.sh.n["lane same"], n)
-        self.sh.holds, self.sh.fetched[fm.API] = frozenset({fm.WEB}), time.monotonic() - rsh.FETCH_S - 1
+        self.sh.holds, self.sh.fetched[fm.API] = frozenset({fm.WEB}), (time.monotonic() - rsh.FETCH_S - 1, 1)
         self.drawn(NOW + 5, kept=2)
-        self.assertEqual(self.sh.n["lane same"], n + 1)
+        self.assertEqual((self.sh.n["lane same"], self.sh.fetched[fm.API][1]), (n + 1, 2))
+        clock, reads, waits = [time.monotonic()], [], []    # put out each time it was read: later and later
+        self.sh.fetched.clear()
+        with mock.patch.object(rsh.time, "monotonic", lambda: clock[0]), mock.patch.object(self.sh, "ask_lane", lambda sid, *a, **k: reads.append((sid, clock[0])) or True):
+            for _ in range(3 * 3600):
+                clock[0] += 2.0; self.sh.fetching = 0.0
+                self.sh.fetch([(fm.API, "", {}, (), 0, {}, None)])
+            waits = [round(b - a) for (_, a), (_, b) in zip(reads, reads[1:])]
+            self.assertEqual(waits[:7], [120, 240, 480, 960, 1920, 3600, 3600])
+            clock[0] += rsh.FETCH_AGAIN_S + 1; del reads[:]; self.sh.fetching = 0.0      # held for a good while, then put out
+            for _ in range(70):
+                self.sh.fetch([(fm.API, "", {}, (), 0, {}, None)]); clock[0] += 2.0; self.sh.fetching = 0.0
+            self.assertEqual(len(reads), 2)
         self.sh.fetched.clear()
         with mock.patch.object(self.sh, "ask_lane", lambda *a, **k: True):     # asked, and never answered
             self.sh.fetch([(fm.API, "", {}, (), 0, {}, None)])
