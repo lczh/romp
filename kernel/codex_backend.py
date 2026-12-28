@@ -1010,11 +1010,7 @@ class CodexBackend:
             norm = self._ensure_norm(s)
             read = self._codex_read(tid, s.steered)
             with s.norm_lock:
-                # What Codex read and the exit kept from this file goes in before the notice (2026-12-28): runtime 0.177.1
-                # reads the texts that open a turn as it exits, and the model had a message the chat never showed
-                recs = [r for e in s.steered if e["id"] in read for r in norm.handle("item/completed", {"item": {
-                    "type": "userMessage", "id": e["id"], "content": [{"type": "text", "text": e["text"]}]}})]
-                recs += norm.abandoned(turn_id, self.CUT_TURN_TEXT, no_retry=True)
+                recs = self._read_unseen(norm, s.steered, read) + norm.abandoned(turn_id, self.CUT_TURN_TEXT, no_retry=True)
                 if recs:
                     self._append(s, recs)
                     landed = True
@@ -1564,6 +1560,14 @@ class CodexBackend:
         except OSError as e:
             self.log("Codex's record of thread %s: %s" % (tid, e))
         return read
+
+    @staticmethod
+    def _read_unseen(norm, sends, read):
+        """The user records of the `sends` Codex read (_codex_read) and this file never got, for the end of a turn that was cut:
+        runtime 0.177.1 reads the texts that open a turn as it exits, and the model had a message the chat never showed
+        (2026-12-28). The caller holds the session's norm_lock."""
+        return [r for e in sends if e["id"] in read for r in norm.handle("item/completed", {"item": {
+            "type": "userMessage", "id": e["id"], "content": [{"type": "text", "text": e["text"]}]}})]
 
     def _session_above(self, tid):
         """(sid, name) of the live session whose agent started a helper, through the helpers between them; (None, None) without one."""
@@ -2994,37 +2998,35 @@ class CodexBackend:
     def _return_ended_mail(self, s, worker):
         """The letters an ended session never read, queued or steered, go back to the mail server by id (2026-12-28,
         SdkBackend._return_ended_mail for a Codex session): their senders had been told read, and nobody will read them.
-        Once the worker is gone nothing can, and the turn's end has put the steered ones back on the queue. A session
-        revived meanwhile has that queue, letters and all, and keeps it. A letter the mail server does not take (it cannot
-        be asked, or the letter came from another machine's) stays queued for a revive."""
+        Once the worker is gone nothing can, and the turn's end has put the steered ones back on the queue. One letter at a
+        time, and each leaves the queue only once the mail server has it, so a kernel that stops meanwhile loses none. A
+        session revived meanwhile keeps its queue, letters and all: the one just asked about comes twice then, never not
+        at all. A letter the mail server does not take (it cannot be asked, or the letter came from another machine's)
+        stays queued for a revive."""
         if worker:
             worker.join()
         with s.lock:
-            mail = [{"id": i, "text": t} for i, t in zip(s.queue_ids, s.queue) if s.dead and _speaker(t) == "letter"]
-            if not mail:
-                return
-            ids = {e["id"] for e in mail}
-            self._save_registry(s, queue_drop=ids)     # off the queue first: a revive from here on must not read them too
-            s.queue = [t for i, t in zip(s.queue_ids, s.queue) if i not in ids]
-            s.queue_ids = [i for i in s.queue_ids if i not in ids]
-            s.echoes = [e for e in s.echoes if e["text"] not in {echo_text_key(m["text"]) for m in mail}]
-        kept = []
-        for e in mail:
+            mail = [(i, t) for i, t in zip(s.queue_ids, s.queue) if s.dead and _speaker(t) == "letter"]
+        back = 0
+        for i, t in mail:
             try:
-                held, why = self.postal_restore(s.sid, _MAIL_ID_RE.findall(e["text"])), "it holds none of its ids"
+                held, why = self.postal_restore(s.sid, _MAIL_ID_RE.findall(t)), "it holds none of its ids"
             except Exception as err:
                 held, why = None, err
+            with s.lock:
+                if not s.dead:
+                    return
+                if held and i in s.queue_ids:
+                    self._save_registry(s, queue_drop={i})
+                    at = s.queue_ids.index(i)
+                    del s.queue[at], s.queue_ids[at]
+                    s.echoes = [e for e in s.echoes if e["text"] != echo_text_key(t)]
+                    back += 1
             if not held:
-                kept.append(e)
                 self.log("%s ended: a letter it never read could not go back to the mail server (%s); queued for a revive"
                          % (s.name, why))
-        self.log("%s ended: %d letter(s) it never read went back to the mail server" % (s.name, len(mail) - len(kept)))
-        if kept:
-            with s.lock:
-                s.queue[:0] = [e["text"] for e in kept]
-                s.queue_ids[:0] = [e["id"] for e in kept]
-                self._save_registry(s, queue_front=kept)
-            self.wake(s.sid)                           # revived meanwhile: its worker has read a queue without them
+        if mail:
+            self.log("%s ended: %d letter(s) it never read went back to the mail server" % (s.name, back))
 
     def rename(self, sid, new_name):
         s = self._session(sid)
@@ -3602,14 +3604,16 @@ class CodexBackend:
                 # own turn/completed — and an open file turn reads as working on every surface and
                 # absorbs the next prompt. The finally's poke/push announce the records. The append may
                 # be exactly what raised: its failure is logged, never allowed to mask the original.
+                # its notifications stopped short: Codex's own record says what it read
+                seen = self._codex_read(tid, list(s.steered))
                 try:
                     with s.norm_lock:
-                        recs = norm.abandoned(turn_id, "codex turn failed: %s" % exc)
+                        recs = self._read_unseen(norm, s.steered, seen) + norm.abandoned(turn_id, "codex turn failed: %s" % exc)
                         if recs:
                             self._append(s, recs)
                 except Exception:
                     self.log("abandoned turn settle %s: %s" % (s.name, traceback.format_exc()))
-                read = read | self._codex_read(tid, list(s.steered))   # its notifications stopped short: Codex's own record says
+                read = read | seen
             raise
         finally:
             try:

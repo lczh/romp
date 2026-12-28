@@ -6260,6 +6260,16 @@ class MidTurnSends(unittest.TestCase):
         be2.kill(sid)
         fake.turn_queues["t-1"].put(RuntimeError("synthetic: the end of the first kernel"))
 
+    def test_what_codex_read_as_it_exited_is_in_the_chat_and_not_sent_again(self):
+        # runtime 0.177.1 takes the opening text into its own record as it stops: the model has it, so the chat must too
+        be, fake, tmp, sid = self._unread()
+        self._record(fake.TID, ("user", "fix the README", int(time.time() * 1000) + 5))
+        fake.turn_queues["t-1"].put(RuntimeError("synthetic: the app-server closed stdout"))
+        self.assertTrue(until(lambda: self._kept(tmp, sid) == [] and be._session(sid).turn_id is None and be.live_atoms(sid) == []))
+        said = [json.dumps(r["message"]["content"]) for r in _records(tmp, tid=fake.TID) if r["type"] in ("user", "assistant")]
+        self.assertEqual(["fix the README" in t for t in said], [True, False], "the message, then the notice that ends its turn")
+        self.assertEqual((self._starts(fake), be.pending_queued(sid)), ([["fix the README"]], []))
+
     def test_a_turn_that_ran_to_its_end_never_opens_again_with_the_same_text(self):
         # whatever became of the text: put back at every end, it would be sent for ever
         for status in ("completed", "failed"):
@@ -6323,6 +6333,16 @@ class MidTurnSends(unittest.TestCase):
             be.resume("web", sid)
             self.assertTrue(until(lambda: len(self._starts(fake)) == 2 and _lock_free(be, sid)))
             self.assertEqual((self._starts(fake)[1], len(given)), ([LETTER], 1))
+
+    def test_a_kernel_that_stops_as_it_hands_the_letters_back_leaves_them_queued(self):
+        # each leaves the row once the mail server has it: dropped first, one asked about as the kernel stopped was nowhere
+        be, fake, tmp, sid = self._open()
+        be.send(sid, LETTER); be.send(sid, LETTER.replace("17811", "17812"))
+        rows = []
+        be.postal_restore = lambda sid_, mids: (rows.append(len(self._row(tmp, sid)["queue"])), set(mids))[1]
+        be.kill(sid)
+        self.assertTrue(until(lambda: self._row(tmp, sid)["queue"] == [] and be.pending_queued(sid) == []))
+        self.assertEqual(rows, [2, 1])
 
     def test_a_revive_before_the_turn_has_ended_keeps_the_letters(self):
         be, fake, tmp, sid = self._open()

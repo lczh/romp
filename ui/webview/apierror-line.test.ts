@@ -165,7 +165,7 @@ test("render.ts reads a card's line through ONE helper, from the card's own sess
   assert.match(lineFor, /const st = apiCardStatus\(sid\);/);
   assert.match(lineFor, /return apiCardSays\(st, \{ paused: globalRetryPaused, resumeAt: globalRetryResumeAt, reason: globalRetryReason \}, next, Date\.now\(\)\);/);
   // the next retry is the tick's schedule for a tab, else the kernel's deadline off the status (a thread's, or a card painted before the first tick)
-  assert.match(lineFor, /const next = sid \? apiRetryNext\.get\(sid\) \?\? \(st\?\.retryNextAt \? st\.retryNextAt \* 1000 : undefined\) : undefined;/);
+  assert.match(lineFor, /const next = sid \? \(globalRetryPaused \? undefined : apiRetryNext\.get\(sid\)\) \?\? \(st\?\.retryNextAt \? st\.retryNextAt \* 1000 : undefined\) : undefined;/);
   // the status is the card's own session's: a tab's, or the open comment thread's for a card in its popover
   assert.match(lineFor, /function apiCardStatus\(sid: string \| null\): Status \| undefined \{\n\s+if \(!sid\) return undefined;\n\s+const s = liveSession\(sid\);\n\s+if \(s\) return s\.status;\n\s+const open = openCommentThread\(\);\n\s+return open && threadSidOf\(open\.th\) === sid \? threadMetaStatus\(open\.th\) : undefined;/);
   // one painter writes the line in its two places, the head's slot (with the whole line as its tooltip) and the body

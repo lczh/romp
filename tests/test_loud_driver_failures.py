@@ -79,8 +79,8 @@ class SourceSweep(unittest.TestCase):
 
     def test_the_index_legs_keep_their_fallbacks_and_add_the_reason(self):
         src = getsource(jd)
-        self.assertIn('cap, cap_paused = "", True', src, "the captioner fallback is preserved")
-        i = src.index('cap, cap_paused = "", True')
+        self.assertIn('cap, unheard = "", True', src, "the captioner fallback is preserved")
+        i = src.index('cap, unheard = "", True')
         self.assertIn('_log_judge_error("captioner"', src[i:i + 300],
                       "…and the crash reason no longer vanishes")
         self.assertIn('_log_judge_error("archiver"', src)
