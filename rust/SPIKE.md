@@ -4670,4 +4670,4 @@ The kernel's other threads run while it waits.
 
 **What it gave.** One session of 300 turns beside a copy of the real log: 1.1 ms for the question after a letter, 11.1 before, as when nothing moved.
 
-**Checks.** `romp-spike live` has steps now in which only letters come, or a log written anew lacks some, and asks as the reader does (`Live::kept`): 23,149 trees over five seeds, each a cold parse's. A tree deaf to letters is found 24 times in 400 cases. `Waits` row by row is `Waits` at once over 400 random logs; three mistakes planted in it are found.
+**Checks.** `romp-spike live` has steps now in which only letters come, or a log written anew lacks some, and asks as the reader does (`Live::kept`): 23,149 trees over five seeds, each a cold parse's. A tree deaf to letters is found 24 times in 400 cases. `Waits` row by row is `Waits` at once over 400 random logs, and the log read as it grows, is cut or written anew is the log read at once (`Mail::bring`); four mistakes planted there are found. The review put 52,000 more trees and 24,000 letters to it and found it right.

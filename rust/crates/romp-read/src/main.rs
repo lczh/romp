@@ -1240,3 +1240,67 @@ fn main() {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The postal log read as it grows, is cut, written anew, emptied or gone, is what it is read at once; and it says so when it moved.
+    #[test]
+    fn letters_read_from_a_log_as_it_goes() {
+        let mut x = 0x2545_F491_4F6C_DD1Du64;
+        let mut below = |n: usize| {
+            x ^= x >> 12;
+            x ^= x << 25;
+            x ^= x >> 27;
+            (x.wrapping_mul(0x2545_F491_4F6C_DD1D) >> 33) as usize % n
+        };
+        let path = std::env::temp_dir().join(format!("romp-read-letters-{}.jsonl", std::process::id()));
+        let p = path.to_string_lossy().into_owned();
+        let (mut grew, mut waits, mut refused) = (0, 0, 0);
+        for _ in 0..60 {
+            let (mut mail, mut body, mut t) = (Mail::default(), String::new(), 100);
+            for _ in 0..25 {
+                let mut row = || {
+                    t += [0, 1, 4, -2][below(4)];
+                    let (f, to) = (["a", "b", "c"][below(3)], ["a", "b", "c", "peer:x"][below(4)]);
+                    let ev = ["sent", "sent", "sent", "sent", "exec", "bounced"][below(6)];
+                    let host = if below(6) == 0 { r#", "from_host": "h", "from": "n""# } else { "" };
+                    format!(r#"{{"ev": "{ev}", "id": "m{}", "from_id": "{f}", "to_id": "{to}", "toName": "h:n", "kind": "{}", "t": {t}{host}}}"#, below(30), ["question", "coordinate"][below(2)]) + "\n"
+                };
+                let more: String = (0..3).map(|_| row()).collect();
+                let last = row();
+                match below(14) {
+                    0 => body = more,
+                    1 => body.truncate(below(body.len() + 1)),
+                    2 => body.clear(),
+                    3 => body += &last[..last.len() / 2], // still being written, or never ended
+                    4 => body += ["not json\n", "{\"id\": 5, \"from_id\": \"a\"}\n"][below(2)], // passed over; refused
+                    _ => {
+                        body += &more;
+                        grew += 1;
+                    }
+                }
+                if below(20) == 0 {
+                    let _ = std::fs::remove_file(&path);
+                } else {
+                    std::fs::write(&path, &body).unwrap();
+                }
+                let (was, had) = (mail.version, mail.index.clone());
+                let mut anew = Mail::default();
+                let (got, want) = (mail.bring(&p), anew.bring(&p));
+                assert_eq!(got, want, "{body}");
+                if got.is_err() {
+                    refused += 1;
+                    body.clear(); // and goes on from a log that reads
+                    continue;
+                }
+                assert_eq!((&mail.index, &mail.waits), (&anew.index, &anew.waits), "{body}");
+                assert!(mail.index == had || mail.version > was);
+                waits += usize::from(mail.waits.as_ref().is_ok_and(|w| *w != Waits::default()));
+            }
+        }
+        let _ = std::fs::remove_file(&path);
+        assert!(grew > 500 && waits > 500 && refused > 20, "{grew} {waits} {refused}");
+    }
+}

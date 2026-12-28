@@ -72,7 +72,7 @@ pub struct Live {
     facts: AllFacts,
     pub(crate) source: Vec<(u32, u32)>,
     made: Vec<Option<Made<Rc<Atom>>>>,
-    /// By splice: its dedup key, and its atom under a postal version.
+    /// By splice: its dedup key, and its atom under the `epoch` it was made at.
     ways: Vec<Option<(i64, Th)>>,
     spliced: Vec<Option<(u64, Rc<Atom>)>>,
     /// The transcript's own atoms, the texts that landed and the skill loads, as of `postal`.

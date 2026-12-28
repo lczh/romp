@@ -192,7 +192,7 @@ pub struct Key {
     linked: bool,
     /// A hash of the commands its prompt id names.
     names: u64,
-    /// The postal log's version, for a text that names a message.
+    /// For a text that names a message: how often the postal log came to say something else of one that was asked about (`Live::epoch`).
     postal: u64,
     /// A boundary's or a refusal's repaired parent; a boundary's splice and its summary record.
     parent: Option<Id>,
