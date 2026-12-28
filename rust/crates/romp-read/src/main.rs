@@ -41,7 +41,7 @@ use inputs::{Both, Files, Own, Stamp, fit, moved, stamp};
 use romp_events::author::Postal;
 use waits::Waits;
 use romp_events::live::Live;
-use romp_events::tree::{Parse, Tree, postal_index};
+use romp_events::tree::{Parse, Tree, postal_index, postal_more};
 use romp_json::{Value, dumps};
 use romp_transcript::{Store, decode, py_mtime};
 use romp_views::record::{Num, OMap};
@@ -191,13 +191,24 @@ impl Mail {
         let store = self.store.get_or_insert_with(Store::new);
         store.read(Path::new(path));
         let now = store.get(Path::new(path)).map_or((0, 0), |e| (e.generation(), e.records()));
-        if now != self.read {
-            let rows = rows(store, path)?;
+        if now == self.read {
+            return Ok(());
+        }
+        let grew = now.0 == self.read.0 && self.read.1 > 0 && now.1 > self.read.1;
+        let all = |store: &mut Store| rows(store, path);
+        if grew && let Some(e) = store.get(Path::new(path)) {
+            let new: Vec<Value> = (self.read.1..now.1).map(|i| e.line(i).decode().map_err(|e| e.reason().to_string())).collect::<Result<_, _>>()?;
+            postal_more(&mut self.index, &new).map_err(|e| e.0.to_string())?;
+            if !matches!(self.waits.as_mut().map(|w| w.more(&new)), Ok(Ok(true))) {
+                self.waits = Waits::of(&all(store)?);
+            }
+        } else {
+            let rows = all(store)?;
             self.index = postal_index(&rows).map_err(|e| e.0.to_string())?;
             self.waits = Waits::of(&rows);
-            self.read = now;
-            self.version += 1;
         }
+        self.read = now;
+        self.version += 1;
         Ok(())
     }
 }

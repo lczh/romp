@@ -537,6 +537,25 @@ class Drawn(Pages):
         rows = [json.loads(x) for x in (jd.STATE / rsh.LOG).read_text().splitlines()]
         self.assertEqual(sorted((r["sid"], "tree" in r) for r in rows), sorted((sid, t) for sid in fm.SIDS for t in (False, True)))
 
+    def test_a_letter_makes_anew_only_the_lanes_that_name_it(self):
+        """Any row of the postal log had every session's lane made anew. A letter a transcript names before the log has it is news to that
+        one, and so is another sender of it in a log written anew."""
+        self.begin(); self.sh.paged = time.monotonic()
+        self.say(fm.WEB, 60, type="user", message={"role": "user", "content": "from api: look\n<!-- romp-msg-id: q77 -->"}); self.warm_up()
+        log = jd.STATE / "timeline" / "messages.jsonl"; log.write_text(json.dumps({"ev": "sent", "id": "q1", "from_id": fm.API, "to_id": fm.WEB, "t": NOW - 90}) + "\n")
+        def letter(how="a", **k):
+            with open(log, how) as f:
+                f.write(json.dumps({"ev": "sent", "t": NOW - 50, "body": "x", "kind": "question", **k}) + "\n")
+        time.sleep(0.02); self.drawn(NOW)
+        for what, stand in ((lambda: None, 3), (lambda: letter(id="z1", from_id=rr.FAR, to_id="s9"), 3), (lambda: letter(id="z2", from_id=fm.WEB, to_id=fm.API), 3),
+                            (lambda: letter(id="q77", from_id=fm.API, to_id=fm.WEB), 2), (lambda: letter(id="z1", ev="bounced"), 3), (lambda: letter("w", id="q77", from_id=rr.FAR, to_id=fm.WEB), 2)):
+            what(); time.sleep(0.02)
+            n = self.sh.n["page lanes stood"]
+            self.drawn(NOW)
+            self.assertEqual(self.sh.n["page lanes stood"] - n, stand, (log.read_text()[-200:], self.sh.report()))
+            self.feed(); self.rest()                       # who waits for whom, in the feed's parts
+        self.assertEqual({k: v for k, v in self.sh.n.items() if "diff" in k}, {})
+
     def test_an_arrow_to_a_lane_that_ended_ends_at_the_bar_whose_prompt_names_the_sender(self):
         self.begin(); self.warm_up(); self.sh.paged = time.monotonic()
         self.say(fm.WEB, 50, type="user", message={"role": "user", "content": "look\nas api asks"}); time.sleep(0.02)

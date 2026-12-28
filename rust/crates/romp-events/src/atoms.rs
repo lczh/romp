@@ -13,6 +13,8 @@ use romp_json::Value;
 use romp_views::fxhash::{FxHasher, FxMap, FxSet};
 use romp_views::pystr::{is_space, strip};
 use romp_views::sha1;
+use std::cell::RefCell;
+use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
 
 const SUMMARY_CAP: usize = 8000;
@@ -212,6 +214,8 @@ pub struct Emit<'a> {
     facts: &'a AllFacts,
     plant: Option<Plant>,
     pub st: Carry,
+    /// The messages the texts name, and who sent each by the postal index, "" where it does not say.
+    pub asked: RefCell<HashMap<String, String>>,
 }
 
 fn s(v: &str) -> Value {
@@ -314,7 +318,7 @@ pub fn splice_key(q: &Splice) -> Option<(i64, Th)> {
 
 impl<'a> Emit<'a> {
     pub fn new(g: &'a Graph, ask: &'a Ask<'a>, facts: &'a AllFacts, plant: Option<Plant>) -> Emit<'a> {
-        Emit { g, ask, facts, plant, st: Carry::default() }
+        Emit { g, ask, facts, plant, st: Carry::default(), asked: RefCell::default() }
     }
 
     /// The splices that become atoms: a verbatim copy of an earlier one, or one on a dropped branch, does not.
@@ -623,6 +627,13 @@ impl<'a> Emit<'a> {
         if self.plant == Some(Plant::FirstMarker) {
             if let Some((mid, kind)) = romp_views::layer5::postal_pairs(t).into_iter().next() {
                 return (obj([("peer", Value::Null), ("mid", Value::Str(mid)), ("kind", Value::Str(kind))]), true);
+            }
+        }
+        if t.contains("romp-msg-") {
+            let mut asked = self.asked.borrow_mut();
+            for (mid, _) in romp_views::layer5::postal_pairs(t) {
+                let from = self.ask.postal.get(&mid).cloned().unwrap_or_default();
+                asked.insert(mid, from);
             }
         }
         author_of(t, source, self.ask.postal, self.ask.sdk_human, origin)

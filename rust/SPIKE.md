@@ -4661,3 +4661,13 @@ The kernel's other threads run while it waits.
 **What still sends a page to Python for as long as it lasts:** half an emoji in a living session's prompts or anywhere in the postal log (JavaScript writes one when it cuts a text inside it; none in this machine's 3,594 transcripts), and an ended session with a fault in its files. The rests keep that cheap.
 
 **What is left.** The 4 ms are the facts of eleven sessions: some 400 questions to the file system, about flags, stamps and logs, and the paths for them. The question is 70 KB and the answer 25 to 240; neither is a quarter of the time.
+
+## M2.22: a letter is news to those who name it (2026-12-27)
+
+**The question.** Live, a page took 93 ms and not the 10 of the replay (M2.20). In the replay nobody wrote letters. Any row of the postal log raised its version, and with it every session's tree was built anew and every lane; and the log itself, 8,200 rows, was read again from its first.
+
+**What was done.** A tree asks the log one thing: who sent the message a text names. What was asked is kept with the answer (`Live::asked`), and while all of it stands a letter moves nothing: the very tree stands, and the lane over it. Nothing is supposed of the log, which may be written anew. The index and the times a session waits by (`Waits`) take in the rows that came; where one says something of an earlier letter, that it came back or who else wore a name, they are made over.
+
+**What it gave.** One session of 300 turns beside a copy of the real log: 1.1 ms for the question after a letter, 11.1 before, as when nothing moved.
+
+**Checks.** `romp-spike live` has steps now in which only letters come, or a log written anew lacks some, and asks as the reader does (`Live::kept`): 23,149 trees over five seeds, each a cold parse's. A tree deaf to letters is found 24 times in 400 cases. `Waits` row by row is `Waits` at once over 400 random logs; three mistakes planted in it are found.

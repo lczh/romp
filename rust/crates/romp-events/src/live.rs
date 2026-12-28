@@ -20,6 +20,7 @@ use romp_json::Value;
 use romp_transcript::{Store, Window};
 use romp_views::fxhash::FxMap;
 use romp_views::record::Num;
+use std::collections::HashMap;
 use std::path::Path;
 use std::rc::Rc;
 
@@ -32,6 +33,8 @@ pub enum Plant {
     KeepRepairs,
     /// A repeated uuid does not start over.
     IgnoreRepeat,
+    /// No letter in the postal log is news.
+    Deaf,
 }
 
 impl Plant {
@@ -40,6 +43,7 @@ impl Plant {
             "keep-atoms" => Plant::KeepAtoms,
             "keep-repairs" => Plant::KeepRepairs,
             "ignore-repeat" => Plant::IgnoreRepeat,
+            "deaf" => Plant::Deaf,
             _ => return None,
         })
     }
@@ -76,6 +80,11 @@ pub struct Live {
     landed: Vec<Rc<str>>,
     skill_loads: Option<Value>,
     postal: u64,
+    /// What the texts asked of the postal index: a message's id, and its sender as it was then, "" for none. While all of it stands no
+    /// letter in the log says anything of this transcript.
+    asked: HashMap<String, String>,
+    /// How often it did not: what an atom that names a message is keyed by.
+    epoch: u64,
     /// The atoms of the transcript and the size of their records, all together.
     size: (usize, usize),
     /// What `kept` gave last.
@@ -198,6 +207,13 @@ impl Live {
         if self.g.is_none() {
             intact(store)?;
         }
+        let news = self.postal != version && self.asked.iter().any(|(id, was)| postal.get(id).map_or("", String::as_str) != was);
+        let news = news && self.plant != Some(Plant::Deaf);
+        self.postal = version;
+        if news {
+            self.epoch += 1;
+            self.asked.clear(); // each atom that names a message is made anew, and asks again
+        }
         let mut fresh: FxMap<Id, Rec> = FxMap::default();
         let grew = self.g.is_none() || self.files != now;
         let cut = p.leaf_override.filter(|c| !c.is_empty());
@@ -213,9 +229,9 @@ impl Live {
             self.g.as_mut().expect("taken").settle(&links, cut);
             self.links = links;
             self.cut = cut.map(str::to_string);
-            self.build(store, p, postal, version, &mut fresh)?;
-        } else if self.postal != version {
-            self.build(store, p, postal, version, &mut fresh)?;
+            self.build(store, p, postal, &mut fresh)?;
+        } else if news {
+            self.build(store, p, postal, &mut fresh)?;
         } else {
             return Ok((false, files));
         }
@@ -281,7 +297,7 @@ impl Live {
     }
 
     /// The transcript's own atoms, each made only if its key changed.
-    fn build(&mut self, store: &Store, p: &Parse, postal: &Postal, version: u64, fresh: &mut FxMap<Id, Rec>) -> Result<(), Refused> {
+    fn build(&mut self, store: &Store, p: &Parse, postal: &Postal, fresh: &mut FxMap<Id, Rec>) -> Result<(), Refused> {
         let g = self.g.as_ref().expect("taken");
         let (order, kept) = kept_order(g);
         let ask = Ask { session: Value::Str(self.whose.as_ref().expect("set").0.clone()), sdk_human: p.sdk_human, postal };
@@ -304,7 +320,7 @@ impl Live {
         let mut spliced = Vec::new();
         for i in e.landed(&self.ways, &kept) {
             let q = &g.splices[i];
-            let v = if q.text.contains("romp-msg-") { version } else { 0 };
+            let v = if q.text.contains("romp-msg-") { self.epoch } else { 0 };
             if self.spliced[i].as_ref().is_none_or(|(at, _)| *at != v) {
                 let held;
                 let r: &Rec = match q.uuid {
@@ -324,7 +340,7 @@ impl Live {
         }
         self.atoms.clear();
         for &u in &order {
-            let key = e.key(u, version);
+            let key = e.key(u, self.epoch);
             let slot = &mut self.made[u as usize];
             let stands = |m: &Made<_>| m.key == key || self.plant == Some(Plant::KeepAtoms);
             if !slot.as_ref().is_some_and(stands) {
@@ -347,7 +363,7 @@ impl Live {
         self.skill_loads = Some(e.st.skill_loads(g));
         self.landed = g.landed_text().map(|u| g.name_rc(u)).collect();
         self.landed.sort_unstable();
-        self.postal = version;
+        self.asked.extend(e.asked.into_inner());
         Ok(())
     }
 
