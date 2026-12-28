@@ -111,7 +111,7 @@ export function fmtTok(n: number): string {
 // the cell's hover title. rail-spend.test.ts holds the two copies in step.
 export function fmtUsd(v: number): string { return "$" + Math.round(v).toLocaleString("en-US"); }   // whole dollars, thousands grouped (the user 2026-08-09; 2026-10-08)
 const COST_GRAIN = 0.00005;   // the kernel's _SPEND_GRAIN: dollars below this are rounding, not spend
-export const VIEW_TZ = (() => { try { return Intl.DateTimeFormat().resolvedOptions().timeZone || ""; } catch { return ""; } })();
+export const viewTz = () => { try { return Intl.DateTimeFormat().resolvedOptions().timeZone || ""; } catch { return ""; } };
 export type CostCell = {
   segs: Array<{ key: string; label: string; short: string; usd: number; keyUsd: number; est: boolean }>;
   title: string;
@@ -121,7 +121,7 @@ export function costCell(usage: any): CostCell | null {
   // presence of the viewer-zone windows is the whole test: an older kernel ships none, and its figures are not these
   if (!sw || sw.error || !(sw.today || sw.monthToDate)) return null;
   const segs: CostCell["segs"] = [];
-  const lines = ["Usage at API prices" + (sw.tz && VIEW_TZ && sw.tz !== VIEW_TZ ? ` (in ${sw.tz})` : "")];
+  const lines = ["Usage at API prices" + (sw.tz && viewTz() && sw.tz !== viewTz() ? ` (in ${sw.tz})` : "")];
   let anyEst = false;
   for (const [key, label, short] of [["today", "today", "today"], ["monthToDate", "this month", "month"]] as const) {
     const w = sw[key] || {};
@@ -347,7 +347,7 @@ export function initStrip(openSettings: () => void, post?: (m: Record<string, un
     if (u && !u.spendWin && lastWin) return Object.assign({}, u, { spendWin: lastWin });
     return u;
   }
-  const readUsage = () => fetch(kernelUrl("/usage" + (VIEW_TZ ? "?tz=" + encodeURIComponent(VIEW_TZ) : "")), { cache: "no-store" })
+  const readUsage = () => fetch(kernelUrl("/usage" + (viewTz() ? "?tz=" + encodeURIComponent(viewTz()) : "")), { cache: "no-store" })
     .then((r) => r.json())
     .then((u) => { if (u && u.spendWin) lastWin = u.spendWin; render(u); })
     .catch(() => { /* the live pushes fill the bars in; the figures wait for the next read */ });

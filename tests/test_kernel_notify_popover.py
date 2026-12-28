@@ -1498,7 +1498,6 @@ class OneBuzzPerTurnEnd(unittest.TestCase):
     def test_the_feed_path_claims_before_it_pushes(self):
         import inspect
         src = inspect.getsource(km._build_feed_locked)   # the build body, under the single-flight lock (2026-09-14)
-        self.assertIn('_buzz_claim(_sid, _turn_end_key(_sid), "bell")', src)
         self.assertLess(src.index("_buzz_claim("), src.index('_push_notify(_t, _b, _sid, _badge, kind="card", card_id=_iid)'))
         self.assertLess(src.index("_system_notify(_t, _b)"), src.index("_buzz_claim("),
                         "the desktop notice is not the buzz and never yields")

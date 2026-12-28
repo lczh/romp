@@ -524,8 +524,10 @@ def _unique():
     # on a collision — somebody's unread mail replaced without a trace. The same id keys the outbox
     # record and the quarantine file, so it has to be unique ACROSS processes and hosts, not merely
     # within one process's second. Still digits, ".", "_", hex and the host, so _safe_id passes it
-    # (a DNS label is at most 63 chars; the whole id stays under the 128 cap).
-    return f"{int(time.time())}.{os.getpid()}_{os.urandom(16).hex()}.{self_host()}"
+    # (a DNS label is at most 63 chars; the whole id stays under the 128 cap). The microseconds go before the
+    # random digits: a box is read in the order of its names, and two letters of one second came in either order.
+    t = time.time()
+    return f"{int(t)}.{os.getpid()}_{int(t % 1 * 1e6):05x}{os.urandom(16).hex()}.{self_host()}"
 
 def _mark_pending(sid):
     """Reconcile the on-disk pending-mail marker with reality: mail-pending/<sid>

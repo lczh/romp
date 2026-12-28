@@ -199,7 +199,7 @@ class TheNeedsYouReadersShareOneState(unittest.TestCase):
     def test_the_chip_the_light_status_the_floor_and_the_placeholder_read_it(self):
         self.assertEqual(len(re.findall(r'"needsInput" if st in _NEEDS_INPUT_STATES else', KSRC)), 2, "the built chip and the light status")
         self.assertIn("perm_state = tm.get(\"state\") if tm else None\n    if perm_state in _NEEDS_INPUT_STATES:", KSRC, "the card floor")
-        self.assertIn("elif perm_state in _NEEDS_INPUT_STATES:", KSRC, "the placeholder card for a session with no floorable goal")
+        self.assertIn("prompt = perm_state in _NEEDS_INPUT_STATES\n", KSRC, "the placeholder card for a session with no floorable goal")
 
     def test_the_running_snapshot_reads_the_log_while_an_ask_is_parked(self):
         self.assertIn("parked = self.backend._pending_ask.get(self.sid) is not None", BSRC)
@@ -253,7 +253,8 @@ class TheNeedsYouReadersShareOneState(unittest.TestCase):
         self.assertEqual(failed, {}, "every check of the real feeder drive holds")
         self.assertEqual(sorted(checks), sorted(["parked_marks_permission", "text_fed", "feeder_left_permission", "ask_still_parked",
                                                  "stream_left_permission", "answer_delivered", "settle_marks_working_once", "ask_cleared",
-                                                 "control_pop_marks_working", "picker_text_fed_state_stands", "picker_settle_marks_working"]))
+                                                 "control_pop_marks_working", "picker_text_fed_state_stands", "picker_settle_marks_working",
+                                                 "the_waiting_question_marks_nothing", "then_it_is_a_picker", "one_mark_for_its_two_questions"]))
 
 if __name__ == "__main__":
     unittest.main()

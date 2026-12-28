@@ -160,6 +160,21 @@ async def main():
     await asyncio.wait_for(picker, 10)
     await asyncio.sleep(0.3)
     check("picker_settle_marks_working", _states(be)[-1] == "working", _states(be)[-3:])
+    # (f) a permission and a question raised together: the question waits its turn, and is a picker once it is up
+    parked.clear()
+    both = [asyncio.ensure_future(sess._can_use_tool("Bash", {"command": "ls"}, Ctx())),
+            asyncio.ensure_future(sess._ask_user({"questions": [{"question": q, "header": "Route", "options": [{"label": "left"}, {"label": "right"}],
+                                                                 "multiSelect": False} for q in ("Which way?", "And then?")]}))]
+    await asyncio.wait_for(parked.wait(), 10)
+    await asyncio.sleep(0.1)
+    n = len(_states(be))
+    check("the_waiting_question_marks_nothing", _states(be)[-1] == "permission", _states(be)[-3:])
+    sess.resolve_ask("answer", "1"); await asyncio.sleep(0.2)
+    check("then_it_is_a_picker", _states(be)[-1] == "picker", _states(be)[-3:])
+    sess.resolve_ask("answer", 1); await asyncio.sleep(0.2)
+    sess.resolve_ask("answer", 1)
+    await asyncio.wait_for(asyncio.gather(*both), 10)
+    check("one_mark_for_its_two_questions", _states(be)[n:] == ["working", "picker", "working"], _states(be)[n:])
     sess.ended = True; amain.cancel()
     try:
         await asyncio.wait_for(amain, 5)

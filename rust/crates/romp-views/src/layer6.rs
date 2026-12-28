@@ -1797,7 +1797,8 @@ impl<'a, 'b> Derive<'a, 'b> {
             ent_awaiting = self.name.clone();
         }
         if !had_working && perm_top.is_none() && ps.is_some() {
-            let pc = if self.store_faulted {
+            let prompt = perm_state.filter(|p| NEEDS_INPUT_STATES.contains(p));
+            let pc = if self.store_faulted || prompt.is_some() {
                 None
             } else {
                 layer5::provisional_card(
@@ -1816,8 +1817,8 @@ impl<'a, 'b> Derive<'a, 'b> {
             };
             if let Some(pc) = pc {
                 ent_asks.push(pc);
-            } else if perm_state.is_some_and(|p| NEEDS_INPUT_STATES.contains(&p)) {
-                ent_asks.push(self.blocked_placeholder(live, perm_state.expect("checked"))?);
+            } else if let Some(p) = prompt {
+                ent_asks.push(self.blocked_placeholder(live, p)?);
             } else if py_truthy(&sess_awaiting_why) {
                 ent_asks.push(self.awaiting_card(
                     live,

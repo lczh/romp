@@ -69,7 +69,7 @@ test("VS Code strip: the usage cell is the rail's twin, armed on the viewer-zone
   assert.match(STRIP, /export function costCell\(usage: any\): CostCell \| null/);
   assert.ok(STRIP.includes("const sw = usage && usage.spendWin;"));
   assert.ok(STRIP.includes("if (!sw || sw.error || !(sw.today || sw.monthToDate)) return null;"), "an older kernel's payload arms nothing");
-  assert.ok(STRIP.includes('fetch(kernelUrl("/usage" + (VIEW_TZ ? "?tz=" + encodeURIComponent(VIEW_TZ) : "")), { cache: "no-store" })'),
+  assert.ok(STRIP.includes('fetch(kernelUrl("/usage" + (viewTz() ? "?tz=" + encodeURIComponent(viewTz()) : "")), { cache: "no-store" })'),
     "the webview reads its own figures in its own zone (the timeline's forwards carry the rate-limit reading alone)");
   assert.ok(STRIP.includes("setInterval(readUsage, 60000);"), "refreshed each minute, as the web rail's figures are");
   assert.ok(STRIP.includes('if (r === "key") keyUsd += v;'), "the key's route is the charged one");
@@ -85,8 +85,8 @@ test("the web rail's usage cell: window names left of their figures, no label, n
   assert.ok(usageJS.includes("function costCellHTML(live){"));
   assert.ok(usageJS.includes("if(s)h+=COST_WINS.map(function(w){return '<div class=ru-name>'+w[1]+'</div><div class=ru-pct data-win='+w[0]+'>'+costUsd(s[w[0]])+'</div>';}).join('');"),
     "each window's ONE display name in the name font, LEFT of its figure (the user 2026-08-09)");
-  assert.ok(usageJS.includes("var VIEW_TZ=(function(){try{return Intl.DateTimeFormat().resolvedOptions().timeZone||'';}catch(e){return '';}})();"), "this browser's zone");
-  assert.ok(usageJS.includes("fetch('/usage/fleet'+(VIEW_TZ?'?tz='+encodeURIComponent(VIEW_TZ):''),"), "the figures are built in it, kernel-side");
+  assert.ok(usageJS.includes("function viewTz(){try{return Intl.DateTimeFormat().resolvedOptions().timeZone||'';}catch(e){return '';}}"), "this browser's zone");
+  assert.ok(usageJS.includes("fetch('/usage/fleet'+(viewTz()?'?tz='+encodeURIComponent(viewTz()):''),"), "the figures are built in it, kernel-side");
   assert.ok(!usageJS.includes("<div class=ru-name>API</div>"), "no 'API' label: the figures are mostly a seat's");
   assert.ok(!usageJS.includes("ah-slot"), "the API-health dot is not in the spend cell");
   assert.ok(usageJS.includes("function costUsd(v){return (costEst(v)?'\\u2248':'')+fmtUsd(v.usd);}"), "the approx mark on a figure holding an estimate");

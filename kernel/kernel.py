@@ -2694,6 +2694,21 @@ def _record_suspend(iv):
     #                                                  log is stale, so none may skip (round five, low b)
 
 
+_awake_lock = threading.Lock()
+_awake_at = [None, None]                      # (wall, monotonic) at the last look, whichever loop took it
+
+
+def _note_sleep():
+    """Record the host's sleep since the last look, if it slept. The producer looks at every pass and the debt backstop before it
+    counts a silence: that one runs every half second and was first on a morning's wake, with the night not yet on record."""
+    with _awake_lock:
+        now = [time.time(), time.monotonic()]
+        iv = _detect_suspend(*_awake_at, *now)       # wall jumped past monotonic
+        _awake_at[:] = now
+        if iv:
+            _record_suspend(iv)
+
+
 def _load_downtime():
     try:
         for line in (jd.STATE / "kernel-downtime.jsonl").read_text().splitlines():
@@ -6406,6 +6421,7 @@ def _debt_backstop_tick(now):
     dn0 = _auto_nudge_data().get("debtNudged") or {}
     if not dn0:
         return
+    _note_sleep()
     last_any, _ask, _aw = _postal_wait_maps()
     drop = []
     for key, fire_t in dn0.items():
@@ -6420,6 +6436,10 @@ def _debt_backstop_tick(now):
         if _ask_returned(asker, debtor, ts):           # came back → retired, never escalated (see above)
             drop.append(key)
             continue
+        # the hours this machine slept are nobody's silence (2026-12-28: a night with the lid closed, and in the morning the card
+        # was on the user, before the peer had had a chance to answer)
+        if isinstance(fire_t, (int, float)) and math.isfinite(fire_t):
+            fire_t += sum(end - max(start, fire_t) for start, end in _downtime if end > fire_t)
         if isinstance(fire_t, (int, float)) and now - fire_t > NUDGE_DEFER_BACKSTOP_SECS:
             _debt_escalate(asker, debtor, ts, now)
             drop.append(key)
@@ -26062,6 +26082,11 @@ def _prompt_answered(sid):
     picker or a permission answer writes no row in the override journal, so _notify_user_acted_since cannot see it. A
     new snapshot, as the sweep's: the last one is what the file is compared with."""
     _predict_working("answer", sid=sid)
+    _prompt_spent(sid)
+
+
+def _prompt_spent(sid):
+    """_prompt_answered's half for the announcement, which a cancel shares: it answers nothing, but the user was there."""
     with _notify_prev_lock:
         prev = _NOTIFY_PREV[0] or {}
         spent = {i: dict(prev[i], announced=None, announcedAt=None) for i in _prompt_cards(sid)
@@ -26501,7 +26526,9 @@ def _drive(msg, client):
             _ask_lost(sid, client)
         _mark_views_dirty()
     elif t == "cancelAsk":
-        be.on_ask(sid, "cancel"); _mark_views_dirty()     # a cancel answers nothing — no Working prediction
+        if be.on_ask(sid, "cancel"):                      # a cancel answers nothing — no Working prediction
+            _prompt_spent(sid)
+        _mark_views_dirty()
     elif t == "askText" and msg.get("text"):
         _mid = _picker_mid_series(sid)
         if be.on_ask(sid, "text", str(msg["text"])):
@@ -57319,10 +57346,13 @@ def _feed_session_entry(s, ctx):
         # provisional working placeholder — a duplicate. A floored perm_top already covers the live prompt.
         # store_faulted excluded: "the planner has not placed this yet" is an inference from placements we
         # could not read, so a session whose store faulted gets no provisional card (its row says why).
-        pc = _provisional_card(s, name, color, fsid, live, now, store) if not store_faulted else None
+        # The prompt comes first: a session that asks before its ask is filed waits on the user, and its card said Working
+        # (2026-12-28).
+        prompt = perm_state in _NEEDS_INPUT_STATES
+        pc = _provisional_card(s, name, color, fsid, live, now, store) if not (store_faulted or prompt) else None
         if pc:
             ent_asks.append(pc)
-        elif perm_state in _NEEDS_INPUT_STATES:      # perm_top is None here (outer guard) → no goal to floor
+        elif prompt:                                 # perm_top is None here (outer guard) → no goal to floor
             # Hard-blocked on a live permission/picker prompt but with NO goal to floor (the planner hasn't
             # run — nothing to plan until the ask is answered). Surface a needs-input placeholder so the
             # block reaches the Blocked column instead of being invisible (the user 2026-06-27). Replaced
@@ -75647,7 +75677,7 @@ def _build_feed_locked(now, live_map, sig):
         # moving because its session just stopped shares that stop with the turn-finished push —
         # whichever of the two files first buzzes, the other yields. The desktop notice above and
         # the badge below are not the buzz and never yield.
-        if not _buzz_claim(_sid, _turn_end_key(_sid), "bell"):
+        if not _card_buzz_claim(_sid, _turn_end_key(_sid), (_NOTIFY_PREV[0].get(_iid) or {}).get("prompt")):
             # the turn push already buzzed for this turn end, but carried no badge — and a CLOSED
             # installed app learns the needs-you count only from a push (review find on #937,
             # 2026-09-07). Send the card push QUIET: no sound, no re-alert; where the device honours
@@ -76911,7 +76941,7 @@ def _feed_notifications_diff(feed):
             body = "%s: %s" % (what, txt[:140] if txt else "a task changed state")
             ring.append({"kind": "card", "sid": e["sid"], "title": title, "body": body, "name": str(a.get("name") or ""),
                          "cardId": iid, "column": col, "at": now_t, "bell": "on" if bell else "default", "needsYou": needs_you,
-                         "turnKey": _turn_end_key(e["sid"]) if e["sid"] else 0})
+                         "turnKey": _turn_end_key(e["sid"]) if e["sid"] else 0, "prompt": e.get("prompt")})
             if first_build:
                 ring[-1]["gap"] = True               # it entered while no build of this kernel was watching: a puller counts
                 #                                      it into this restart's summary, never delivers it late
@@ -78115,7 +78145,7 @@ _PUSH_FEED = {"id": None, "after": 0, "lives": [], "fault": None}   # the feed's
 _PUSH_CATCHUP = {"done": False}                        # this life has caught up on its restart (_push_catchup_tick)
 # what an event carries over the wire; the ring's other fields (column, at, gap) are the origin's own evidence (a v3
 # puller is also told `gap`)
-_PUSH_EVENT_WIRE = ("seq", "kind", "sid", "title", "body", "name", "cardId", "bell", "turnKey", "needsYou")
+_PUSH_EVENT_WIRE = ("seq", "kind", "sid", "title", "body", "name", "cardId", "bell", "turnKey", "needsYou", "prompt")
 
 
 def _push_pull_proto(v):
@@ -79327,7 +79357,8 @@ def _push_pull_gate(name, events, boot=None):
                     over["done"] += 1
             else:
                 prior = _PUSH_BUZZED.get(sid) if sid else None
-                if not _buzz_claim(sid, ev.get("turnKey") or 0, "bell" if kind == "card" else "turn"):
+                turn_key = ev.get("turnKey") or 0
+                if not (_card_buzz_claim(sid, turn_key, ev.get("prompt")) if kind == "card" else _buzz_claim(sid, turn_key, "turn")):
                     if kind == "card":                   # the turn end already buzzed: quietly, in its place where the tag is honoured;
                         #                                  no badge rides here, so an Apple device, which would show it beside the
                         #                                  turn's, is not sent it (_push_notify)
@@ -79338,6 +79369,7 @@ def _push_pull_gate(name, events, boot=None):
                         _push_notify(t, b, sid, kind=kind, card_id=card_id, host=name, name=sname)   # badge omitted: the origin's count is not ours
                     except Exception:
                         if sid:                          # not delivered: its claim must not make the re-offer yield to itself
+                            _PROMPT_BUZZED.pop(sid, None)
                             if prior is None:
                                 _PUSH_BUZZED.pop(sid, None)
                             else:
@@ -79389,6 +79421,7 @@ def _push_pull_gate(name, events, boot=None):
 # without the field buzzes nothing (plans/federated-push.md, "Who opened the turn").
 _TURN_PREV = {}      # sid -> turn-end key at the last tick; absent = baseline pending
 _PUSH_BUZZED = {}    # sid -> (turn-end key, "turn"|"bell") of the last phone buzz filed for it
+_PROMPT_BUZZED = {}  # sid -> when the live prompt was raised that last sounded for it (_card_buzz_claim)
 _TURN_BODY_CAP = 120
 
 
@@ -79437,6 +79470,18 @@ def _buzz_claim(sid, key, kind):
         return False
     if cur is None or cur[0] != key or kind == "turn":
         _PUSH_BUZZED[sid] = (key, kind)
+    return True
+
+
+def _card_buzz_claim(sid, key, prompt=None):
+    """A card's claim. One a live prompt holds (`prompt`: when it was raised, _notify_prompt) has no turn end to share: the
+    turn is in the middle, and its question came without a sound, taken for the end of the turn before (2026-12-28). It
+    sounds once: filed meanwhile, the ask gets a card of its own, and the same prompt moves there."""
+    if not (sid and prompt):
+        return _buzz_claim(sid, key, "bell")
+    if _PROMPT_BUZZED.get(sid) == prompt:
+        return False
+    _PROMPT_BUZZED[sid] = prompt
     return True
 
 
@@ -80861,7 +80906,6 @@ def _tier_started(name):
 
 @_stage_marked("producer")                                # the tiers' driver: its own parses count under it (T401 (5a))
 def _producer():
-    _prev_wall = _prev_mono = None
     # the FIRST pass waits (bounded) for the boot's census and re-attaches: the producer's cold refolds and the
     # boot reconcile share one interpreter, and a census that competes with them took 5.6 s where 1.4 s is the
     # uncontended figure (the restart-path work, 2026-09-11); a wedged attach never holds the judges past the bound
@@ -80872,11 +80916,7 @@ def _producer():
     except Exception:
         sys.stderr.write("judge child: the boot sweep failed: %s\n" % traceback.format_exc())
     while not _LOOPS_STOP.is_set():
-        _nw, _nm = time.time(), time.monotonic()        # detect a host suspension (laptop slept) since the
-        _iv = _detect_suspend(_prev_wall, _prev_mono, _nw, _nm)   # last tick: wall jumped past monotonic
-        if _iv:
-            _record_suspend(_iv)                        # → the timeline closes turns left open across it
-        _prev_wall, _prev_mono = _nw, _nm
+        _note_sleep()            # → the timeline closes turns left open across it
         _producer_wake.clear()   # consume; a /tick arriving DURING this pass re-sets it → we run again (no lost wake)
         _t_pass = time.monotonic()
         try:
@@ -85712,7 +85752,7 @@ function fmtUsd(v){return '$'+Math.round(v).toLocaleString('en-US');}
 // estimated part wears the approx mark. The two windows nest, so neither can read above the other.
 var COST_WINS=[['today','today'],['monthToDate','this month']];
 var COST_GRAIN=0.00005;   // the kernel's _SPEND_GRAIN: dollars below this are rounding, not spend
-var VIEW_TZ=(function(){try{return Intl.DateTimeFormat().resolvedOptions().timeZone||'';}catch(e){return '';}})();   // the zone the windows are built in
+function viewTz(){try{return Intl.DateTimeFormat().resolvedOptions().timeZone||'';}catch(e){return '';}}   // the zone the windows are built in, asked each time: a laptop travels with its page open
 // the machines whose usage is NOT in the figures (/usage/fleet's `missing`: down, a failed read, no reading yet, an older
 // build, an unreadable ledger), each named with why and when it was last read: the cell never under-reports silently
 var MISSING=[];
@@ -85948,7 +85988,7 @@ sets.forEach(function(e){var c=e.det._cost;if(c&&c.at&&c.at>at)at=c.at;if(c&&c.t
 var gaps=costGaps(sets);if(!s&&!gaps.length)return '';
 var h='<div class="ru-tip-win ru-tip-cost"><div class=ru-tip-name><span>Usage at API prices</span>'
 // the windows are this browser's day and month; a kernel that could not build them in this zone says whose they are
-+(tz&&VIEW_TZ&&tz!==VIEW_TZ?'<span class=ru-tip-reset>in '+esc(tz)+'</span>':'')+'</div>';
++(tz&&viewTz()&&tz!==viewTz()?'<span class=ru-tip-reset>in '+esc(tz)+'</span>':'')+'</div>';
 if(s){var rows=costRows(sets),anyEst=false,tk={},kinds={tokCacheR:0,tokCacheW:0,tokIn:0,tokOut:0},hosts=[],shown={};
 COST_WINS.forEach(function(w){shown[w[0]]=lrRound(rows.map(function(r){return r.v[w[0]].usd;}));});
 h+='<table class=ru-ctab><thead><tr><th></th>'+COST_WINS.map(function(w){return '<th>'+w[1]+'</th>';}).join('')+'</tr></thead><tbody>';
@@ -86035,7 +86075,7 @@ var _ruBusy=false;
 // /usage/fleet is /usage plus one row per OTHER Claude account in the fleet (the remote readings come from
 // the tunnel supervisor's own cached poll, so this never dials anything). It collapses to a single row \u2014
 // today's exact rendering \u2014 whenever every machine is signed into the same login.
-function pullFleet(){return fetch('/usage/fleet'+(VIEW_TZ?'?tz='+encodeURIComponent(VIEW_TZ):''),{cache:'no-store'}).then(function(r){return r.ok?r.json():null;})
+function pullFleet(){return fetch('/usage/fleet'+(viewTz()?'?tz='+encodeURIComponent(viewTz()):''),{cache:'no-store'}).then(function(r){return r.ok?r.json():null;})
 .then(function(d){var rows=(d&&d.rows)||[];SELF=(d&&d.host)||SELF;NOREPORT=(d&&Array.isArray(d.noReport))?d.noReport:[];
 ACCTS=(d&&Array.isArray(d.accounts))?d.accounts:[];MISSING=(d&&Array.isArray(d.missing))?d.missing:[];
 var local=rows.length?rows[0].usage:null;
@@ -86203,7 +86243,7 @@ spPanel.innerHTML=spHead()+'<div class=rsp-load>'+__ROMP_LOADER__+'</div>';   //
 if(spPending){try{spPending.abort();}catch(e){}}
 var spAbort=new AbortController(),ms=(window.__rompSpendTimeoutMs|0)||20000;spPending=spAbort;
 var spTimer=setTimeout(function(){spAbort.abort();},ms);
-fetch('/spend/detail'+(VIEW_TZ?'?tz='+encodeURIComponent(VIEW_TZ):''),{cache:'no-store',signal:spAbort.signal}).then(function(r){if(!r.ok)throw new Error('HTTP '+r.status);return r.json();})
+fetch('/spend/detail'+(viewTz()?'?tz='+encodeURIComponent(viewTz()):''),{cache:'no-store',signal:spAbort.signal}).then(function(r){if(!r.ok)throw new Error('HTTP '+r.status);return r.json();})
 .then(function(d){clearTimeout(spTimer);var mine=(spPending===spAbort);if(mine)spPending=null;if(!SP.open||!mine)return;SP.data=d;renderSpend();},
 // a SUPERSEDED fetch (a re-open aborted it) yields whatever it carries: its AbortError rejects on the
 // next tick, while the successor is still loading and SP.data is null — a guard that leaned on SP.data

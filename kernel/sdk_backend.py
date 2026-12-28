@@ -7680,6 +7680,7 @@ class SdkSession:
         #   request as its own detached task, so two asks CAN overlap; unserialized, the second would either
         #   overwrite the first's future (a hang) or share it (one click answering both — a silently wrong
         #   permission). Each ask site holds this from present to resolve (PR #875 review, 2026-09-02).
+        self._marked = ""                            # the last lifecycle state written (_mark)
         self._lock = threading.Lock()
         self._persist_lock = threading.Lock()   # one queue-mirror snapshot and write at a time (_persist_queue)
         self._ready = threading.Event()
@@ -12499,6 +12500,7 @@ class SdkSession:
         the event-based replacement for the feed-vs-result COUNTER that could strand the signal 'working'
         forever when the two diverged (mid-turn forwards, a dropped result)."""
         self._cli_working = (state == "working")
+        self._marked = state
         append_state(self.backend.state_dir, self.sid, state)
 
     # (snake_case API name, camelCase modelUsage name) — the four token kinds the ledger keeps
@@ -14164,7 +14166,6 @@ class SdkSession:
         returning the AskUserQuestion `answers` mapping."""
         questions = tool_input.get("questions") or []
         picks: dict[int, object] = {}
-        self._mark("picker")
         try:
             for qi, q in enumerate(questions):
                 picks[qi] = await self._ask_one(q, qi, len(questions))
@@ -14176,6 +14177,11 @@ class SdkSession:
 
     async def _ask_one(self, question: dict, qi: int, total: int):
         async with self._ask_serial:                  # one live ask at a time (see _ask_serial)
+            # Marked here, where the question is up: marked before its turn came, a permission answered meanwhile put the
+            # session back to working, and the question waited on a card that did not say so (2026-12-28). Once a picker, for
+            # each mark is a new prompt to the notifications (kernel._notify_prompt).
+            if self._marked != "picker":
+                self._mark("picker")
             return await self._ask_one_locked(question, qi, total)
 
     async def _ask_one_locked(self, question: dict, qi: int, total: int):

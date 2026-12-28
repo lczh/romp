@@ -41,13 +41,13 @@ const fmtAgo = () => "just now";
 const text = (h: string) => h.replace(/<[^>]+>/g, " ").replace(/&amp;/g, "&").replace(/\s+/g, " ").trim();
 
 // ── the bar's cell and its hover ─────────────────────────────────────────────────────────────────────────────────────
-const RAIL = ["function fmtUsd(v){", "var COST_WINS=", "var COST_GRAIN=", "var VIEW_TZ=", "var MISSING=", "function hasCost(u){",
+const RAIL = ["function fmtUsd(v){", "var COST_WINS=", "var COST_GRAIN=", "function viewTz(){", "var MISSING=", "function hasCost(u){",
   "function costDet(u,det){", "function costEst(v){", "function costUsd(v){", "function costSums(live){", "function costGaps(live){",
   "function lrRound(vals){", "function wholeUsd(n,est){", "function costCellHTML(live){", "function costZero(){", "function costRows(sets){",
   "var COST_EST_WORDS=", "function costWhen(ep){", "function costGapWords(g){", "function costTipHTML(sets){"].map(fn).join("\n");
 function rail(accts: unknown[], missing: unknown[] = []) {
   // eslint-disable-next-line @typescript-eslint/no-implied-eval
-  return new Function("ACCTS", "esc", "fmtTok", "fmtAgo", RAIL + "\n; MISSING=arguments[4]; return {fmtUsd, costDet, costCellHTML, costTipHTML, costRows, lrRound, VIEW_TZ};")(accts, esc, fmtTok, fmtAgo, missing);
+  return new Function("ACCTS", "esc", "fmtTok", "fmtAgo", RAIL + "\n; MISSING=arguments[4]; return {fmtUsd, costDet, costCellHTML, costTipHTML, costRows, lrRound};")(accts, esc, fmtTok, fmtAgo, missing);
 }
 const TZ = Intl.DateTimeFormat().resolvedOptions().timeZone;
 /** a host's usage payload: its two windows built in this viewer's zone, by billing route, as _spend_win ships them */

@@ -484,6 +484,16 @@ class HubGate(_Base):
         _, calls, _ = self.gate([card, dict(card, cardId=WEB + ":g2")])
         self.assertEqual(len(calls), 2, "two cards never suppress each other")
 
+    def test_a_question_in_the_middle_of_a_turn_sounds_once(self):
+        # 2026-12-28: it was taken for the end of the turn before, which had sounded, and came quiet, on an Apple device not at all
+        self.addCleanup(km._PROMPT_BUZZED.clear)
+        turn, ask = dict(self.TURN, sid=WEB), dict(self.CARD, turnKey=1001, prompt=1200)
+        quiet = lambda calls: [c[1].get("quiet", False) for c in calls]
+        self.assertEqual(quiet(self.gate([turn, ask])[1]), [False, False])
+        self.assertEqual(quiet(self.gate([dict(ask, cardId=WEB + ":g2")])[1]), [True], "the same prompt, on the card its ask was filed as")
+        self.assertEqual(quiet(self.gate([dict(ask, cardId=WEB + ":g2", prompt=1300)])[1]), [False], "the next prompt")
+        self.assertEqual(quiet(self.gate([dict(turn, turnKey=1400)])[1]), [False], "and the turn's own end after it")
+
 
 class Puller(_Base):
     def setUp(self):

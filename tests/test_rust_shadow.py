@@ -966,6 +966,16 @@ class NeverAnotherPart(_Shadowed):
             got = self.feed(); self.assertEqual(self.sh.n["served"], 3, self.sh.report())
             self.assertEqual(self.same(got)["blocked:" + api]["text"], "Which database?")
 
+    def test_a_question_before_the_ask_is_filed_is_no_working_card(self):
+        # the person's ask has no goal yet, and its stand-in said Working while the session waited on them (2026-12-28)
+        api = fm.SIDS[1]
+        f = jd.GOALDIR / (api + ".json"); st = json.loads(f.read_text()); st["nodes"], st["status"] = {}, {}; st.pop("lastNode", None); f.write_text(json.dumps(st))
+        self.tpath[api].write_text(json.dumps(fm.uline(T0, "tidy the parser", "u9")) + "\n" + json.dumps(fm.aline(T0 + 40, "On it.", "a9", "u9", "tool_use")) + "\n")
+        for state, card in (("working", "provisional:"), ("permission", "blocked:")):
+            self.live[api] = dict(self._row(), state=state)
+            time.sleep(.02)
+            self.assertEqual([i for i in self.same() if api in i], [card + api], state)
+
     def between(self, change):
         """A build in which `change` comes from another thread after the session is begun and before its key is taken; then the next."""
         real, api = km._feed_session_key, fm.SIDS[1]
