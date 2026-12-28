@@ -642,6 +642,12 @@ pub(crate) fn parent_dir(leaf: &str) -> Result<String, Refused> {
 /// `_load_postal_index(rows)`.
 pub fn postal_index(rows: &[Value]) -> Result<Postal, Refused> {
     let mut out = Postal::new();
+    postal_more(&mut out, rows)?;
+    Ok(out)
+}
+
+/// The rows after those `out` was made of: the first to name a message says who sent it.
+pub fn postal_more(out: &mut Postal, rows: &[Value]) -> Result<(), Refused> {
     for r in rows {
         let Value::Object(r) = r else { continue };
         const WHY: &str = "a postal row's id is not a string";
@@ -649,7 +655,7 @@ pub fn postal_index(rows: &[Value]) -> Result<Postal, Refused> {
             out.entry(id.to_string()).or_insert_with(|| from.to_string());
         }
     }
-    Ok(out)
+    Ok(())
 }
 
 /// `parse_session` by its whole road.

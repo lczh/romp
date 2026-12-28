@@ -15,7 +15,7 @@ use std::path::Path;
 use std::process::ExitCode;
 use std::time::{Duration, Instant};
 
-const USAGE: &str = "usage: romp-spike live DIR [--plant keep-atoms|keep-repairs|ignore-repeat]\n       romp-spike live --time SRC WORK [--appends K]";
+const USAGE: &str = "usage: romp-spike live DIR [--plant keep-atoms|keep-repairs|ignore-repeat|deaf]\n       romp-spike live --time SRC WORK [--appends K]";
 
 /// xorshift64*, seeded by the case's number.
 struct Rng(u64);
@@ -164,6 +164,7 @@ fn run(dir: &Path, tmp: &Path, plant: Option<Plant>) -> Result<bool, String> {
         };
         let (mut store, mut live) = (Store::new(), Live::default());
         live.plant = plant;
+        let (mut clock, mut same) = (0, false); // `same`: nothing moved since the last step but the postal log
         for step in 0..9 {
             let p = Parse {
                 leaf: &leaf_path,
@@ -174,14 +175,14 @@ fn run(dir: &Path, tmp: &Path, plant: Option<Plant>) -> Result<bool, String> {
                 dir: text(field(a, "dir")),
                 states: &states[..s],
                 postal: &postal[..m],
-                now: now.map(|n| if let Num::Int(i) = n { Num::Int(i + step) } else { n }),
+                now: now.map(|n| if let Num::Int(i) = n { Num::Int(i + clock) } else { n }),
                 sdk_human: field(a, "sdk") == Some(&Value::Bool(true)),
-                leaf_override: text(field(&case, "override")).filter(|_| step % 3 != 1),
+                leaf_override: text(field(&case, "override")).filter(|_| clock % 3 != 1),
                 plant: None,
             };
             let index = postal_index(p.postal);
             let t0 = Instant::now();
-            let got = index.and_then(|x| live.update(&mut store, &p, &x, version));
+            let got = index.and_then(|x| live.kept(&mut store, &p, &x, version, same));
             let t1 = Instant::now();
             let want = tree::parse(&mut Store::new(), &p);
             live_time += t1 - t0;
@@ -227,15 +228,22 @@ fn run(dir: &Path, tmp: &Path, plant: Option<Plant>) -> Result<bool, String> {
                 }
             } else if x == 2 {
                 kind = "only the clock moves";
+            } else if x < 7 {
+                kind = "only letters come";
             } else if let Some((b, at)) = bodies.get_mut(leaf) {
                 let to = if step == 7 { whole } else { (*at + rng.below(whole / 5 + 2)).min(whole) };
                 grow(&root.join(leaf), b, *at, to).map_err(io)?;
                 *at = to;
             }
             *kinds.entry(kind).or_default() += 1;
+            same = (3..7).contains(&x);
+            clock += i64::from(!same);
             if x != 2 {
-                s = (s + rng.below(3)).min(states.len());
-                let more = (m + rng.below(3)).min(postal.len());
+                if !same {
+                    s = (s + rng.below(3)).min(states.len());
+                }
+                // a log written anew may lack letters it had
+                let more = if same && rng.below(6) == 0 { rng.below(m + 1) } else { (m + rng.below(3)).min(postal.len()) };
                 version += u64::from(more != m);
                 m = more;
             }
