@@ -1125,6 +1125,37 @@ class OneFedTextAtATime(unittest.TestCase):
         self.assertEqual([w[0] for w in c2.writes], ["B mid-turn"], "B runs once, in the new process")
         self.assertFalse(any("never reached its CLI" in l for l in self.lines), self.lines)
 
+    def test_an_end_with_a_peers_letter_held_ends_the_cli_with_sigterm_and_the_letter_goes_back(self):
+        """An interrupted CLI opens a turn with the text it holds within milliseconds (2.1.354, 2026-12-28), so an End that sent the
+        request ran a peer's letter in a session that was over and left it "read". The End ends such a CLI with SIGTERM instead,
+        and the letter, in the registry's queue from the End on, goes back to the bus ahead of the one behind it."""
+        s, c1 = self.s, self._first_turn()
+        signals, handed = [], []
+        self._sigterm_ends(c1, signals)
+        def restore(sid, mids):
+            handed.append((mids[0], list(signals), len((sb.read_reg(self.be.state_dir, SID) or {}).get("queue"))))
+            return set(mids)
+        self.be.postal_restore = restore
+        letters = ["a peer's letter\n<!-- romp-" + "msg-id: 170000000%d.1.TESTHOST -->" % i for i in (1, 2)]
+        for t in letters:
+            s.enqueue(t)
+        self._wait(lambda: len(c1.writes) == 2 and s._untaken is not None, "the first letter held")
+        self.be.kill(SID)
+        s.thread.join(10)
+        self.assertEqual(handed, [("1700000001.1.TESTHOST", ["SIGTERM"], 2), ("1700000002.1.TESTHOST", ["SIGTERM"], 1)],
+                         "no interrupt; each letter in the registry until the bus has it")
+        self.assertEqual((sb.read_reg(self.be.state_dir, SID) or {}).get("queue"), [])
+
+    def test_an_end_with_no_letter_held_stops_the_turn_with_the_interrupt_as_before(self):
+        s, c1 = self.s, self._first_turn()
+        signals = []
+        self._sigterm_ends(c1, signals)
+        s.enqueue("typed mid-turn")
+        self._wait(lambda: len(c1.writes) == 2 and s._untaken is not None, "the user's own words held")
+        self.be.kill(SID)
+        s.thread.join(10)
+        self.assertEqual(signals, ["interrupt request"])
+
     def test_a_restart_with_a_text_held_and_one_queued_behind_it_hands_both_to_the_new_process_in_order(self):
         """B is fed mid-turn, so the CLI holds it in its own queue, and C waits behind B's hold (one fed text at a time).
         A Restart ends the CLI with SIGTERM: B goes back to the head of the queue, ahead of C, and the new process takes

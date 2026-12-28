@@ -249,22 +249,37 @@ impl Mail<'_> {
     fn out(&self, row: &Value, to: &str, body: &str, kind: &Value, status: Value) -> Res<Value> {
         let mut card = obj(vec![("kind", s("postal-service")), ("direction", s("out")), ("peer", s(to)), ("color", self.of("byName", to).clone()), ("body", s(body)),
                                 ("intent", s(&intent(kind, body)?)), ("status", status), ("ts", get(row, "ts").clone()), ("uuid", get(row, "uuid").clone())]);
-        let recs = list(self.of("bodies", body));
-        let Some(last) = recs.last() else { return Ok(card) };
-        let at = parse_z(or_blank(get(row, "ts"), "a row's time")?).map_err(|e| e.0.to_string())?.unwrap_or(0);
-        let mut rec = last;
-        if at != 0 {
-            let mut near = f64::INFINITY;
-            for r in recs {
-                let d = (num(get(r, "t")).ok_or("a message's time is no number held here")?.as_f64() - at as f64).abs();
-                if d.is_nan() {
-                    return Err("a message's time that is no time".into());
-                }
-                if d < near {
-                    (near, rec) = (d, r);
-                }
-            }
+        let all = list(self.of("bodies", body));
+        if all.is_empty() {
+            return Ok(card);
         }
+        let at = parse_z(or_blank(get(row, "ts"), "a row's time")?).map_err(|e| e.0.to_string())?.unwrap_or(0);
+        let mut recs = Vec::new(); // each with how far in time it is; without a time to go by they are all as near
+        for r in all {
+            let d = if at == 0 { 0.0 } else { (num(get(r, "t")).ok_or("a message's time is no number held here")?.as_f64() - at as f64).abs() };
+            if d.is_nan() {
+                return Err("a message's time that is no time".into());
+            }
+            recs.push((d, r));
+        }
+        let near = recs.iter().map(|r| r.0).fold(f64::INFINITY, f64::min);
+        recs.retain(|r| r.0 <= near + 60.0);
+        // the same words to several sessions are several letters: those to this peer, by id or name, else by a short id or a name without
+        // its host, or all of them when none is
+        let bare = to.rsplit(':').next().unwrap_or("");
+        let rank = |r: &Value| {
+            let (id, far) = (text(get(r, "toId")).unwrap_or(""), text(get(r, "toName")).unwrap_or(""));
+            let own = text(self.of("names", id));
+            let is_short = bare.chars().count() > 7 && id.starts_with(bare);
+            match () {
+                _ if id == to || far == to || own == Some(to) => 0,
+                _ if far.rsplit(':').next() == Some(bare) || own == Some(bare) || is_short => 1,
+                _ => 2,
+            }
+        };
+        let best = recs.iter().map(|r| rank(r.1)).min();
+        recs.retain(|r| Some(rank(r.1)) == best);
+        let rec = if at == 0 { recs[recs.len() - 1].1 } else { recs.iter().fold(recs[0], |a, b| if b.0 < a.0 { *b } else { a }).1 };
         put(&mut card, "mid", get(rec, "id").clone());
         let said = self.of("captions", text(get(rec, "id")).ok_or("a message's id that is no text")?);
         if truthy(said) {

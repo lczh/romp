@@ -289,6 +289,13 @@ recipient's inbox or in the cross-host outbox, is moved aside once (see the
 state files below), its sender's receipt reads refused, and the dashboard's
 error center says so under the `refused` kind.
 
+Mail still waiting for a session when it is ended stays in its mailbox, for a revive,
+until it has waited a quarter of an hour there. What the session holds in its own
+queue, behind a running command, goes back to the mailbox first, and its quarter hour
+counts from the end. Then the sender gets a note that it was never read, and its receipt
+reads `bounced`. While the kernel restarts nobody can say who is live:
+`list_agents` and `romp mail agents` then say so, as a send does.
+
 ## Configuration
 
 ### Folder click, in your terminal or editor
@@ -3725,7 +3732,8 @@ The snapshot's fields, all plain numbers (`ms` is milliseconds of wall time):
   had only just moved asks for none for five seconds, then ten, up to ten
   minutes. The lane of a session the process does not hold, or refused a page
   for, is the kernel's (`drawn lanes kept`): the first is read, one session at
-  a time, and the second tried again after two minutes, then four, up to an
+  a time (one that is put out again for want of room after two minutes, then
+  four, up to an hour), and the second tried again after two minutes, then four, up to an
   hour. Every hundred seconds both make the page: `drawn same`, `drawn raced`
   where something moved between the two, or `drawn diff`, which ends the
   drawing (`why`) until the file is written again, as eight `raced` in a row
@@ -4379,7 +4387,7 @@ The snapshot's fields, all plain numbers (`ms` is milliseconds of wall time):
 - `stacks`: every live thread's stack, keyed `"<ident> <kind>"`. The kind
   is the thread's name up to the naming convention's colon (`sdk` and
   `sdk-intr`, `sdk-fbcause` (a session reading a standing fallback's cause off its transcript at an attach) for a session's threads, `codex` for a Codex session's worker,
-  `end-host` for a session's end hook, `end-cli` for the direct end of a CLI whose host could not confirm an end, `port-up` for a dial's port watch, `peer` for a postal peer loop, `push-pull` for a linked machine's notification puller,
+  `end-host` for a session's end hook, `end-mail` for an ended session's unread letters going back to the mail server and `boot-mail` for those an earlier kernel left, `end-cli` for the direct end of a CLI whose host could not confirm an end, `port-up` for a dial's port watch, `peer` for a postal peer loop, `push-pull` for a linked machine's notification puller,
   `romp-refused-mark` for the refused-echo mark a cut-off boot re-delivery writes aside), the
   target function for a thread the code left unnamed (`_ask_poll`,
   `_parent_watch`, `_update_check_loop`, `_tunnel_supervisor`,

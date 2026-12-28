@@ -219,6 +219,60 @@ class Rows(ts.MessagesNotYetOnDisk):
         frame = km.build_timeline(NOW, self.live)
         self.assertEqual(len(next(x["awaitingItems"] for x in frame["sessions"] if x["id"] == sid)), 1)
 
+    def test_a_sleep_under_a_command_an_error_under_a_wait_and_an_answer_in_a_running_turn(self):
+        """What the live row, the transcript's last word and words taken into a running turn each decide: the row and the feed's
+        card say the same here and there."""
+        self.begin()
+        sid, card = fm.WEB, fm.WEB + ":g1"
+        body = self.tpath[sid].read_text()
+
+        def look(**tm):
+            self.live[sid] = dict(self._row(), **tm)
+            with mock.patch.object(self.sh, "row_due", lambda sids: sid):
+                for s in fm.SIDS:
+                    km._parse(str(self.tpath[s]), s, NOW)
+                fm._reset_memo()
+                feed = self._build(); self.rest()
+                frame = km.build_timeline(NOW, self.live); self.rest()
+            return next(x["state"] for x in frame["sessions"] if x["id"] == sid), sid in feed["working"] or "web" in feed["working"], self._cards(feed)[card]["column"]
+
+        def asks(ago, text):
+            self.say(sid, ago, type="user", promptSource="typed", message={"role": "user", "content": text})
+
+        def calls(ago):
+            self.say(sid, ago, type="assistant", message={"role": "assistant", "model": "m", "stop_reason": "tool_use", "content": [{"type": "tool_use", "id": "c%d" % ago, "name": "Bash", "input": {"command": "make"}}]})
+        asks(300, "run the long suite"); calls(290)
+        slept((NOW - 200, NOW - 20))
+        self.assertEqual([look(state=s)[:2] for s in ("working", "idle")], [("working", True), ("ready", False)], "the command goes on after the sleep, if its CLI does")
+        slept()
+        self._publish_raw(sid, "wire it", awaitingWhy="the sweep", awaitingAt=NOW - 90, awaitingKind="job")
+        states = []
+        for err in (False, True):
+            self.tpath[sid].write_text(body); asks(60, "and the plot?")
+            self.say(sid, 50, type="assistant", **({"isApiErrorMessage": True} if err else {}),
+                     message={"role": "assistant", "model": "m", "stop_reason": "end_turn", "content": [{"type": "text", "text": "Prompt is too long"}]})
+            states.append(look(state="idle")[0])
+        self.assertEqual(states, ["awaitingBg", "blocked"])
+        g = {"blocked": True, "blockWhy": "which one?", "mt": NOW - 100}
+        columns = []
+        for start in (90, 110):                            # the letter that opened the turn: after the question, and before it
+            self._publish_raw(sid, "wire it", **g)
+            st = json.loads((jd.GOALDIR / (sid + ".json")).read_text()); st["status"][card] = "blocked"
+            (jd.GOALDIR / (sid + ".tmp")).write_text(json.dumps(st)); os.replace(jd.GOALDIR / (sid + ".tmp"), jd.GOALDIR / (sid + ".json"))
+            self.tpath[sid].write_text(body); asks(start, "the fixtures are labeled <!-- romp-msg-id: 1.2_3.TESTHOST -->"); calls(start - 5)
+            self.say(sid, 50, type="attachment", attachment={"type": "queued_command", "prompt": "keep the second"}); calls(45)
+            columns.append(look(state="working")[2])
+        self.assertEqual(columns, ["working", "needs_input"])
+        # …and into the question's own turn, which a background task's notice opened again
+        self.tpath[sid].write_text(body); asks(110, "clean up the migrations")
+        self.say(sid, 105, type="assistant", message={"role": "assistant", "model": "m", "stop_reason": "end_turn", "content": [{"type": "text", "text": "Which one?"}]})
+        self.say(sid, 95, type="user", origin={"kind": "task-notification"}, message={"role": "user", "content": "<task-notification>\n<task-id>b1</task-id>\n</task-notification>"}); calls(90)
+        self.say(sid, 50, type="attachment", attachment={"type": "queued_command", "prompt": "keep the second"}); calls(45)
+        self.assertEqual(look(state="working")[2], "working")
+        n = self.sh.n
+        self.assertEqual((n["row same"], n["row diff"], n["entry diff"], n["tree diff"]), (7, 0, 0, 0), self.sh.report())
+        self.assertGreaterEqual(n["entry same"], 6, self.sh.report())
+
     def test_a_click_or_a_compaction_that_comes_meanwhile_is_no_difference(self):
         self.begin()
         sid, real = fm.WEB, km._merge_live_atoms

@@ -121,9 +121,12 @@ Codex runs its commands inside its own Linux sandbox (bubblewrap). Every
 thread and turn selects romp's custom `romp_workspace` permission profile
 and supplies exactly that session's working directory in
 `runtimeWorkspaceRoots`. The profile permits only Codex's minimal runtime
-files, the selected Codex executable and its packaged helpers, plus that
-workspace. Runtime assets are read-only; unrelated user files and the containing
-ROMP state directory are not exposed. Codex needs its own executable inside the
+files, the selected Codex executable and its packaged helpers, your login shell
+when it is not the system's (its folder, read-only), plus that workspace. Runtime assets are read-only; unrelated user files and the containing
+ROMP state directory are not exposed. A picture pasted or dropped on the composer
+is kept in that directory, so ROMP hands Codex the picture itself beside its path;
+a dropped file of another kind can only be opened from inside the workspace, or in
+Auto mode with the reviewer's leave. Codex needs its own executable inside the
 sandbox to apply seccomp before starting a command. Network remains enabled so
 git and web work keep working.
 
@@ -193,6 +196,26 @@ SDK's models, still runs: the app-server has resumed the thread by the time the
 SDK objects, so ROMP logs the mismatch once and lets the next turn's own request
 decide.
 
+A message or a letter sent while Codex works goes into the running turn, and
+Codex reads it at its next step. One it has not read when the turn ends is kept:
+after a Stop, a kernel restart or a crash of Codex's process it opens the next
+turn, once and in the order sent. That holds for the message that opened the turn
+too, which runtime 0.169.0 reads only after the compaction that may come first: a
+Stop during that compaction sends the message again at once. Ending the session
+drops what you typed and Codex had not read; a letter goes back to the mail
+server, where it waits for a revive before its sender is told that nobody read it.
+(On runtime 0.177.1 a letter whose turn was still compacting when the session was
+ended counts as read: Codex takes the text into the thread as it stops.)
+A letter, a notice of romp's and a message you typed that wait together go in as
+separate messages, each under its own sender.
+
+Codex's goals are switched off in ROMP's sessions: ROMP starts the app-server
+with `features.goals=false`, which also wins over `~/.codex/config.toml` (checked
+on runtimes 0.169.0 and 0.177.1). While a goal is active Codex opens turns by
+itself, and ROMP can neither show nor stop a turn it did not open, nor count it
+before a restart. So `/goal …` reaches the model as text, and a goal set before
+the switch is not carried on.
+
 Slash commands: `/model` and `/effort` work (they apply at the session's next
 turn). `/clear` (and `/new`, Codex's own word for it) starts a fresh conversation
 for the session: a new Codex thread under the same session, so its name, mail,
@@ -229,7 +252,8 @@ the timeline), `POST /compact` and `romp compact`, and a typed bare `/compact`
 all start Codex's own compaction of the thread. The session reads "compacting"
 until Codex reports the thread idle again; a message typed meanwhile waits and
 goes in after; a "Context compacted" divider marks the spot, with no summary
-text because Codex exposes none. Codex takes no compaction instructions, so
+text because Codex exposes none, and the battery is empty until the next turn
+brings the new fill. Codex takes no compaction instructions, so
 `/compact <words>` is refused with a notice rather than compacting with the
 words dropped. Esc does not stop a running compaction, and ending the session
 leaves it to finish on Codex's side. A compaction that fails on Codex's side

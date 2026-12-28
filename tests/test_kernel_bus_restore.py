@@ -120,6 +120,8 @@ class BusRestoreMail(unittest.TestCase):
         # than booting a kernel: the boot path spawns real processes.
         src = open(os.path.join(BIN, "romp-kernel")).read()
         self.assertIn("_sdk_backend.postal_restore = _bus_restore_mail", src)
+        self.assertIn("postal_restore=_bus_restore_mail)", src[src.index("_codex_backend = cxmod.CodexBackend("):][:3000],
+                      "the Codex backend gives an ended session's letters back too (2026-12-28)")
 
 
 if __name__ == "__main__":

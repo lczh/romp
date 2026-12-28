@@ -978,7 +978,7 @@ fn layer3_dump(dir: &Path, plant: Option<Plant3>) -> Result<bool, String> {
         n_turns += turns.len();
         let w = layer3::feed_seg_walk(tree.as_ref().map(|_| turns), store);
         n_keys += w.maps.segs.len();
-        working += usize::from(tree.is_some() && layer3::session_working(turns, downtime));
+        working += usize::from(tree.is_some() && layer3::session_working(turns, downtime, None));
         let got = layer3::session_json(tree.as_ref(), store, downtime, plant);
         let before = tally.diffs;
         tally.compare(sid, &got, &sess["answer"].to_json());

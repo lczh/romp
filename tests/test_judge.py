@@ -4188,6 +4188,33 @@ class SweepSession(unittest.TestCase):
         # completed on that engine — the same class, the same strike
         self._kill_class_gives_up(self.CODEX_EMPTY, "codex empty reply")
 
+    def test_a_turn_that_ended_offline_on_codex_is_too(self):
+        self.test_a_turn_that_ended_offline_is_judged_once_the_network_is_back("codex")
+
+    def test_a_turn_that_ended_offline_is_judged_once_the_network_is_back(self, engine="claude"):
+        # 2026-12-28: with no network the CLI retries past the timer, so each offline call ended as a kill, three passes
+        # adopted the turn, and a finished card stood in Working until the session did something new. The real call here.
+        import types
+        jd.run_plan(now=self.now)
+        jd.closer_llm = self._saved[4]
+        offline = types.SimpleNamespace(stdout='{"type":"system","subtype":"init"}\n{"type":"system","subtype":"api_retry"}\n',
+                                        stderr="the prompt\nERROR: Reconnecting... waiting for network\n", returncode=-14)
+        online = types.SimpleNamespace(stderr="", returncode=0, stdout='{"type":"system","subtype":"init"}\n%s\n' % json.dumps(
+            {"type": "result", "is_error": False, "result": '{"done": [{"goal": 1, "why": "finished"}]}'}, separators=(",", ":")))
+        self.addCleanup(setattr, jd, "subprocess", jd.subprocess)
+        self.addCleanup(setattr, jd, "_judge_engine", jd._judge_engine)
+        jd._judge_engine = lambda: engine
+        jd.subprocess = types.SimpleNamespace(run=lambda *a, **k: offline)
+        for _ in range(2 * jd.DISTILL_FAIL_CAP):
+            jd.run_close(now=self.now)
+        store = jd.load_goals(SID)
+        self.assertFalse(store.get("closedTurns") or store.get("closeFails"), "no turn given up, no strike")
+        self.assertTrue(all("no strike" in r["note"] for r in self._errors() if r["err"] == "sweep-cut"))
+        jd._judge_engine = lambda: "claude"
+        jd.subprocess = types.SimpleNamespace(run=lambda *a, **k: online)
+        jd.run_close(now=self.now)
+        self.assertEqual(set(jd.load_goals(SID)["status"].values()), {"completed"}, "both turns judged, both cards done")
+
     def test_a_transient_cut_leaves_a_kill_streak_untouched(self):
         # the interleave decision: a storm between two kills is evidence about the API, not the prompt,
         # so it neither adds to the kill streak nor erases it — only evidence about the prompt moves the
@@ -4270,8 +4297,9 @@ class JudgeSystemPrompt(unittest.TestCase):
         self.assertIn("--safe-mode", cmd, "auto-discovered CLAUDE.md / memory / hooks are dropped")
         self.assertEqual(cmd[cmd.index("--system-prompt") + 1], "SYSTEM_PROMPT_BODY",
                          "the judge's prompt follows the --system-prompt flag")
-        self.assertEqual(cmd[cmd.index("--output-format") + 1], "json",
-                         "JSON envelope (for per-call usage logging)")
+        self.assertEqual(cmd[cmd.index("--output-format") + 1], "stream-json",
+                         "JSON events, the last the envelope (for per-call usage logging)")
+        self.assertIn("--include-partial-messages", cmd, "…with the reply's first event as it comes (_ANSWERING)")
 
 
 class JudgeClaudeBin(unittest.TestCase):
@@ -8071,6 +8099,38 @@ class FailureContract(unittest.TestCase):
         self.assertIn("heap out of memory", row["note"], "…with the stderr tail")
         self.assertFalse(Path(jd.USAGE).exists(), "a dead CLI logs no usage row")
 
+    # what the CLI has written by the time it is stopped: a request with no answer yet, and one whose reply had begun
+    ASKED = '{"type":"system","subtype":"init"}\n{"type":"system","subtype":"status","status":"requesting"}\n'
+    BEGUN = ASKED + '{"type":"stream_event","event":{"type":"message_start","message":{"role":"assistant"}}}\n{"type":"stream_ev'
+
+    def test_the_reply_is_the_result_among_the_events(self):
+        import types
+        saved, reply = jd.subprocess, "one line\u2028still the same\x85and the end"
+        end = json.dumps({"is_error": False, "result": reply, "usage": {}, "type": "result"}, ensure_ascii=False, separators=(",", ":"))
+        jd.subprocess = types.SimpleNamespace(run=lambda *a, **k: types.SimpleNamespace(
+            stdout=self.ASKED + end + '\n{"type":"system","subtype":"session_state_changed"}\n', stderr="", returncode=0))
+        try:
+            self.assertEqual(jd._judge_run("model-x", "sys", "user", judge="closer"), reply)
+        finally:
+            jd.subprocess = saved
+
+    def test_a_failure_about_the_text_is_told_from_one_that_passes(self):
+        # the index tier strikes the first and waits the second out (_call_unheard)
+        import types
+        saved = jd.subprocess
+        try:
+            for status, msg, transient in ((None, "API Error: Unable to connect to API (ENOTFOUND)", True), (529, "API Error: 529 Overloaded", True),
+                                           (400, "API Error: 400 the request body is not valid JSON", False),
+                                           (400, "Credit balance is too low", True),
+                                           (None, "API Error: the model's safeguards flagged this message.", False)):
+                env = json.dumps({"type": "result", "is_error": True, "api_error_status": status, "result": msg})
+                jd.subprocess = types.SimpleNamespace(run=lambda *a, _e=env, **k: types.SimpleNamespace(stdout=_e, stderr="", returncode=1))
+                self.assertEqual(jd._judge_run("model-x", "sys", "user", judge="captioner"), "")
+                self.assertIs(jd._judge_ctx.last_call_fail["transient"], transient, msg)
+                self.assertIs(jd._call_unheard(), transient, msg)
+        finally:
+            jd.subprocess, jd._judge_ctx.last_call_fail = saved, None
+
     def test_a_kill_is_the_alarm_signal_and_nothing_else(self):
         # second review of the kill strike (2026-09-03): the flag was stamped at the empty-output exit
         # however the process ended, so a broken install — exec failing under perl's alarm wrapper exits 0
@@ -8078,19 +8138,22 @@ class FailureContract(unittest.TestCase):
         # after three passes. A kill is the call RUNNING TO THE TIMER and nothing else: the wrapper's
         # SIGALRM landing on the child (returncode == -signal.SIGALRM) or TimeoutExpired. A clean exit of
         # any code, or any other signal, is the process ANSWERING — a crash, a refusal, a missing binary —
-        # and stays transient.
+        # and stays transient. So does an alarm before the reply began: no network, or an API that does not
+        # answer, says nothing about the prompt (2026-12-28).
         import signal
         import types
         saved_sub, saved_fsid = jd.subprocess, getattr(jd._judge_ctx, "fsid", None)
         jd._judge_ctx.fsid = "sid-rc"
-        cases = ((-signal.SIGALRM, True, "the alarm's signal: the call ran to the timer"),
-                 (1, False, "a clean nonzero exit is the process answering (a startup crash, a refusal)"),
-                 (0, False, "exit 0 with empty stdout is a failed exec under the wrapper, not a kill"),
-                 (-signal.SIGKILL, False, "another signal is not the timer"))
+        cases = ((-signal.SIGALRM, self.BEGUN, True, "the alarm's signal: the reply ran to the timer"),
+                 (-signal.SIGALRM, self.ASKED, False, "the alarm's signal, and the API had not answered"),
+                 (-signal.SIGALRM, "", False, "nor had it here"),
+                 (1, "", False, "a clean nonzero exit is the process answering (a startup crash, a refusal)"),
+                 (0, "", False, "exit 0 with empty stdout is a failed exec under the wrapper, not a kill"),
+                 (-signal.SIGKILL, self.BEGUN, False, "another signal is not the timer"))
         try:
-            for rc, kill, why in cases:
-                with self.subTest(rc=rc):
-                    res = types.SimpleNamespace(stdout="", stderr="", returncode=rc)
+            for rc, said, kill, why in cases:
+                with self.subTest(rc=rc, said=said):
+                    res = types.SimpleNamespace(stdout=said, stderr="", returncode=rc)
                     jd.subprocess = types.SimpleNamespace(run=lambda *a, _r=res, **k: _r)
                     jd._judge_ctx.last_call_fail = None
                     self.assertEqual(jd._judge_run("model-x", "sys", "user", judge="closer"), "")
@@ -8111,20 +8174,41 @@ class FailureContract(unittest.TestCase):
         jd._judge_cmd_codex = lambda model, effort, outp: ["codex-stub"]
         jd._judge_engine = lambda: "codex"
         jd._judge_ctx.fsid = "sid-cxrc"
-        cases = ((-signal.SIGALRM, True, "the alarm's signal: the call ran to the timer"),
-                 (1, False, "exit 1 with no -o file is codex answering: a refusal, an auth or network failure"),
-                 (0, False, "exit 0 with no -o file is not the timer either"),
-                 (-signal.SIGKILL, False, "another signal is not the timer"))
+        # What passes by itself codex says in its last line (0.177.1's own words here), and it waits for a network past the
+        # alarm (2026-12-28). Its stderr repeats the prompt, which may say anything.
+        prompt = "user\nthe prompt, and in it\nERROR: Reconnecting... waiting for network\n%s\n"
+        cases = ((-signal.SIGALRM, "", True, False, "the alarm's signal: the call ran to the timer"),
+                 (-signal.SIGALRM, prompt % "</turn>", True, False, "…and codex said nothing since the prompt"),
+                 (-signal.SIGALRM, prompt % "ERROR: Reconnecting... waiting for network", False, True, "still waiting for the network"),
+                 (1, "", False, False, "exit 1 with no -o file is codex answering: a refusal, a crash"),
+                 (1, prompt % "ERROR: This request was flagged by policy.", False, False, "a refusal comes back every time"),
+                 (1, prompt % "ERROR: You’ve hit your usage limit. Try again at 2:30 PM.", False, True, "a limit"),
+                 (1, prompt % "ERROR: Quota exceeded. Check your plan and billing details.", False, True, "no credit"),
+                 (1, prompt % "ERROR: exceeded retry limit, last status: 429 Too Many Requests", False, True, "a limit"),
+                 (1, prompt % "ERROR: unexpected status 401 Unauthorized: Your token has been invalidated., url: x", False, True, "a login"),
+                 (1, prompt % "ERROR: Your access token could not be refreshed. Please log out and sign in again.", False, True, "a login"),
+                 (1, prompt % "ERROR: Selected model is at capacity. Please try a different model.", False, True, "an overload"),
+                 (1, prompt % "ERROR: stream disconnected before completion: stream closed before response.completed", False, True, "a cut connection"),
+                 (1, prompt % "ERROR: stream disconnected before completion: error sending request", False, True, "a cut connection"),
+                 (1, prompt % "ERROR: unexpected status 504 Gateway Timeout: x, url: y", False, True, "a server's error"),
+                 (1, prompt % "ERROR: unexpected status 403 Forbidden: x, url: y", False, True, "a login"),
+                 (1, prompt % "ERROR: Your workspace is out of credits. Add credits to continue.", False, True, "no credit"),
+                 (1, prompt % "ERROR: You hit your spend cap set by the owner of your workspace.", False, True, "no credit"),
+                 (1, prompt % "ERROR: stream disconnected before completion: Incomplete response returned, reason: content_filter", False, False,
+                  "a filtered reply is about the text"),
+                 (0, prompt % "Warning: no last agent message; wrote empty content to x\ntokens used\n2", False, False,
+                  "exit 0 with no -o file is an empty reply, not the timer"),
+                 (-signal.SIGKILL, "", False, False, "another signal is not the timer"))
         try:
-            for rc, kill, why in cases:
-                with self.subTest(rc=rc):
-                    res = types.SimpleNamespace(stdout="", stderr="", returncode=rc)
+            for rc, said, kill, transient, why in cases:
+                with self.subTest(rc=rc, said=said[-60:]):
+                    res = types.SimpleNamespace(stdout="", stderr=said, returncode=rc)
                     jd.subprocess = types.SimpleNamespace(run=lambda *a, _r=res, **k: _r)
                     jd._judge_ctx.last_call_fail = None
                     self.assertEqual(jd._judge_run("gpt-5-test", "sys", "user", judge="closer"), "")
                     last = jd._judge_ctx.last_call_fail
                     self.assertIn("codex empty reply (exit %d)" % rc, last["note"])
-                    self.assertEqual(bool(last.get("kill")), kill, why)
+                    self.assertEqual((last.get("kill"), last.get("transient")), (kill, transient), why)
         finally:
             jd.subprocess, jd._judge_ctx.fsid, jd._judge_cmd_codex, jd._judge_engine = saved
             jd._judge_ctx.last_call_fail = None
@@ -8145,10 +8229,12 @@ class FailureContract(unittest.TestCase):
                 raise exc
             return types.SimpleNamespace(run=run)
         try:
-            jd.subprocess = raising(sp.TimeoutExpired("claude", jd.CALL_ALARM_S + 5))
-            self.assertEqual(jd._judge_run("model-x", "sys", "user", judge="closer"), "")
-            last = jd._judge_ctx.last_call_fail
-            self.assertEqual((last["note"], last.get("kill")), ("TimeoutExpired", True), "the backstop timer is a kill")
+            for said, kill in ((self.BEGUN, True), (self.ASKED, False), (None, False)):
+                jd.subprocess = raising(sp.TimeoutExpired("claude", jd.CALL_ALARM_S + 5, output=said and said.encode()))
+                self.assertEqual(jd._judge_run("model-x", "sys", "user", judge="closer"), "")
+                last = jd._judge_ctx.last_call_fail
+                self.assertEqual((last["note"], last.get("kill"), last.get("transient")), ("TimeoutExpired", kill, not kill),
+                                 "the backstop timer is a kill of a reply that had begun")
             jd.subprocess = raising(OSError("no such binary"))
             self.assertEqual(jd._judge_run("model-x", "sys", "user", judge="closer"), "")
             last = jd._judge_ctx.last_call_fail

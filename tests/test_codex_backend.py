@@ -154,6 +154,7 @@ class FakeClient:
         self.hold_open = False      # script the turn to stay open (steer/interrupt tests)
         self.compacting = False     # turn_start answers the Compact refusal while set (2026-09-19)
         self.refusal_hook = None    # run before that refusal is raised
+        self.steer_ids = []         # the id each steer carried, which the item that lands it carries back as clientId
         self._n = 0
         self._global = queue.Queue()
         self._closed = False
@@ -208,6 +209,10 @@ class FakeClient:
             {"id": "gpt-5-hidden", "displayName": "Hidden", "hidden": True}]}
 
     def _request_raw(self, method, params=None):
+        if method == "turn/steer":
+            # raw for the id the pinned turn_steer has no place for (CodexBackend._steer, 2026-12-28)
+            self.steer_ids.append(params["clientUserMessageId"])
+            return self.turn_steer(params["threadId"], params["expectedTurnId"], params["input"])
         if method != "model/list":
             raise AssertionError("the backend made an unscripted raw request: %s" % method)
         self._rec("model_list", params)
@@ -249,6 +254,9 @@ class FakeClient:
                 ("turn/completed", {"threadId": tid,
                                     "turn": {"id": turn_id, "items": [], "status": "completed"}}),
             ]
+        opener = next((p["item"] for _, p in script if (p.get("item") or {}).get("type") == "userMessage"), None)
+        if opener is not None:           # the runtime's: the opening texts' item carries the request's id (2026-12-28)
+            opener.setdefault("clientId", (params or {}).get("clientUserMessageId"))
         for m, p in script:
             q.put(note(m, p))
         if not self.hold_open and not any(m == "turn/completed" for m, _ in script):
@@ -1269,7 +1277,7 @@ class Lifecycle(unittest.TestCase):
             ("thread/tokenUsage/updated",
              {"threadId": "T-1", "turnId": "t-1",
               "tokenUsage": {"last": {"inputTokens": 900, "outputTokens": 40, "cachedInputTokens": 500,
-                                      "reasoningOutputTokens": 10, "totalTokens": 1450},
+                                      "reasoningOutputTokens": 10, "totalTokens": 940},
                              "modelContextWindow": 272000}})]]         # turn/completed(completed) follows
         self.assertTrue(be.send(sid, "run the synthetic build"))
         self.assertTrue(until(lambda: len(fake.called("turn_start")) == 1))
@@ -1278,7 +1286,7 @@ class Lifecycle(unittest.TestCase):
         end = recs()[-1]
         self.assertEqual((end["type"], end["message"]["content"], end["message"]["stop_reason"]),
                          ("assistant", [], "end_turn"))
-        self.assertEqual(end["message"]["usage"]["input_tokens"], 900, "the turn's usage lands on the end record")
+        self.assertEqual(end["message"]["usage"]["input_tokens"], 400, "the turn's usage lands on the end record")
         ms2 = max(int(time.time() * 1000), ms + 1000)
         fake.scripts = [[
             item("t-2", ms2, {"type": "userMessage", "id": "u-2", "content": [{"type": "text", "text": "now lint"}]}),
@@ -2517,6 +2525,13 @@ for i in range(20):
             self.assertNotIn('"%s"' % metadata, profile)
         self.assertIn("network = { enabled = true }", profile)
         self.assertEqual(overrides[1], 'default_permissions="romp_workspace"')
+        # Codex opens turns of its own while a goal is active, and romp follows only its own (2026-12-28)
+        self.assertEqual(overrides[2:], ("features.goals=false",))
+        # commands run in the login shell: one from Homebrew has to be in the profile, the system's own is (2026-12-28)
+        for shell, reads in (("/opt/brew/bin/bash", True), ("/bin/zsh", False)):
+            with mock.patch.object(cb.pwd, "getpwuid", return_value=SimpleNamespace(pw_shell=shell)):
+                cb._codex_config(CaptureConfig, "/opt/codex")
+            self.assertEqual('"%s" = "read"' % os.path.dirname(shell) in captured[-1]["config_overrides"][0], reads, shell)
         # the postal tools never widen the profile (2026-09-19): the serve token and the Codex registry stay
         # unmounted; a Codex session mails through kernel-serviced tool calls, not through a credential inside
         for secret in ("serve-token", "registry.json"):
@@ -2525,6 +2540,23 @@ for i in range(20):
         # default (experimental_api True, sent as capabilities.experimentalApi): the config must keep not
         # overriding it, or every thread/start would be refused rather than fail here
         self.assertNotIn("experimental_api", captured[0])
+
+    def test_a_picture_from_the_composer_goes_to_codex_as_a_picture(self):
+        # a paste is kept in romp's drops folder, which the sandbox does not open: the path alone showed the session nothing
+        be, fake, _ = build()
+        drops = be.state / "drops"
+        drops.mkdir()
+        shot, note_ = drops / "1798-shot.png", drops / "1798-notes.pdf"
+        shot.write_bytes(b"png"), note_.write_bytes(b"pdf")
+        text = "what is wrong here?\n%s\n%s\n%s" % (shot, note_, drops / "gone.png")
+        self.assertEqual(cb._inputs(text, drops), [{"type": "text", "text": text}, {"type": "localImage", "path": str(shot)}])
+        self.assertEqual(cb._inputs("see /tmp/drops/1798-shot.png", drops), [{"type": "text", "text": "see /tmp/drops/1798-shot.png"}])
+        sid = be.spawn("web", "/TESTDIR")
+        be.send(sid, text)
+        self.assertTrue(until(lambda: fake.called("turn_start") and be._session(sid).turn_id is None and be._session(sid).state == "waiting"))
+        self.assertEqual(fake.called("turn_start")[0][2], cb._inputs(text, drops))
+        said = [r["message"]["content"] for r in map(json.loads, open(be.transcript_path(sid))) if r["type"] == "user"]
+        self.assertEqual(said, [[{"type": "text", "text": text}]], "the chat has the path once, no second line for the picture")
 
     def test_model_catalog_from_app_server(self):
         be, fake, _ = build()
@@ -5660,7 +5692,7 @@ class RestartCutTurn(unittest.TestCase):
         real = be._save_registry
 
         def save(s, *, fields=(), **k):
-            if tuple(fields) == ("turn",):
+            if "turn" in fields and "launchError" not in fields:   # the turn's end, not its acknowledgement
                 raise OSError(errno.ENOSPC, "No space left on device")
             return real(s, fields=fields, **k)
         be._save_registry = save
@@ -5788,7 +5820,7 @@ class RestartCutTurn(unittest.TestCase):
         real = be._save_registry
 
         def save(s, *, fields=(), **k):
-            if tuple(fields) == ("turn",):
+            if "turn" in fields and "launchError" not in fields:   # the turn's end, not its acknowledgement
                 raise OSError(errno.ENOSPC, "No space left on device")
             return real(s, fields=fields, **k)
         be._save_registry = save
@@ -5933,6 +5965,436 @@ class RestartCutTurn(unittest.TestCase):
         self.assertIsNone(self._row(tmp, sid)["turn"])
         self.assertIsNotNone(be2.launch_error(sid))
         self.assertTrue(any("was cut by a kernel restart: ended with a notice" in l for l in logs), logs)
+
+
+LETTER = "the nightly build is green\n<!-- romp-msg-id: 17811.x -->"
+
+
+class MidTurnSends(unittest.TestCase):
+    # Codex holds a steer in memory until its next model call, and a Stop or its own exit drops it (2026-12-28, seen on
+    # runtimes 0.153.3 to 0.177.1): send() had answered True, the queue was empty, and the model never got the words.
+    class DyingClient(FakeClient):
+        TID = "01a26885-0001-7ff1-928d-19e12fca19c2"
+
+        def thread_start(self, params=None):
+            self._rec("thread_start", params)
+            return SimpleNamespace(thread=SimpleNamespace(id=self.TID), model="gpt-5-test")
+
+        def next_turn_notification(self, turn_id):
+            n = super().next_turn_notification(turn_id)
+            if isinstance(n, BaseException):               # the SDK router's shape: the dead transport's error
+                raise n
+            return n
+
+    def _open(self, prompt="run the long job"):
+        # a turn that runs a command: its prompt has landed, and it reads nothing more by itself
+        fake = self.DyingClient()
+        be, _, tmp = build(factory=lambda: fake, log=lambda m: None)
+        fake.hold_open = True
+        fake.scripts = [self._reads("t-1", prompt)]
+        sid = be.spawn("web", "/TESTDIR")
+        self.assertTrue(be.send(sid, prompt))
+        self.assertTrue(until(lambda: be._session(sid).turn_id == "t-1" and be.live_atoms(sid) == []))
+        self.addCleanup(lambda: fake.turn_queues["t-1"].put(note("turn/completed", {
+            "threadId": fake.TID, "turn": {"id": "t-1", "items": [], "status": "completed"}})))
+        return be, fake, tmp, sid
+
+    def _reads(self, turn, *texts):
+        # the script of a turn that has read what opened it, and runs on
+        return [("item/completed", {"threadId": self.DyingClient.TID, "turnId": turn, "completedAtMs": int(time.time() * 1000),
+                                    "item": {"type": "userMessage", "id": "u-0-" + turn,
+                                             "content": [{"type": "text", "text": t} for t in texts]}})]
+
+    def _read(self, fake, n, text, turn="t-1"):
+        # Codex reads steer number n: its user item, with the id the steer carried
+        fake.turn_queues[turn].put(note("item/completed", {
+            "threadId": fake.TID, "turnId": turn, "completedAtMs": int(time.time() * 1000),
+            "item": {"type": "userMessage", "id": "u-%d" % (n + 1), "clientId": fake.steer_ids[n],
+                     "content": [{"type": "text", "text": text}]}}))
+
+    def _row(self, tmp, sid):
+        return json.loads((Path(tmp) / "codex" / "registry.json").read_text())[sid]
+
+    def _kept(self, tmp, sid):
+        return [e["text"] for e in self._row(tmp, sid)["steered"]]
+
+    def _starts(self, fake):
+        return [[i["text"] for i in c[2]] for c in fake.called("turn_start")]
+
+    def _record(self, tid, *rows):
+        # Codex's own record of the thread: (role, text, millis) rows after its first
+        made = int(tid.replace("-", "")[:12], 16) / 1000
+        d = Path(os.environ["CODEX_HOME"]) / "sessions" / time.strftime("%Y/%m/%d", time.localtime(made))
+        d.mkdir(parents=True, exist_ok=True)
+        f = d / ("rollout-2026-12-11T00-00-00-%s.jsonl" % tid)
+        self.addCleanup(f.unlink)
+        f.write_text(json.dumps({"type": "session_meta", "payload": {"id": tid}}) + "\n" + "".join(
+            json.dumps({"timestamp": cb._events._iso(ms, time.time), "type": "response_item", "payload": {
+                "type": "message", "role": role, "content": [{"type": "input_text", "text": text}]}}) + "\n"
+            for role, text, ms in rows) + "{\"timestamp\": \"torn, \"user\"")
+
+    def test_a_stop_puts_what_the_turn_had_not_read_back_at_the_head_of_the_queue(self):
+        be, fake, tmp, sid = self._open(prompt="ok")
+        for text in ("ok", "ok", "only fix the typo in README", LETTER):
+            self.assertTrue(be.send(sid, text))
+        self.assertEqual(self._kept(tmp, sid), ["ok", "ok", "only fix the typo in README", LETTER], "on disk until read")
+        self._read(fake, 0, "ok")                          # the first is read; its twin and the turn's own "ok" are not it
+        self.assertTrue(until(lambda: len(self._kept(tmp, sid)) == 3), "a read message leaves the row")
+        s = be._session(sid)
+        with s.lock:                                       # one more, that Codex refused and the queue took
+            s.queue.append("last"); s.queue_ids.append("q-last")
+            be._save_registry(s, queue_append={"id": "q-last", "text": "last"})
+        fake.hold_open = False
+        self.assertTrue(be.interrupt(sid))
+        self.assertTrue(until(lambda: _lock_free(be, sid) and not be.pending_queued(sid)))
+        said = [t for start in self._starts(fake)[1:] for t in start]
+        self.assertEqual(said, ["ok", "only fix the typo in README", LETTER, "last"], "each once, in the order sent")
+        self.assertTrue(until(lambda: be.live_atoms(sid) == []), "each has its record, so no bubble is left over")
+        row = self._row(tmp, sid)
+        self.assertEqual((row["steered"], row["queue"]), ([], []))
+
+    def test_a_turn_that_read_its_messages_sends_none_again(self):
+        be, fake, tmp, sid = self._open()
+        be.send(sid, "also check the docs")
+        self._read(fake, 0, "also check the docs")
+        fake.turn_queues["t-1"].put(note("turn/completed", {"threadId": fake.TID, "turn": {"id": "t-1", "status": "completed"}}))
+        self.assertTrue(until(lambda: _lock_free(be, sid)))
+        self.assertEqual(self._starts(fake), [["run the long job"]])
+        self.assertEqual(self._kept(tmp, sid), [])
+
+    def test_a_kernel_restart_sends_what_codex_had_not_read_and_nothing_it_had(self):
+        be, fake, tmp, sid = self._open(prompt="ok")
+        t0 = int(time.time() * 1000)
+        for text in ("ok", "only fix the typo", "ok"):
+            be.send(sid, text)
+        # Codex read the first two and the kernel died before their notifications came; the prompt's own "ok" is older
+        # than every steer, an answer that says the same is no reading, and the last line is torn
+        self._record(fake.TID, ("user", "ok", t0 - 5000), ("assistant", "ok", t0 + 60000), ("user", "ok", t0 + 60000),
+                     ("user", "only fix the typo", t0 + 60001))
+        fake2 = self.DyingClient()
+        be2 = cb.CodexBackend(tmp, client_factory=lambda: fake2, log=lambda m: None)
+        self.assertTrue(until(lambda: self._starts(fake2)))
+        self.assertEqual(self._starts(fake2), [["ok"]], "the one unread message opens a turn, once")
+        self.assertTrue(until(lambda: _lock_free(be2, sid)))
+        self.assertEqual(self._kept(tmp, sid), [])
+        recs = [json.loads(line) for line in Path(be2.transcript_path(sid)).read_text().splitlines()]
+        notice = next(i for i, r in enumerate(recs) if r.get("isApiErrorMessage"))
+        self.assertEqual([t for r in recs[:notice] if r["type"] == "user" for t in be2._rec_texts(r)],
+                         ["ok", "ok", "only fix the typo"], "what it had read is in the chat, before the notice")
+
+    def test_a_dead_app_server_sends_what_codex_had_not_read_and_nothing_it_had(self):
+        be, fake, tmp, sid = self._open()
+        t0 = int(time.time() * 1000)
+        be.send(sid, "read, but its item never came"); be.send(sid, "never read")
+        self._record(fake.TID, ("user", "read, but its item never came", t0 + 60000))
+        fake.hold_open = False
+        fake.turn_queues["t-1"].put(RuntimeError("synthetic: the app-server closed stdout"))
+        self.assertTrue(until(lambda: len(self._starts(fake)) == 2 and _lock_free(be, sid)))
+        self.assertEqual(self._starts(fake)[1], ["never read"])
+
+    def test_an_ended_session_gets_none_back_and_neither_does_its_revival(self):
+        be, fake, tmp, sid = self._open()
+        be.send(sid, "too late")
+        self.assertTrue(be.kill(sid))
+        self.assertEqual((self._kept(tmp, sid), self._row(tmp, sid)["queue"]), ([], []))
+        self.assertTrue(be.resume("web", sid))
+        self.assertEqual(be.pending_queued(sid), [])
+        self.assertEqual(self._starts(fake), [["run the long job"]])
+
+    def test_a_steer_refused_because_its_turn_ended_is_queued_once(self):
+        # the turn ends while the request is out: its end has put the message back already, and send() must not again
+        be, fake, tmp, sid = self._open()
+        fake.hold_open = False
+
+        def ends_first(tid, expected_turn_id, input_items):
+            fake.turn_queues["t-1"].put(note("turn/completed", {"threadId": tid, "turn": {"id": "t-1", "status": "completed"}}))
+            self.assertTrue(until(lambda: len(self._starts(fake)) == 2))
+            raise RuntimeError("synthetic: no active turn to steer")
+        fake.turn_steer = ends_first
+        self.assertTrue(be.send(sid, "just in time"))
+        self.assertTrue(until(lambda: _lock_free(be, sid)))
+        self.assertEqual(self._starts(fake)[1:], [["just in time"]])
+
+        def refused(tid, expected_turn_id, input_items):
+            raise RuntimeError("synthetic: this turn takes no steer")
+        fake.turn_steer = refused                          # a turn that refuses and runs on: queued at once, as before
+        fake.hold_open = True
+        fake.scripts = [self._reads("t-3", "a long one")]
+        be.send(sid, "a long one"); self.assertTrue(until(lambda: be._session(sid).turn_id == "t-3" and not self._kept(tmp, sid)))
+        be.send(sid, "wait for it")
+        self.assertEqual((be.pending_queued(sid), self._kept(tmp, sid)), (["wait for it"], []))
+        fake.hold_open = False
+        be.interrupt(sid)
+        self.assertTrue(until(lambda: _lock_free(be, sid) and len(self._starts(fake)) == 4))
+
+    def test_a_message_sent_while_the_turn_is_being_started_keeps_its_place(self):
+        # it waited in the queue for the whole turn, and one sent after it was steered past it (2026-12-28)
+        fake = self.DyingClient()
+        be, _, tmp = build(factory=lambda: fake, log=lambda m: None)
+        sid = be.spawn("web", "/TESTDIR")
+        start = fake.turn_start
+
+        def typed_meanwhile(*a):
+            fake.turn_start = start
+            be.send(sid, "second")
+            return start(*a)
+        fake.turn_start = typed_meanwhile
+        fake.hold_open = True
+        fake.scripts = [self._reads("t-1", "first")]
+        be.send(sid, "first")
+        self.assertTrue(until(lambda: len(fake.steer_ids) == 1))
+        be.send(sid, "third")
+        self.assertEqual([c[3][0]["text"] for c in fake.called("turn_steer")], ["second", "third"])
+        self.assertTrue(until(lambda: self._kept(tmp, sid) == ["second", "third"]))
+        self.assertEqual(be.pending_queued(sid), [])
+        fake.hold_open = False
+        be.interrupt(sid)
+        self.assertTrue(until(lambda: _lock_free(be, sid) and len(self._starts(fake)) == 2))
+        self.assertEqual(self._starts(fake), [["first"], ["second", "third"]])
+
+    def test_a_letter_never_shares_a_record_with_what_the_user_typed(self):
+        # the app-server files a turn's whole input as one user record, and a record with a letter's marker is that letter
+        # to the chat and the board: the typed words beside it were nowhere (2026-12-28)
+        fake = self.DyingClient()
+        be, _, tmp = build(factory=lambda: fake, log=lambda m: None)
+        sid = be.spawn("web", "/TESTDIR")
+        be._ensure_worker = lambda s: None                 # hold the worker so all of them queue
+        for text in ("fix the login page", "and its test", LETTER, "thanks"):
+            be.send(sid, text)
+        be._session(sid).echoes = []                       # as after a restart, which brings back the queue alone
+        del be._ensure_worker
+        fake.hold_open = True
+        fake.scripts = [[]]
+        be.wake(sid)
+        self.assertTrue(until(lambda: len(fake.steer_ids) == 2))
+        opened = ["fix the login page", "and its test"]
+        self.assertEqual(self._starts(fake), [opened], "one speaker opens the turn")
+        self.assertEqual([c[3][0]["text"] for c in fake.called("turn_steer")], [LETTER, "thanks"], "the rest follow it in")
+        self.assertEqual(self._kept(tmp, sid), opened + [LETTER, "thanks"], "kept until read, like any mid-turn message")
+        self.assertEqual([a["_echo_text"] for a in be.live_atoms(sid)], opened + [LETTER, "thanks"], "and shown until then")
+        (method, item), = self._reads("t-1", *opened)
+        item["item"]["clientId"] = fake.called("turn_start")[0][3]["clientUserMessageId"]
+        fake.turn_queues["t-1"].put(note(method, item))
+        self.assertTrue(until(lambda: self._kept(tmp, sid) == [LETTER, "thanks"]), "one item lands all that opened the turn")
+        self._read(fake, 0, LETTER); self._read(fake, 1, "thanks")
+        self.assertTrue(until(lambda: self._kept(tmp, sid) == [] and be.live_atoms(sid) == []))
+        be.interrupt(sid)
+        self.assertTrue(until(lambda: _lock_free(be, sid)))
+        self.assertEqual(len(self._starts(fake)), 1)
+
+    def test_a_notice_of_romps_never_shares_a_record_with_what_the_user_typed(self):
+        # event_model files the whole record under romp: the typed words read as a part of the notice (2026-12-28)
+        notice = "The watch you armed fired.\n\n<!-- romp-injected --><!-- romp-system -->"
+        be, fake, tmp, sid = self._open()
+        for text in (notice, notice, "leave that, fix the login page", LETTER):
+            be.send(sid, text)
+        fake.scripts = [self._reads("t-2", notice, notice)]
+        be.interrupt(sid)
+        self.assertTrue(until(lambda: len(fake.steer_ids) == 6))
+        self.assertEqual(self._starts(fake)[1], [notice, notice])
+        self.assertEqual([c[3][0]["text"] for c in fake.called("turn_steer")][4:], ["leave that, fix the login page", LETTER])
+        fake.turn_queues["t-2"].put(note("turn/completed", {"threadId": fake.TID, "turn": {"id": "t-2", "status": "completed"}}))
+        fake.hold_open = False
+        self.assertTrue(until(lambda: _lock_free(be, sid) and not be.pending_queued(sid)))
+
+    def test_a_message_sent_as_the_turn_opens_goes_behind_what_waited(self):
+        # send() saw the open turn and steered at once, past what the worker had yet to hand over (2026-12-28)
+        fake = self.DyingClient()
+        be, _, tmp = build(factory=lambda: fake, log=lambda m: None)
+        sid = be.spawn("web", "/TESTDIR")
+        be._ensure_worker = lambda s: None
+        for text in ("typed", LETTER, "and then this"):
+            be.send(sid, text)
+        del be._ensure_worker
+        steer = fake.turn_steer
+
+        def typed_meanwhile(*a):
+            fake.turn_steer = steer
+            self.assertTrue(be.send(sid, "stop, do the other thing"))
+            return steer(*a)
+        fake.turn_steer = typed_meanwhile
+        fake.hold_open = True
+        fake.scripts = [self._reads("t-1", "typed")]
+        be.wake(sid)
+        self.assertTrue(until(lambda: len(fake.called("turn_steer")) == 3))
+        be.send(sid, "last")
+        order = [LETTER, "and then this", "stop, do the other thing", "last"]
+        self.assertEqual([c[3][0]["text"] for c in fake.called("turn_steer")], order)
+        self.assertTrue(until(lambda: self._kept(tmp, sid) == order))
+        be.kill(sid)
+
+    def _unread(self, prompt="fix the README"):
+        # a turn that compacts before it reads what opened it
+        fake = self.DyingClient()
+        be, _, tmp = build(factory=lambda: fake, log=lambda m: None)
+        fake.hold_open = True
+        fake.scripts = [[]]
+        sid = be.spawn("web", "/TESTDIR")
+        self.assertTrue(be.send(sid, prompt))
+        self.assertTrue(until(lambda: be._session(sid).turn_id == "t-1" and self._kept(tmp, sid) == [prompt]), "on disk until read")
+        fake.hold_open = False
+        return be, fake, tmp, sid
+
+    def test_a_turn_stopped_before_it_read_what_opened_it_gives_it_back(self):
+        # Codex writes the opening text into the thread once the compaction before it is done, which can take minutes: a
+        # Stop, a restart or a crash meanwhile lost the message (2026-12-28, seen on runtime 0.169.0)
+        be, fake, tmp, sid = self._unread()
+        be.send(sid, "and the docs")
+        self.assertTrue(be.interrupt(sid))
+        self.assertTrue(until(lambda: len(self._starts(fake)) == 2 and _lock_free(be, sid)))
+        self.assertEqual(self._starts(fake)[1:], [["fix the README", "and the docs"]], "once, in the order sent")
+        self.assertEqual((self._kept(tmp, sid), be.pending_queued(sid), be.live_atoms(sid)), ([], [], []))
+
+        be, fake, tmp, sid = self._unread()
+        fake.turn_queues["t-1"].put(RuntimeError("synthetic: the app-server closed stdout"))
+        self.assertTrue(until(lambda: len(self._starts(fake)) == 2 and _lock_free(be, sid)))
+        self.assertEqual(self._starts(fake)[1:], [["fix the README"]])
+
+        be, fake, tmp, sid = self._unread()
+        fake2 = self.DyingClient()
+        fake2.hold_open = True
+        fake2.scripts = [[]]
+        be2 = cb.CodexBackend(tmp, client_factory=lambda: fake2, log=lambda m: None)
+        self.assertTrue(until(lambda: self._starts(fake2) == [["fix the README"]] and be2.live_atoms(sid)))
+        self.assertEqual([a["_echo_text"] for a in be2.live_atoms(sid)], ["fix the README"], "and the chat shows it meanwhile")
+        be2.kill(sid)
+        fake.turn_queues["t-1"].put(RuntimeError("synthetic: the end of the first kernel"))
+
+    def test_what_codex_read_as_it_exited_is_in_the_chat_and_not_sent_again(self):
+        # runtime 0.177.1 takes the opening text into its own record as it stops: the model has it, so the chat must too
+        be, fake, tmp, sid = self._unread()
+        self._record(fake.TID, ("user", "fix the README", int(time.time() * 1000) + 5))
+        fake.turn_queues["t-1"].put(RuntimeError("synthetic: the app-server closed stdout"))
+        self.assertTrue(until(lambda: self._kept(tmp, sid) == [] and be._session(sid).turn_id is None and be.live_atoms(sid) == []))
+        said = [json.dumps(r["message"]["content"]) for r in _records(tmp, tid=fake.TID) if r["type"] in ("user", "assistant")]
+        self.assertEqual(["fix the README" in t for t in said], [True, False], "the message, then the notice that ends its turn")
+        self.assertEqual((self._starts(fake), be.pending_queued(sid)), ([["fix the README"]], []))
+
+    def test_a_turn_that_ran_to_its_end_never_opens_again_with_the_same_text(self):
+        # whatever became of the text: put back at every end, it would be sent for ever
+        for status in ("completed", "failed"):
+            with self.subTest(status=status):
+                be, fake, tmp, sid = self._unread()
+                fake.turn_queues["t-1"].put(note("turn/completed", {"threadId": fake.TID, "turn": {"id": "t-1", "status": status}}))
+                self.assertTrue(until(lambda: self._kept(tmp, sid) == [] and _lock_free(be, sid)))
+                self.assertEqual((self._starts(fake), be.pending_queued(sid)), ([["fix the README"]], []))
+
+    def _mailed(self, be, back=None):
+        # the kernel's hook: it notes what the backend gives back, and answers as the mail server does
+        given = []
+        be.postal_restore = lambda sid, mids: (given.append((sid, mids)), set(mids) if back is None else back())[1]
+        return given
+
+    def test_an_ended_sessions_unread_letters_go_back_to_the_mail_server(self):
+        # their senders had been told read, and nobody ever read them (2026-12-28)
+        def letter(n):
+            return "letter %d\n<!-- romp-msg-id: 1781%d.x -->" % (n, n)
+        be, fake, tmp, sid = self._open()
+        given = self._mailed(be)
+        be.send(sid, letter(1)); be.send(sid, letter(2)); be.send(sid, "typed, steered")
+        self._read(fake, 0, letter(1))                     # Codex has read the first: it stays read
+        self.assertTrue(until(lambda: letter(1) not in self._kept(tmp, sid)))
+        steer, fake.turn_steer = fake.turn_steer, None     # a turn that takes no steer: these two queue
+        be.send(sid, letter(3)); be.send(sid, "typed, queued")
+        fake.turn_steer = steer
+        self.assertTrue(be.kill(sid))
+        self.assertTrue(until(lambda: len(given) == 2))
+        self.assertEqual(given, [(sid, ["17812.x"]), (sid, ["17813.x"])], "by id, in the order they came")
+        self.assertEqual(([e["text"] for e in self._row(tmp, sid)["queue"]], self._kept(tmp, sid)), (["typed, queued"], []))
+        fake.hold_open = False
+        be.resume("web", sid)
+        self.assertTrue(until(lambda: len(self._starts(fake)) == 2 and _lock_free(be, sid)))
+        self.assertEqual(self._starts(fake)[1], ["typed, queued"], "the revive reads none of them a second time")
+        self.assertEqual([a["_echo_text"] for a in be.live_atoms(sid)], ["typed, steered"])
+
+    def test_a_letter_that_opened_a_turn_goes_back_only_if_the_turn_never_read_it(self):
+        be, fake, tmp, sid = self._unread(prompt=LETTER)
+        given = self._mailed(be)
+        be.kill(sid)
+        self.assertTrue(until(lambda: given == [(sid, ["17811.x"])]))
+        be, fake, tmp, sid = self._open(prompt=LETTER)
+        given = self._mailed(be)
+        worker = be._session(sid).worker
+        be.kill(sid)
+        self.assertTrue(until(lambda: not worker.is_alive()))
+        self.assertEqual((given, self._row(tmp, sid)["queue"]), ([], []))
+
+    def test_a_letter_the_mail_server_cannot_take_waits_for_a_revive(self):
+        def down():
+            raise OSError("synthetic: connection refused")
+        for answer in (down, set):                         # it cannot be asked; or the letter is another machine's
+            be, fake, tmp, sid = self._open()
+            given = self._mailed(be, back=answer)
+            be.send(sid, LETTER)
+            be.kill(sid)
+            self.assertTrue(until(lambda: given and be.pending_queued(sid) == [LETTER]))
+            self.assertEqual([e["text"] for e in self._row(tmp, sid)["queue"]], [LETTER])
+            fake.hold_open = False
+            be.resume("web", sid)
+            self.assertTrue(until(lambda: len(self._starts(fake)) == 2 and _lock_free(be, sid)))
+            self.assertEqual((self._starts(fake)[1], len(given)), ([LETTER], 1))
+
+    def test_a_kernel_that_stops_as_it_hands_the_letters_back_leaves_them_queued(self):
+        # each leaves the row once the mail server has it: dropped first, one asked about as the kernel stopped was nowhere
+        be, fake, tmp, sid = self._open()
+        be.send(sid, LETTER); be.send(sid, LETTER.replace("17811", "17812"))
+        rows = []
+        be.postal_restore = lambda sid_, mids: (rows.append(len(self._row(tmp, sid)["queue"])), set(mids))[1]
+        be.kill(sid)
+        self.assertTrue(until(lambda: self._row(tmp, sid)["queue"] == [] and be.pending_queued(sid) == []))
+        self.assertEqual(rows, [2, 1])
+
+    def test_a_revive_before_the_turn_has_ended_keeps_the_letters(self):
+        be, fake, tmp, sid = self._open()
+        given = self._mailed(be)
+        be.send(sid, LETTER); be.send(sid, "typed")
+        stop, fake.turn_interrupt = fake.turn_interrupt, lambda *a: None     # the interrupt takes its time
+        with mock.patch.object(cb, "WORKER_JOIN_TIMEOUT", 0.05):
+            be.kill(sid)
+        be.resume("web", sid)
+        fake.hold_open = False
+        stop(fake.TID, "t-1")
+        self.assertTrue(until(lambda: len(self._starts(fake)) == 2 and _lock_free(be, sid)))
+        self.assertEqual((self._starts(fake)[1], given), ([LETTER], []), "read once, by the revived session")
+        be.kill(sid)
+
+    def test_a_letter_whose_session_ends_under_the_request_goes_back_once(self):
+        # the end has given it back already: a refusal now would have the mail server send it anew
+        be, fake, tmp, sid = self._open()
+        given = self._mailed(be)
+
+        def ends_first(*a):
+            be.kill(sid)
+            self.assertTrue(until(lambda: given))
+            raise RuntimeError("synthetic: no active turn to steer")
+        fake.turn_steer = ends_first
+        self.assertTrue(be.send(sid, LETTER))
+        self.assertEqual((given, be.pending_queued(sid)), ([(sid, ["17811.x"])], []))
+        be.resume("web", sid)
+        self.assertEqual(len(self._starts(fake)), 1)
+
+
+class ContextBattery(unittest.TestCase):
+    def test_the_fill_outlives_a_kernel_restart_and_ends_with_a_compaction_or_a_clear(self):
+        be, fake, tmp = build(log=lambda m: None)
+        sid = be.spawn("web", "/TESTDIR")
+        def turn():
+            be.send(sid, "hello")
+            self.assertTrue(until(lambda: _lock_free(be, sid) and be.live_sessions()[sid]["context"] == 20))
+        def restarted():
+            return cb.CodexBackend(tmp, client_factory=lambda: FakeClient(), log=lambda m: None).live_sessions()[sid]["context"]
+        turn()
+        self.assertEqual(restarted(), 20, "the reading stands before the next turn")
+        self.assertEqual(be.compact(sid), "")
+        for status in ("active", "idle"):
+            fake.push_global("thread/status/changed", {"threadId": "T-1", "status": {"type": status}})
+        self.assertTrue(until(lambda: be.compacting(sid) is False))
+        self.assertIsNone(be.live_sessions()[sid]["context"], "the old fill stood after the compaction, as if nothing happened")
+        self.assertIsNone(restarted())
+        turn()
+        self.assertEqual(be.clear(sid), "")
+        self.assertIsNone(be.live_sessions()[sid]["context"])
+        self.assertIsNone(restarted(), "the cleared conversation's fill came back with the restart")
 
 
 class TurnEndsPredicate(unittest.TestCase):

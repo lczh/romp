@@ -16,7 +16,7 @@ os.environ.pop("ROMP_STATE_DIR", None)
 rows = load_source("rust_rows_for_units", os.path.join(os.path.dirname(os.path.realpath(__file__)), "test_rust_chat_rows.py"))
 ts, km, jd, fm, rsh, NOW, T0, REAL, until = rows.ts, rows.km, rows.jd, rows.fm, rows.rsh, rows.NOW, rows.T0, rows.REAL, rows.until
 MORE = ("/compact now", "/router\nplease", "<!-- romp-injected --> <!-- romp-goal-id: %s --> how is it going?", "> quoted\nand this <!-- romp-note: x --> stays <!-- a comment -->", "<!-- romp-clear-wrap --> wrap up",
-        "from a peer <!-- romp-msg-id: m1 -->", "<!-- romp-goal-id: %s -->go on with it", "word " * 900, "\u00e9\U0001f642 " * 1000, "<!-- romp-note: a > b --> kept")
+        "from a peer <!-- romp-msg-id: m1 -->", "take it over <!-- romp-msg-id: m1 --><!-- romp-msg-kind: delegate --> and a note <!-- romp-msg-id: m2 --><!-- romp-msg-kind: coordinate -->", "<!-- romp-goal-id: %s -->go on with it", "word " * 900, "\u00e9\U0001f642 " * 1000, "<!-- romp-note: a > b --> kept")
 
 
 @unittest.skipUnless(REAL.exists(), "scripts/build-rust-ext.sh was not run")
@@ -29,7 +29,7 @@ class Units(rows.ChatRows):
             q.start(); self.addCleanup(q.stop)
         (jd.STATE / "states").mkdir(exist_ok=True); jd.EPIDIR.mkdir(parents=True, exist_ok=True)
         jd.MESSAGES.parent.mkdir(parents=True, exist_ok=True)
-        jd.MESSAGES.write_text("".join(json.dumps({"id": "m1", "from": "api", "from_id": fm.API, "to": NAME, "to_id": sid, "t": T0, "kind": "delegate", "body": "from a peer"}) + "\n" for sid, NAME in fm.NAME_OF.items()))
+        jd.MESSAGES.write_text("".join(json.dumps({"id": m, "from": "api", "from_id": fm.API, "to": NAME, "to_id": sid, "t": T0, "kind": k, "body": "from a peer"}) + "\n" for m, k in (("m1", "delegate"), ("m2", "coordinate")) for sid, NAME in fm.NAME_OF.items()))
 
     def store(self, r, sid, ids):
         """Goals, some off the board, and placements: of these segments, of the same under an older or a drifted time, of others."""

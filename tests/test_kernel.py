@@ -1165,6 +1165,30 @@ class ViewBuilder(unittest.TestCase):
         finally:
             km._downtime[:] = saved
 
+    def test_a_command_that_outlives_a_host_sleep_still_reads_working(self):
+        # The lid closed for a few minutes while a session ran a long command: the CLI and its command go on after the
+        # wake, and nothing is written until the command ends. The chip and the lane read Ready and the working-on line
+        # was gone until then (2026-12-28). The backend has the turn in flight and says so; a CLI that did not live
+        # through the sleep reports no open state, and its turn is closed as above.
+        with self.tpath.open("a") as f:
+            f.write(json.dumps(uline(NOW, "run the long test suite", "uOpen", parent="a2")) + "\n")
+            f.write(json.dumps(aline(NOW + 5, "Running it.", "aRun", "uOpen", tools=("Bash",), stop="tool_use")) + "\n")
+        km._parse_cache.clear()
+        saved = list(km._downtime)
+        km._downtime.append((NOW + 100, NOW + 400))
+        try:
+            for state, says in (("working", "working"), ("picker", "needsInput"), ("idle", "ready"), ("", "ready")):
+                row = {SID: {"state": state, "since": NOW, "model": "", "effort": "", "context": None, "compactPct": None, "color": None}}
+                km._live_map = lambda: row
+                m = km.build_session(SID, NOW + 700)
+                lane = next(x for x in km.build_timeline(NOW + 700)["sessions"] if x["id"] == SID)
+                self.assertEqual((m["status"]["state"], lane["state"]), (says, says), state)
+                here = km._timeline_lane_here(SID, "web", str(self.tpath), row[SID], None, {}, NOW + 700, row)[0][0]
+                self.assertEqual(here["state"], says, "the lane made here for a page the other side draws: " + state)
+                self.assertEqual((m["ledger"]["current"] is not None, m["status"]["turnOpen"]), (says != "ready",) * 2, state)
+        finally:
+            km._downtime[:] = saved
+
     def test_open_turn_that_resumed_after_a_sleep_still_reads_working(self):
         # A long turn that BEGAN before a host sleep but kept working AFTER the machine woke must still read
         # "working" — the laptop sleeps constantly, so a multi-hour turn straddles many sleeps. The suspend
@@ -3205,7 +3229,7 @@ class ViewBuilder(unittest.TestCase):
                                "blocked": False, "cleared": False, "trail": [], "t": T0}},
                          {g1: "working"}, last=g1)
         saved = km._session_working
-        km._session_working = lambda turns: True
+        km._session_working = lambda turns, tm=None: True
         try:
             card = next(a for a in km.build_feed(NOW)["asks"] if a["itemId"] == g1)
         finally:
@@ -5449,6 +5473,22 @@ class ViewBuilder(unittest.TestCase):
         ]
         self.assertEqual(km._last_plain_user_turn_t(turns), 250)
         self.assertEqual(km._last_plain_user_turn_t([]), 0)
+        # typed into the turn a letter opened: the person's plain words, at the turn's START (2026-12-28); a card reply,
+        # a model pick, a Stop's record and an echo in there are none
+        letter = turn("m1", {"peer": None, "mid": "1.2_3.TESTHOST", "kind": ""}, "the batch is labeled", 600)
+        for text, more, t in (("keep the second", {}, 600), ("keep it <!-- romp-goal-id: x:g1 -->", {}, 250), ("/model opus", {"command": "/model"}, 250),
+                              ("[Request interrupted by user]", {}, 250), ("keep the second", {"_echo_text": "keep the second"}, 250)):
+            said = dict(turn("u5", "human", text, 650)["atoms"][0], **more)
+            self.assertEqual(km._last_plain_user_turn_t(turns + [dict(letter, atoms=letter["atoms"] + [said])]), t, text)
+        # of a restored turn no more than its opener and the person's own words are built: the feed asks this of every turn
+        rows, built = letter["atoms"] + [{"uuid": "w%d" % i, "type": "assistant", "t": 610 + i} for i in range(9)] + turn("u5", "human", "keep the second", 650)["atoms"], []
+        class Index:
+            def build(self, r):
+                built.append(r); return dict(rows[r])
+            def user_facts(self, r):
+                return {**{k: rows[r][k] for k in ("type", "uuid", "t", "author")}, "lazy": {"ir": False}, "_light": r} if rows[r]["type"] == "user" else None
+        self.assertEqual(km._last_plain_user_turn_t([dict(letter, atoms=km.em.LazyAtoms(Index(), range(len(rows))))]), 600)
+        self.assertEqual(built, [0, 10])
 
     def _blocked_store(self, **nodes_extra):
         g = "%s:gR" % SID
@@ -5487,12 +5527,12 @@ class ViewBuilder(unittest.TestCase):
         try:
             km._last_plain_user_turn_t = lambda turns: NOW - 10      # a plain reply AFTER the block (mt NOW-100)
             _clear_seg_held()                                        # no closed turn's time held from another patch
-            km._session_working = lambda turns: True                 # a turn is in flight
+            km._session_working = lambda turns, tm=None: True                 # a turn is in flight
             card = next(a for a in km.build_feed(NOW)["asks"] if a["itemId"] == g)
             self.assertEqual(card["column"], "working", "the reply moves the block to Working at once")
             self.assertFalse(card["recheck"], "a plain reply is not a TARGETED follow-up → recheck stays False")
             self.assertTrue(card["rejudging"], "the 'Re-judging…' swirl rides along in Working")
-            km._session_working = lambda turns: False                # turn ended — but the judge hasn't looked yet
+            km._session_working = lambda turns, tm=None: False                # turn ended — but the judge hasn't looked yet
             card_idle = next(a for a in km.build_feed(NOW)["asks"] if a["itemId"] == g)
             self.assertEqual(card_idle["column"], "working",
                              "a turn boundary is not new information — the card HOLDS until the judge re-examines")
@@ -5506,12 +5546,58 @@ class ViewBuilder(unittest.TestCase):
             km._last_plain_user_turn_t = lambda turns: NOW - 300     # a reply that PRE-dates the block
             self.assertIn(SID, km._FEED_SEG_HELD, "the premise: the closed turn's aggregate is held, under NOW - 10")
             _clear_seg_held()                                        # ...not the NOW - 10 an earlier build held
-            km._session_working = lambda turns: True
+            km._session_working = lambda turns, tm=None: True
             card_pre = next(a for a in km.build_feed(NOW)["asks"] if a["itemId"] == g)
             self.assertFalse(card_pre["rejudging"], "no reply since the block → nothing to re-judge")
             self.assertEqual(card_pre["column"], "needs_input")
         finally:
             km._last_plain_user_turn_t, km._session_working = saved_p, saved_w
+
+    def test_feed_an_answer_that_lands_in_a_letters_turn_moves_the_block_to_working(self):
+        # the session was busy with a letter when the user answered: the CLI takes the words into the running turn (a
+        # queued_command record), and the card stayed in Needs you, its ring on, with a second card beside it (2026-12-28).
+        # A question asked in that same turn is dated by the turn's start, so words from before it do not answer it.
+        g = self._blocked_store()                                    # blocked at NOW - 100
+        answer = {"type": "attachment", "timestamp": iso(NOW - 50), "uuid": "att1", "parentUuid": "r1",
+                  "attachment": {"type": "queued_command", "prompt": "keep the second migration"}}
+        for start, column in ((NOW - 90, "working"), (NOW - 100, "needs_input")):
+            recs = [uline(NOW - 300, "clean up the migrations", "u1"),
+                    aline(NOW - 280, "Two of them clash. Which one should I keep?", "a1", "u1"),
+                    uline(start, "the fixtures are labeled <!-- romp-msg-id: 1.2_3.TESTHOST -->", "m1", "a1", ps="sdk"),
+                    aline(start + 5, "Reading them.", "a2", "m1", tools=("Read",), stop="tool_use"),
+                    trline(start + 8, "tu_a2_0", "r1", "a2"), answer,
+                    aline(NOW - 40, "Keeping the second.", "a3", "att1", tools=("Edit",), stop="tool_use")]
+            self.tpath.write_text("\n".join(json.dumps(r) for r in recs) + "\n")
+            self._warm_tpath()
+            card = next(a for a in km.build_feed(NOW)["asks"] if a["itemId"] == g)
+            self.assertEqual((card["column"], card["rejudging"]), (column, column == "working"))
+
+    def test_feed_an_answer_that_lands_in_the_questions_own_turn_counts_while_that_turn_is_open(self):
+        # a background task's notice opens no turn: it folds into the turn that asked, and so does the answer typed while the
+        # session handles it. Counted at that turn's start, the question's own time, it was no reply (2026-12-28). Once the
+        # turn ends the judges read it anew; and a reply since the words asks for itself.
+        g = self._blocked_store()                                    # blocked at NOW - 100, the turn's start
+        def note(t, uuid, parent):
+            return dict(uline(t, "<task-notification>\n<task-id>b1</task-id>\n<status>completed</status>\n</task-notification>", uuid, parent),
+                        origin={"kind": "task-notification"})
+        def said(text):
+            return [uline(NOW - 100, "clean up the migrations", "u1"),
+                    aline(NOW - 90, "Two of them clash. Which one should I keep?", "a1", "u1"),
+                    note(NOW - 80, "n1", "a1"), aline(NOW - 75, "Reading it.", "a2", "n1", tools=("Read",), stop="tool_use"),
+                    trline(NOW - 72, "tu_a2_0", "r1", "a2"),
+                    {"type": "attachment", "timestamp": iso(NOW - 50), "uuid": "att1", "parentUuid": "r1",
+                     "attachment": {"type": "queued_command", "prompt": text}}]
+        works = [aline(NOW - 40, "Keeping the second.", "a3", "att1", tools=("Edit",), stop="tool_use")]
+        ended = [aline(NOW - 30, "Kept it. And the third?", "a4", "att1")]
+        again = ended + [note(NOW - 20, "n2", "a4"), aline(NOW - 15, "Reading it.", "a5", "n2", tools=("Read",), stop="tool_use")]
+        stopped = works + [uline(NOW - 30, "[Request interrupted by user for tool use]", "i1", "a3")]
+        for text, more, column in (("keep the second", works, "working"), ("keep the second", stopped, "needs_input"), ("keep it <!-- romp-goal-id: x:g1 -->", works, "needs_input"),
+                                   ("keep the second", ended, "needs_input"), ("keep the second", again, "needs_input")):
+            self.tpath.write_text("\n".join(json.dumps(r) for r in said(text) + more) + "\n")
+            self._warm_tpath()
+            self.assertEqual(len(km._parse_cached(str(self.tpath))["turns"]), 1, "the premise: one turn")
+            card = next(a for a in km.build_feed(NOW)["asks"] if a["itemId"] == g)
+            self.assertEqual((card["column"], card["rejudging"]), (column, column == "working"), (text, more[-1]["uuid"]))
 
     def test_feed_rejudging_ignores_a_stranded_echo_and_cannot_stick_past_a_judge_look(self):
         # REGRESSION (the user 2026-07-22): rejudging used to ALSO ride the backend send-echo, moving a card
@@ -5533,7 +5619,7 @@ class ViewBuilder(unittest.TestCase):
             # form never text-matches the typed echo, so nothing reads as a reply). Nothing arms the flip,
             # working or idle.
             km._last_plain_user_turn_t = lambda turns: NOW - 300
-            km._session_working = lambda turns: False
+            km._session_working = lambda turns, tm=None: False
             card = next(a for a in _feed()["asks"] if a["itemId"] == g)
             self.assertFalse(card["rejudging"], "a stranded echo can never arm rejudging — only a parsed reply can")
             self.assertEqual(card["column"], "needs_input",
@@ -5605,7 +5691,7 @@ class ViewBuilder(unittest.TestCase):
         try:
             km._last_plain_user_turn_t = lambda turns: NOW - 10     # a plain reply AFTER the child's block
             _clear_seg_held()                                       # no closed turn's time held from before the patch
-            km._session_working = lambda turns: False
+            km._session_working = lambda turns, tm=None: False
             card = next(a for a in km.build_feed(NOW)["asks"] if a["itemId"] == top)
             self.assertTrue(card["rejudging"], "reply not yet examined → the latch arms off the CHILD's block")
             self.assertEqual(card["column"], "working")
@@ -7389,7 +7475,7 @@ class ViewBuilder(unittest.TestCase):
         # Working — awaitingBg only covers the idle-but-held stretch.
         saved_aw, saved_w = km._session_awaiting, km._session_working
         km._session_awaiting = lambda sid, path, idle, stamp=False: {"kind": "agents", "why": "bg agents"}
-        km._session_working = lambda turns: True
+        km._session_working = lambda turns, tm=None: True
         try:
             chip = km.build_session(SID, NOW)["status"]["state"]
         finally:

@@ -179,9 +179,12 @@ pub fn last_activity(turns: &[Turn]) -> Option<Num> {
     turns.last().map(|lt| lt.end.or(lt.t).expect("a turn's end is required at load"))
 }
 
-/// kernel._session_working(turns): the last turn is open (not ended, its last atom past any trailing command atoms is
-/// not an idle span) and the host has not slept since its last activity.
-pub fn session_working(turns: &[Turn], downtime: &[(Num, Num)]) -> bool {
+/// kernel._TURN_OPEN_STATES: the states a live row reports while its turn is in flight.
+pub const TURN_OPEN_STATES: [&str; 5] = ["working", "permission", "picker", "retrying", "compacting"];
+
+/// kernel._session_working(turns, tm): the last turn is open (not ended, its last atom past any trailing command atoms is
+/// not an idle span), and the host has not slept since its last activity or `state`, the live row's, has it in flight.
+pub fn session_working(turns: &[Turn], downtime: &[(Num, Num)], state: Option<&str>) -> bool {
     let Some(lt) = turns.last() else { return false };
     let atoms = lt.atoms.as_deref().unwrap_or_default();
     let mut i = atoms.len();
@@ -191,7 +194,7 @@ pub fn session_working(turns: &[Turn], downtime: &[(Num, Num)]) -> bool {
     if lt.ended == Some(true) || (i > 0 && atoms[i - 1].kind() == "idle") {
         return false;
     }
-    !suspended_after(downtime, last_activity(turns))
+    state.is_some_and(|s| TURN_OPEN_STATES.contains(&s)) || !suspended_after(downtime, last_activity(turns))
 }
 
 /// What _open_turn_progress returns for an open last turn: `{"since": turn["t"], "toolUses": n}`.
@@ -221,8 +224,36 @@ pub fn open_turn_progress(turns: &[Turn]) -> Option<Progress> {
     Some(Progress { since: lt.t.expect("a turn's t is required at load"), tool_uses: n })
 }
 
+/// kernel._plain_words(a): the person's own words to the thread, not to one card.
+fn plain_words(x: &Atom) -> bool {
+    matches!(&x.author, Some(Some(Author::Name(n))) if n == "human")
+        && !x.echo_text.as_deref().is_some_and(py_truthy)
+        && !layer1::atom_user_text(x).is_some_and(|t| t.contains("romp-goal-id"))
+}
+
+/// Such words in a turn already running, where a Stop's record and a command stand too.
+fn typed_mid_turn(x: &Atom) -> bool {
+    plain_words(x) && !x.command.as_deref().is_some_and(py_truthy) && !layer1::is_interrupt_record(x)
+}
+
+/// kernel._open_turn_answer_t(turns): when the person last typed plain words after the newest finished reply of the last
+/// turn; 0 if they have not.
+pub fn open_turn_answer_t(turns: &[Turn]) -> Num {
+    let mut t = Num::Int(0);
+    for a in turns.last().and_then(|turn| turn.atoms.as_deref()).unwrap_or_default().iter().rev() {
+        if a.kind() == "assistant" && layer1::stop_reason(a) == Some("end_turn") {
+            return t;
+        }
+        if typed_mid_turn(a) {
+            t = py_max(t, a.t.filter(|x| x.truthy()).unwrap_or(Num::Int(0)));
+        }
+    }
+    Num::Int(0)
+}
+
 /// kernel._last_plain_user_turn_t(turns): the latest time of a turn whose anchor atom (its trigger's, else its first)
-/// is a human prompt that is not an echo and carries no `romp-goal-id` marker; 0 if none.
+/// is a human prompt that is not an echo and carries no `romp-goal-id` marker, or of one that took such words while it
+/// ran (no command, no interrupt record), by the turn's own time; 0 if none.
 pub fn last_plain_user_turn_t(turns: &[Turn]) -> Num {
     last_plain_with(turns, None)
 }
@@ -238,14 +269,17 @@ fn last_plain_with(turns: &[Turn], plant: Option<Plant>) -> Num {
         };
         // `x.get("uuid") == tuid`: with no trigger uuid, the first atom without one (an idle span) matches
         let Some(a) = atoms.iter().find(|x| x.uuid() == tuid).or(atoms.first()) else { continue };
-        let human = matches!(&a.author, Some(Some(Author::Name(n))) if n == "human");
-        if !human || a.echo_text.as_deref().is_some_and(py_truthy) || turn.echo_turn.as_ref().is_some_and(py_truthy) {
+        if turn.echo_turn.as_ref().is_some_and(py_truthy) {
             continue;
         }
-        if layer1::atom_user_text(a).is_some_and(|t| t.contains("romp-goal-id")) {
+        let at = if plain_words(a) {
+            a.t
+        } else if atoms.iter().any(typed_mid_turn) {
+            None
+        } else {
             continue;
-        }
-        let x = [a.t, turn.t].into_iter().flatten().find(|x| x.truthy()).unwrap_or(Num::Int(0));
+        };
+        let x = [at, turn.t].into_iter().flatten().find(|x| x.truthy()).unwrap_or(Num::Int(0));
         best = max_with(best, x, plant);
     }
     best
@@ -976,7 +1010,7 @@ pub fn turn_rows_json(turn: &Turn, store: Option<&Store>, plant: Option<Plant>) 
 pub fn session_json(tree: Option<&Tree>, store: Option<&Store>, downtime: &[(Num, Num)], plant: Option<Plant>) -> Out {
     let turns: Option<&[Turn]> = tree.map(|t| t.turns.as_deref().unwrap_or_default());
     let all = turns.unwrap_or_default();
-    let working = turns.is_some_and(|t| session_working(t, downtime));
+    let working = turns.is_some_and(|t| session_working(t, downtime, None));
     let suspended = if all.is_empty() { Out::Null } else { Out::Bool(suspended_after(downtime, last_activity(all))) };
     let progress = match turns.and_then(open_turn_progress) {
         None => Out::Null,
@@ -1159,15 +1193,17 @@ mod tests {
     fn working_skips_trailing_commands_and_reads_the_downtime() {
         let open = [user("u1", "100", "go"), tool("a1", "105")];
         let t = vec![turn_of(&open, "100", "110", false)];
-        assert!(session_working(&t, &[]));
-        assert!(!session_working(&t, &[(Num::Float(110.5), Num::Float(200.0))]), "asleep after the last activity");
-        assert!(session_working(&t, &[(Num::Int(110), Num::Int(200))]), "a suspension at the end is not after it");
+        assert!(session_working(&t, &[], None));
+        let slept = [(Num::Float(110.5), Num::Float(200.0))];
+        assert!(!session_working(&t, &slept, None) && !session_working(&t, &slept, Some("idle")), "asleep after the last activity");
+        assert!(session_working(&t, &slept, Some("working")), "the CLI has the turn in flight still");
+        assert!(session_working(&t, &[(Num::Int(110), Num::Int(200))], None), "a suspension at the end is not after it");
         let idle = r#"{"type": "idle", "uuid": null, "t": 106, "end": 110}"#;
         let cmd = r#"{"type": "system", "uuid": "c1", "t": 111, "command": "/model"}"#;
         let tail = vec![turn_of(&[open[0].clone(), idle.to_string(), cmd.to_string()], "100", "111", false)];
-        assert!(!session_working(&tail, &[]), "the command is skipped and the idle span ends the turn");
+        assert!(!session_working(&tail, &[], Some("working")), "the command is skipped and the idle span ends the turn");
         let ended = vec![turn_of(&open, "100", "110", true)];
-        assert!(!session_working(&ended, &[]) && !session_working(&[], &[]));
+        assert!(!session_working(&ended, &[], Some("working")) && !session_working(&[], &[], None));
         assert!(suspended_after(&[(Num::Float(0.5), Num::Int(1))], Some(Num::Float(-0.0))), "t or 0");
     }
 
@@ -1198,11 +1234,38 @@ mod tests {
     }
 
     #[test]
+    fn words_typed_into_a_running_turn_count_at_its_start() {
+        let mail = r#"{"type": "user", "uuid": "m1", "t": 20, "author": {"peer": null, "mid": "x", "kind": ""}, "message": {"content": "mail"}}"#;
+        let with = |x: String| last_plain_user_turn_t(&[turn(&format!(
+            r#"{{"atoms": [{mail}, {}, {x}], "t": 20, "end": 60, "trigger": {{"uuid": "m1"}}}}"#, tool("a1", "30")))]);
+        assert_eq!(with(user("u2", "40", "keep the second")), Num::Int(20));
+        assert_eq!(with(user("u2", "40", "x <!-- romp-goal-id: g1 -->")), Num::Int(0));
+        assert_eq!(with(user("u2", "40", "[Request interrupted by user]")), Num::Int(0));
+        assert_eq!(with(user("u2", "40", "/model").replacen('{', r#"{"command": "/model", "#, 1)), Num::Int(0));
+    }
+
+    #[test]
+    fn words_typed_after_a_finished_reply_of_the_last_turn_count_at_their_own_time() {
+        let said = |t: &str, text: &str| user("u2", t, text);
+        let with = |more: &[String]| {
+            let mut atoms = vec![user("u1", "20", "clean up"), asst("a1", "30", "Which one?")];
+            atoms.extend_from_slice(more);
+            open_turn_answer_t(&[turn_of(&atoms, "20", "60", false)])
+        };
+        assert_eq!(with(&[tool("a2", "35"), said("40", "keep the second"), tool("a3", "45")]), Num::Int(40));
+        assert_eq!(with(&[said("40", "the second"), said("41", "[Request interrupted by user]")]), Num::Int(40));
+        assert_eq!(with(&[tool("a2", "35"), said("40", "x <!-- romp-goal-id: g1 -->")]), Num::Int(0));
+        assert_eq!(with(&[said("40", "keep the second"), asst("a3", "50", "Done. And the third?")]), Num::Int(0), "a reply since: its question stands");
+        assert_eq!(open_turn_answer_t(&[turn_of(&[user("u1", "20", "go"), tool("a1", "30"), said("40", "faster")], "20", "60", false)]), Num::Int(0), "no reply yet");
+        assert_eq!(open_turn_answer_t(&[]), Num::Int(0));
+    }
+
+    #[test]
     fn no_trigger_uuid_matches_the_first_atom_without_one() {
         let idle = r#"{"type": "idle", "uuid": null, "t": 99, "end": 100}"#;
         let t = turn(&format!(r#"{{"atoms": [{}, {idle}], "t": 98, "end": 101, "trigger": null}}"#,
                               user("u1", "98", "hi")));
-        assert_eq!(last_plain_user_turn_t(&[t]), Num::Int(0), "the idle span is the anchor, not the prompt");
+        assert_eq!(last_plain_user_turn_t(&[t]), Num::Int(98), "the idle span is the anchor: the prompt counts at the turn's time");
     }
 
     #[test]

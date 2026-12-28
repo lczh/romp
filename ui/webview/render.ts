@@ -5780,8 +5780,9 @@ function citeKey(c: Citation): string {
 function apiCardSaysFor(sid: string | null): { line: string; remedy: boolean } {
   const st = apiCardStatus(sid);
   // the session's next automatic retry: the tick's own schedule for a tab, else the kernel's deadline off the status
-  // (a card painted before the first tick, and a comment thread, which the tick's schedule does not hold)
-  const next = sid ? apiRetryNext.get(sid) ?? (st?.retryNextAt ? st.retryNextAt * 1000 : undefined) : undefined;
+  // (a card painted before the first tick, a comment thread, which the tick's schedule does not hold, and a Codex session's while
+  // Claude's limit pauses the rest: the tick's schedule stands still then)
+  const next = sid ? (globalRetryPaused ? undefined : apiRetryNext.get(sid)) ?? (st?.retryNextAt ? st.retryNextAt * 1000 : undefined) : undefined;
   return apiCardSays(st, { paused: globalRetryPaused, resumeAt: globalRetryResumeAt, reason: globalRetryReason }, next, Date.now());
 }
 

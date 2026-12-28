@@ -120,7 +120,7 @@ INLINE = {
     "_body": {"BODY_CHUNKED": "Transfer-Encoding is", "BODY_TWO_LENGTHS": "body could not be read: more", "BODY_BAD_LENGTH": "body could not be read: Content-Length",
               "BODY_TOO_LARGE": "request body of", "BODY_LATE": "body could not be read: %d", "BODY_SHORT": "body could not be read: read",
               "BODY_NOT_OBJECT": "body must be a"},
-    "do_GET": {"TOKEN_REQUIRED": "token required", "BAD_ID": "missing or invalid", "NOT_FOUND": "not found"},
+    "do_GET": {"TOKEN_REQUIRED": "token required", "CANNOT_LIST": "can't tell which", "BAD_ID": "missing or invalid", "NOT_FOUND": "not found"},
     "do_POST": {"BAD_JSON": "bad json", "NO_SENDER": "sender identity", "ALREADY_RELAYED": "already relayed", "NO_FROM_ID": "missing from_id"},
     "_write_port_record": {"PORT_UNRECORDED": "the port record"},
     "_monitor": {"NOBODY_LEFT": "no romp clients"},

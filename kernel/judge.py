@@ -572,7 +572,7 @@ JUDGE_FAIL_CAP = 3                       # the same rule for every other retryin
 #                                          then quiet until the item's own event re-arms it (a turn gaining atoms,
 #                                          a top set changing). Call-level failures never count — only replies the
 #                                          model actually wrote — except calls the same item would fail again
-#                                          identically: the closer strikes a KILLED call (the timer ending it;
+#                                          identically: the closer strikes a KILLED call (the timer ending a reply;
 #                                          never an API error or a process that ended another way) against the
 #                                          turn it died on, _call_fail_kill / _close_strike, and a safeguards
 #                                          refusal of the turn; the planner's work run strikes a content refusal
@@ -957,7 +957,7 @@ def _judge_claude_bin():
             or os.path.expanduser("~/.local/bin/claude"))
 
 
-# Hard wall-clock cap on ONE judge call (perl alarm → SIGALRM, logged as "empty stdout (exit -14)").
+# Hard wall-clock cap on ONE judge call (perl alarm → SIGALRM, logged with "(exit -14)").
 # Was 45s until 2026-07-27, when an API slow patch killed a burst of healthy-but-slow calls across four
 # sessions in one morning and the coerce floor minted a card titled with the user's raw message head from
 # the wreckage. A slow call that lands beats a killed one on both cost and heal latency (the kill burns
@@ -1038,7 +1038,10 @@ def _judge_cmd(model, sys_prompt, effort=None, auth=None, tier="triage"):
     cmd = ["perl", "-e", "alarm %d; exec @ARGV" % CALL_ALARM_S, _judge_claude_bin(), "-p", "--safe-mode", "--model", model,
            "--tools", "", "--strict-mcp-config", "--mcp-config", '{"mcpServers":{}}',
            "--system-prompt", sys_prompt, "--exclude-dynamic-system-prompt-sections",
-           "--output-format", "json"]                 # stdout = {"result", "usage", "duration_ms", "total_cost_usd"}
+           # stdout: one event a line, the last {"type": "result", "result", "usage", "duration_ms", "total_cost_usd"}. The
+           # events as they come (2026-12-28), not that one object at the end: of a call the alarm ends they are all there
+           # is to tell a reply too long for the timer from an API that never answered (_ANSWERING).
+           "--output-format", "stream-json", "--verbose", "--include-partial-messages"]
     if effort:
         cmd += ["--effort", effort]
     # The per-call settings layer. `--settings` takes ONE value (a path or a JSON string), so every key the
@@ -2152,7 +2155,7 @@ def _judge_codex_bin():
                                   "site-packages" / "codex_cli_bin" / "bin" / "codex"))):
         return c
     return p
-# Hard wall-clock cap on ONE judge call (perl alarm → SIGALRM, logged as "empty stdout (exit -14)").
+# Hard wall-clock cap on ONE judge call (perl alarm → SIGALRM, logged with "(exit -14)").
 # Was 45s until 2026-07-27, when an API slow patch killed a burst of healthy-but-slow calls across four
 # sessions in one morning and the coerce floor minted a card titled with the user's raw message head from
 # the wreckage. A slow call that lands beats a killed one on both cost and heal latency (the kill burns
@@ -2321,8 +2324,19 @@ _KILL_RC = -signal.SIGALRM               # the other kill shape: the perl `alarm
 #                                          child, read as the returncode at the two empty-output exits. A clean exit of
 #                                          ANY code (0: exec failed under the wrapper — a missing binary; 1: a startup
 #                                          crash, or a codex refusal) or any other signal is the process answering:
-#                                          transient (second review, 2026-09-03 — stamped on every empty exit, a broken
+#                                          no kill (second review, 2026-09-03 — stamped on every empty exit, a broken
 #                                          install would have tombstoned every turn it touched after three passes).
+_ANSWERING = '"type":"message_start"'    # …and only of a model that had begun to answer: the API's first event of a reply,
+#                                          which the CLI passes on. With no network the CLI does not say so in time: it
+#                                          retries for about three minutes, or waits on a connection nobody takes, and
+#                                          the alarm ends it, so three offline passes gave a turn up that the model had
+#                                          never been shown (2026-12-28).
+# codex has no such word, but its last line on stderr says what stopped it (0.177.1), and these pass, whatever the prompt: no
+# network (it waits for one past the alarm), a cut connection, a server's error, a limit, no credit, a login, an overload. The last
+# line alone, for codex prints the prompt too; and not "stream disconnected" alone, which a filtered reply says as well.
+_CODEX_WAITS_RE = re.compile(r"ERROR: .*(waiting for network|usage limit|quota exceeded|status:? (429|5\d\d)|40[13] (unauthorized|"
+                             r"forbidden)|sign in again|at capacity|high demand|out of credits|spend cap|"
+                             r"before completion: (stream closed|error sending request|idle timeout))", re.I)
 
 
 # ── the Task tracking master switch's census (T404, the user 2026-09-13) ─────────────────────────
@@ -2544,7 +2558,8 @@ def _judge_run_impl(model, sys_prompt, user, effort=None, judge=None, tier="tria
                     # sweep-cut keys on, the model-health latch, and the call shape for the grep — without
                     # them an alarm-killed closer call on this engine walked on exactly as before the fix
                     _judge_ctx.last_call_fail = {"note": type(e).__name__, "model": model,
-                                                 "kill": isinstance(e, _KILL_EXC)}   # the backstop timer only
+                                                 "kill": isinstance(e, _KILL_EXC),   # the backstop timer only
+                                                 "transient": isinstance(e, OSError)}
                     _mark_call_failed(model, type(e).__name__)
                     _log_judge_error(judge or tier, fsid, "call",
                                      note="%s %s" % (type(e).__name__, _call_shape(model, sys_prompt, user, sent)))
@@ -2559,11 +2574,13 @@ def _judge_run_impl(model, sys_prompt, user, effort=None, judge=None, tier="tria
                     # dead/refused call — the -o file is the only success signal; record the evidence, and
                     # leave the same three traces the claude branch leaves (2026-09-03, see the except above)
                     fail = "codex empty reply (exit %s)" % getattr(p, "returncode", "?")
-                    _judge_ctx.last_call_fail = {"note": fail, "model": model,
-                                                 "kill": getattr(p, "returncode", None) == _KILL_RC}
-                    # ^ a KILL only if the alarm's signal ended it. This engine has no error-envelope exit: a
-                    #   usage-limit refusal, an auth or network failure all end HERE as a clean nonzero exit with
-                    #   no -o file — the process answering, transient (second review, 2026-09-03)
+                    waits = bool(_CODEX_WAITS_RE.match((p.stderr or "").strip().rsplit("\n", 1)[-1]))
+                    kill = getattr(p, "returncode", None) == _KILL_RC and not waits
+                    _judge_ctx.last_call_fail = {"note": fail, "model": model, "kill": kill, "transient": waits}
+                    # ^ a KILL only if the alarm's signal ended it (second review, 2026-09-03). This engine has no
+                    #   error-envelope exit: a limit, a login, a refusal and an empty reply all end HERE with no -o
+                    #   file. Transient is what codex itself says will pass; the rest comes back for the same text at
+                    #   every pass, so the index tier strikes it
                     _mark_call_failed(model, fail)
                     _log_judge_error(judge or tier, fsid, "call",
                                      note="%s: %s %s"
@@ -2613,8 +2630,11 @@ def _judge_run_impl(model, sys_prompt, user, effort=None, judge=None, tier="tria
             # _judge_run owns ALL call-level logging (this, the error envelope below, the rate gate above)
             # so callers never double-log: to a caller every failed call is just "", and "call" rows always
             # carry the judge's own name + fsid (pre-07-09 rows said "index"/"triage" with no session).
-            _judge_ctx.last_call_fail = {"note": type(e).__name__, "model": model,
-                                         "kill": isinstance(e, _KILL_EXC)}   # the backstop timer only (_call_fail_kill)
+            timed = isinstance(e, _KILL_EXC)              # the backstop timer only (_call_fail_kill)
+            kill = timed and _ANSWERING.encode() in (e.output or b"")
+            _judge_ctx.last_call_fail = {"note": type(e).__name__, "model": model, "kill": kill,
+                                         "transient": timed and not kill or isinstance(e, OSError)}   # no program to run; a
+            #                                                    text that cannot be encoded fails the same way every time
             _mark_call_failed(model, type(e).__name__)
             _log_judge_error(judge or tier, fsid, "call",
                              note="%s %s" % (type(e).__name__, _call_shape(model, sys_prompt, user, sent)))
@@ -2622,7 +2642,8 @@ def _judge_run_impl(model, sys_prompt, user, effort=None, judge=None, tier="tria
         recv = time.time()                            # literal wall-clock: the response is back
         out = p.stdout or ""
         try:
-            wrap = json.loads(out)
+            # the result among the events; split at "\n" alone, for a reply may hold the other line ends unescaped
+            wrap = json.loads(next((l for l in reversed(out.split("\n")) if '"type":"result"' in l), out))
             if isinstance(wrap, dict) and wrap.get("is_error"):
                 # ERROR ENVELOPE: the CLI answered, but with an error (account limit, API overload, auth),
                 # not a model reply. Its "result" is the error message — letting it through to the parsers
@@ -2633,14 +2654,19 @@ def _judge_run_impl(model, sys_prompt, user, effort=None, judge=None, tier="tria
                 msg = str(wrap.get("result") or wrap.get("subtype") or "")
                 _judge_ctx.last["reply"] = str(wrap.get("result") or "")[:2000]
                 refusal = bool(_REFUSAL_ENVELOPE_RE.search(msg))
-                _judge_ctx.last_call_fail = {"note": msg[:160], "model": model, "refusal": refusal}
+                _judge_ctx.last_call_fail = {"note": msg[:160], "model": model, "refusal": refusal,
+                                             "transient": not refusal and (wrap.get("api_error_status") != 400
+                                                                           or "credit balance" in msg.lower())}
                 # ^ `refusal` rides the stash so a CALLER can tell the two classes of failed call apart
                 #   without re-matching the text (the way `kill` does for the closer, _call_fail_kill):
                 #   a transient failure — a 529, a limit, an auth blip, a dead CLI — retries next pass and
                 #   costs no strike, since its recovery is the storm ending; a content refusal returns
                 #   identically forever, so the retrying judges strike it against the item it refused
                 #   and give up at their cap (the planner's work-run, 2026-09-23). The producer knows
-                #   the class; the readers only ask.
+                #   the class; the readers only ask. `transient` is the first class by name, for the index
+                #   tier, which strikes everything else (_call_unheard): a request the API calls malformed
+                #   (400) is about what was sent, and comes back the same way every time; only an account
+                #   out of credit answers 400 too, until some is bought.
                 if not refusal:
                     # A content refusal is the FILTER ruling on this call's CONTENT — deterministic per
                     # prompt, not model health (the 2026-08-18 closer storm: 2,955 safeguards flags on
@@ -2697,26 +2723,24 @@ def _judge_run_impl(model, sys_prompt, user, effort=None, judge=None, tier="tria
                 return wrap["result"]
         except Exception:
             pass
-        if not out.strip():
-            # DEAD CLI (2026-07-26): the subprocess ended with NOTHING on stdout — a death, not a reply.
+        if not out.strip() or getattr(p, "returncode", 0):
+            # DEAD CLI (2026-07-26): the subprocess ended with NO RESULT on stdout — a death, not a reply.
             # This used to fall through the raw-stdout fallback below as "", logged NOWHERE (no error
             # row, no usage row): a briefer that died three times overnight gave up with zero forensics,
             # and the card's warn could only GUESS its cause ("errors or timeouts"). The returncode and
             # stderr tail are the only evidence a dead CLI leaves — record them (fail loudly; a silent
             # fallback hides the very breakage we need to know about).
-            _judge_ctx.last_call_fail = {
-                "note": "the model CLI died with no output (exit %s)" % getattr(p, "returncode", "?"),
-                "model": model,
-                "kill": getattr(p, "returncode", None) == _KILL_RC}   # the alarm's signal, and nothing else: a
-            #                                                          clean exit (0: exec failed under the
-            #                                                          wrapper; 1: a startup crash) or another
-            #                                                          signal is the process answering (transient)
-            _mark_call_failed(model, _judge_ctx.last_call_fail["note"])
+            timed = getattr(p, "returncode", None) == _KILL_RC   # the alarm's signal, and nothing else: a clean exit (0:
+            #                                                      exec failed under the wrapper; 1: a startup crash) or
+            #                                                      another signal is the process answering (transient)
+            kill = timed and _ANSWERING in out            # …and an alarm before the first word is the API not answering
+            fail = "%s (exit %s)" % ("the API never began to answer" if timed and not kill else
+                                     "the model CLI died with no output", getattr(p, "returncode", "?"))
+            _judge_ctx.last_call_fail = {"note": fail, "model": model, "kill": kill, "transient": not kill}
+            _mark_call_failed(model, fail)
             _log_judge_error(judge or tier, fsid, "call",
-                             note="empty stdout (exit %s): %s %s"
-                                  % (getattr(p, "returncode", "?"),
-                                     (getattr(p, "stderr", "") or "").strip()[-200:] or "no stderr",
-                                     _call_shape(model, sys_prompt, user, sent)))
+                             note="%s: %s %s" % (fail, (getattr(p, "stderr", "") or "").strip()[-200:] or "no stderr",
+                                                 _call_shape(model, sys_prompt, user, sent)))
             return ""
         _judge_ctx.last["reply"] = _mid_elide(out)
         _mark_call_served(model)                      # a raw reply is still a served call (recovery edge)
@@ -4683,8 +4707,8 @@ def _write_caption_fails(fsid, d):
 
 
 def _caption_strike(task, struck, gave):
-    """One EMPTY capture on a CLOSED unit-set: the call actually ran (paused/rate-gated skips never
-    reach here — _judge_run's paused contract) and produced no usable caption. A closed unit's text
+    """One EMPTY capture on a CLOSED unit-set: the call actually ran (a paused or rate-gated skip and a
+    call the model never got do not reach here: _call_unheard) and produced no usable caption. A closed unit's text
     never changes, so retrying it is superstition: at CAPTION_FAIL_CAP each unit gets an EMPTY
     tombstone caption record — captioned_ids dedups it, and every reader filters on caption
     truthiness, so the unit stops costing a call without ever rendering. Re-arm is structural, not
@@ -10750,18 +10774,19 @@ def _discover_impl(now, window=None, forks=True, leaves=None):
 def _caption_call(task):
     """Caption one unit in a worker thread, tagging its session for usage logging. A 'prompt' task is the
     MESSAGE caption — a present-focused gist of the ask (gist_llm, logged as the captioner); a 'work' task
-    is the past-tense 'what got done' (caption_llm). Returns (caption, paused): paused rides out of the
+    is the past-tense 'what got done' (caption_llm). Returns (caption, unheard): unheard rides out of the
     worker thread because _judge_ctx is thread-local — the strike ledger in the main loop must never
-    count a rate-gate/pause skip as the model's empty verdict (the _judge_run paused contract)."""
-    _judge_ctx.fsid = task.get("fsid")
+    count a rate-gate/pause skip, or a call the model never got (2026-12-28: a few minutes with no network
+    left every turn that ended in them without its caption, for good), as the model's empty verdict."""
+    _judge_ctx.fsid, _judge_ctx.last_call_fail = task.get("fsid"), None
     cap = gist_llm(task["text"]) if task.get("kind") == "prompt" else caption_llm(task["text"])
-    return cap, bool(getattr(_judge_ctx, "paused", False))
+    return cap, _index_unheard(task.get("fsid"))
 
 
 def _archive_call(fsid, caps):
-    """(Re)build one session's archive in a worker thread, tagging it for usage logging."""
-    _judge_ctx.fsid = fsid
-    return archive_llm("\n".join("- " + c for c in caps))
+    """(Re)build one session's archive in a worker thread, tagging it for usage logging: (record, unheard)."""
+    _judge_ctx.fsid, _judge_ctx.last_call_fail = fsid, None
+    return archive_llm("\n".join("- " + c for c in caps)), _index_unheard(fsid)
 
 
 def run_index(now=None, budget=BUDGET, fairness=FAIRNESS, concurrency=None, verbose=False):
@@ -10776,6 +10801,22 @@ def run_index(now=None, budget=BUDGET, fairness=FAIRNESS, concurrency=None, verb
 
 
 _INDEX_CRASHED = {}     # session -> the error its caption tasks last ended in, while they do
+_INDEX_UNHEARD = {}     # the sessions whose last index call went unheard (_call_unheard), the next in line first, each with the
+#                         goes it has had. Such a call costs no strike, so these share ONE call a pass: every caption they
+#                         owe, again at every pass, would be the churn of 2026-08-18 for as long as the network or a login is
+#                         gone. The others run as ever, for they may bill another account.
+
+
+def _index_unheard(fsid):
+    """_call_unheard after an index call for this session, noted in _INDEX_UNHEARD: heard, one of the sessions in there frees
+    them all, for the network or the login is back. A skip made no call, so it puts none in and frees none."""
+    unheard = _call_unheard()
+    if not getattr(_judge_ctx, "paused", False):
+        if unheard:
+            _INDEX_UNHEARD.setdefault(fsid, 0)
+        elif fsid in _INDEX_UNHEARD:
+            _INDEX_UNHEARD.clear()
+    return unheard
 
 
 def _run_index(now=None, budget=BUDGET, fairness=FAIRNESS, concurrency=None, verbose=False):
@@ -10806,6 +10847,13 @@ def _run_index(now=None, budget=BUDGET, fairness=FAIRNESS, concurrency=None, ver
                                 "text": task["text"], "writes": undone, "t": max(w["t"] for w in undone),
                                 "live": task.get("live", False), "natoms": task.get("natoms")})
     pending.sort(key=lambda x: x["t"], reverse=True)      # most recent activity first
+    turn, go = next(iter(_INDEX_UNHEARD), None), []       # the unheard sessions' one call: the next in line gets it, for one of
+    if turn:                                              # its captions or, after the last of them, its summary
+        mine, n = [t for t in pending if t["fsid"] == turn], _INDEX_UNHEARD.pop(turn)
+        _INDEX_UNHEARD[turn] = n + 1
+        n %= len(mine) + 1
+        go = mine[n:n + 1]
+    pending = go + [t for t in pending if t["fsid"] not in _INDEX_UNHEARD]
     per_session, selected = {}, []
     for task in pending:                                  # budget/fairness caps REMOVED (None) → caption everything;
         if budget is not None and len(selected) >= budget:   # an explicit caller can still bound a pass (tests)
@@ -10824,17 +10872,17 @@ def _run_index(now=None, budget=BUDGET, fairness=FAIRNESS, concurrency=None, ver
         for fut in as_completed(futs):
             task = futs[fut]
             try:
-                cap, cap_paused = fut.result()
+                cap, unheard = fut.result()
             except Exception as e:
-                cap, cap_paused = "", True                # a crashed worker is not the model's verdict
+                cap, unheard = "", True                   # a crashed worker is not the model's verdict
                 _log_judge_error("captioner", str(task.get("fsid") or ""), "pass-crash",
                                  note=repr(e))            # …but its REASON must not vanish (T111)
             if not cap:
                 # A LIVE task retries by design (the open segment's text grows — the chunk cadence
-                # gates it) and a paused/rate-gated skip is not a verdict. A CLOSED unit's empty
+                # gates it) and a call that was not made or not heard is not a verdict. A CLOSED unit's empty
                 # capture STRIKES toward the tombstone (CAPTION_FAIL_CAP): the same unchanged input
                 # re-captioned every pass was the 2026-08-18 churn — 2,920 calls for 62 records in 2h.
-                if not task.get("live") and not cap_paused:
+                if not task.get("live") and not unheard:
                     _caption_strike(task, struck, gave)
                 continue
             if not task.get("live"):
@@ -10855,6 +10903,8 @@ def _run_index(now=None, budget=BUDGET, fairness=FAIRNESS, concurrency=None, ver
     #    captioning, so this pass's new turn captions are included) ──
     arch_tasks = []
     for fsid, path, anchor, name in fleet:
+        if fsid in _INDEX_UNHEARD and (fsid != turn or go):
+            continue                                      # it waits for its go
         caps = session_turn_captions(fsid)
         if not caps:
             continue
@@ -10878,10 +10928,12 @@ def _run_index(now=None, budget=BUDGET, fairness=FAIRNESS, concurrency=None, ver
         for fut in as_completed(futs):
             fsid, nturns = futs[fut]
             try:
-                rec = fut.result()
+                rec, unheard = fut.result()
             except Exception as e:
-                rec = None
+                rec, unheard = None, False
                 _log_judge_error("archiver", fsid, "pass-crash", note=repr(e))   # reason kept (T111)
+            if not rec and unheard:
+                continue                                  # owed as before: the turn count still differs
             if not rec:
                 # archive_llm already logged the DISTINCT error (call vs parse). Bump the per-turn-set
                 # fail counter on the EXISTING record (keeping the old headline/abstract serving the TOC)
@@ -13199,7 +13251,7 @@ def _parse_atoms_by_uuid(session, want):
 def _latch_prompt_msg_ids(session, store):
     """Stamp promptMsgId on every parentless promptUuid-bearing top whose anchor atom the parse holds: the id of the
     DELEGATE-kind postal marker its delivery text carries (em.postal_pairs pairs each id with the kind declared after
-    it; the last delegate when a drained inbox holds several, the rule author_of applies to the delivery's peer), or ""
+    it; the last delegate when a drained inbox holds several, the rule _seg_handover applies to the delivery), or ""
     when it carries no delegate (checked: a batched inbox whose first mail is a peer's coordinate and whose second the
     manager's dispatch is the manager's, and a delivery with no dispatch in it leaves _delegator_of its fallback, the
     newest delegate at or before the mint whose relation stands, its own top open at the mint, walking past a stray
@@ -17173,7 +17225,10 @@ def _close_content(turn):
 
 def _call_fail_kill(last):
     """True when `last`, _judge_run's per-thread failure stash, records a KILL: the call RAN TO THE TIMER,
-    and nothing else (review finds, 2026-09-03, twice). Two shapes, both stamped by _judge_run as
+    and nothing else (review finds, 2026-09-03, twice), WHILE THE MODEL WAS ANSWERING (2026-12-28: with no
+    network the CLI waits and retries past the timer, and three such calls gave a turn up that no model had
+    been shown; the CLI's events say whether the reply had begun, _ANSWERING, and codex's last line that it was
+    still waiting for the network, _CODEX_WAITS_RE). Two shapes, both stamped by _judge_run as
     `kill: True` and read here as that flag alone — never a match on note text: the perl `alarm`
     wrapper's SIGALRM landing on the exec'd child, seen as returncode == -signal.SIGALRM (_KILL_RC) at the
     two empty-output exits (the claude dead-CLI exit, the codex empty-reply exit); and
@@ -17184,13 +17239,22 @@ def _call_fail_kill(last):
     else is the API or the process ANSWERING, with an error in place of a reply, and says nothing about
     the prompt: an error envelope (a 529, an auth error, a 429); a clean exit of any code with empty
     output (0: exec failed under the wrapper — a missing binary; 1: a startup crash, or on codex — which
-    has no envelope exit — a usage-limit refusal, an auth or network failure); any other signal; any other
+    has no envelope exit — a usage-limit refusal or an auth failure); any other signal; any other
     exception. Those stamp no flag and read transient here: they still cut the session's walk, loudly, and
     leave no strike — their recovery is the storm ending or the install being fixed, and struck against a
     turn, either would adopt a live turn for good after three passes (an end-known turn of a live session
     never grows). Only kills are struck (_close_strike, the cut arm of _close_session). The producer knows
     the class; this reader only asks."""
     return isinstance(last, dict) and bool(last.get("kill"))
+
+
+def _call_unheard():
+    """True when this thread's last call says nothing about what it asked: it was never sent (a pause, the rate gate), or it
+    failed in a way whose recovery is not in the text (_judge_run's `transient`: no network, an overload, a login that
+    ran out, no credit, a Claude CLI that will not start). The index tier's strikes are for the rest: an empty or rejected
+    reply, a refusal, a kill. Read after a call made with a cleared stash: last_call_fail None."""
+    last = getattr(_judge_ctx, "last_call_fail", None)
+    return bool(getattr(_judge_ctx, "paused", False) or isinstance(last, dict) and last.get("transient"))
 
 
 def _close_strike(rec, fp, kind):
@@ -20080,10 +20144,33 @@ COURIER_SYS = (
     "off) are process words, not the outcome. Output only the JSON object.")
 
 
+def _seg_handover(seg):
+    """(sender_sid, msg_id) of the last letter in a delivery that handed work over to THIS session, when the
+    letter its author names is none; else None. Mail that waited together arrives as one text (more than six
+    letters in a burst, a turn that ran long), and its author is the last letter's: when that was a note or a
+    question the delivery was filed fyi, and a handover before it reached neither board (2026-12-28). Which
+    letters are handovers to this session is the postal log's word (_delegate_sender, the rule
+    _latch_prompt_msg_ids goes by): a dispatch quoted in another letter's body, its marker with it, is none, to
+    whomever it went; a letter that only names one's id quotes nothing. The ids are read off the atom, so no old
+    body is loaded; an author with no known sender stays one. Mirrors _seg_peer's trigger lookup."""
+    atoms = seg.get("atoms") or []
+    trig = next((a for a in atoms if a.get("uuid") == seg.get("trigger")), None) or (atoms[0] if atoms else {})
+    author = trig.get("author")
+    if not (isinstance(author, dict) and author.get("peer")) or author.get("kind") == "delegate":
+        return None
+    mids = em.atom_mids(trig)
+    for m in reversed(mids) if len(mids) > 1 else ():
+        frm = _delegate_sender(m, trig.get("session_id"))
+        if frm and not any(m in em.postal_mids(_postal_row(o)[3]) for o in mids if o != m):
+            return frm, m
+    return None
+
+
 def _seg_peer(seg):
     """(sender_sid, msg_id) if this segment was triggered by a peer (postal) message, else None.
     sender_sid = the peer atom's author.peer (the sender's rompUuid); msg_id from the postal marker in
-    the delivered body. The courier's discriminator AND the planner's skip test."""
+    the delivered body; of several letters in one delivery, the handover's (_seg_handover). The courier's
+    discriminator AND the planner's skip test."""
     atoms = seg.get("atoms") or []
     trig = next((a for a in atoms if a.get("uuid") == seg.get("trigger")), None) or (atoms[0] if atoms else None)
     if not trig:
@@ -20091,6 +20178,9 @@ def _seg_peer(seg):
     author = trig.get("author")
     if not isinstance(author, dict):
         return None
+    hand = _seg_handover(seg)
+    if hand:
+        return hand
     # The id the AUTHOR resolved, not a fresh scan: a drain concatenates every pending message into
     # one text, so re-scanning here picked the first message's id while author_of had picked the
     # last one's peer — pairing one peer with another's message. Older atoms (built before the
@@ -20119,6 +20209,8 @@ def _seg_peer_kind(seg):
     # ""), and treating it as "no marker here" would send this back to a rescan that returns a
     # DIFFERENT message's kind. A coordinate/question read off the wrong message files the segment
     # fyi with no courier call at all, so a real handover in it is never tracked.
+    if _seg_handover(seg):
+        return "delegate"
     author = trig.get("author")
     if isinstance(author, dict) and author.get("mid"):
         return author.get("kind") or ""
@@ -21598,7 +21690,11 @@ def run_courier(now=None, sessions_cap=PLAN_SESSIONS, concurrency=None, verbose=
                         #                                    plain work unit there instead — a '#d' nothing places
                         #                                    wedges auto-nudge's placement gate, 2026-08-16).
                         continue
-                    pending.append((seg["t"], fsid, seg["id"], _unit_text(seg["atoms"]), pm[1], pm[0],
+                    # of several letters the handover's own words: the middle of a long delivery is cut out of the
+                    # unit's text, and the model was asked about a handover it could not see (2026-12-28)
+                    hand = _seg_peer_kind(seg) == "delegate" and any(len(em.atom_mids(a)) > 1 for a in seg["atoms"] if a.get("uuid") == seg.get("trigger"))
+                    text = _shape(hand and _postal_row(pm[1])[3] or "", 1200, 1800) or _unit_text(seg["atoms"])
+                    pending.append((seg["t"], fsid, seg["id"], text, pm[1], pm[0],
                                     _seg_peer_kind(seg), _seg_anchor(seg), str(path)))
         except Exception as e:                         # the settle, the floor or the walk raised: this session's row,
             #                                            never the tier's. Outside this boundary one session's raise

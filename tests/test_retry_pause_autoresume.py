@@ -482,6 +482,15 @@ class SpendPauseLift(_SpendWorld):
         self.assertEqual(states, ["paused"] * 8, "a login session's output says nothing about the key's cap")
         self.assertEqual([(m["state"], m["text"]) for a, m in self.sent],
                          [("paused", "paused · spend cap · 1 waiting")], "one frame across eight cycles")
+
+    def test_a_codex_session_s_answer_is_no_word_on_claude_s_cap(self):
+        # its row names no billing, so it read as the machine's own, and its retried turn lifted the pause (2026-12-28)
+        self.live[SID_LOGIN] = {"state": "idle", "backend": "codex"}
+        states = []
+        for i in range(3):
+            self._append(self.api, _out_line(self.now + i), self.now + i)
+            states.append(self._cycle(int(self.now) + i, self.live))
+        self.assertEqual(states, ["paused"] * 3)
         self.assertEqual((km._retry_pause_reason(), km._retry_pause_bills()), ("spend", "key"))
 
     def test_the_capped_session_s_own_output_lifts_it_once(self):

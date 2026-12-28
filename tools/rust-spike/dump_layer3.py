@@ -351,6 +351,12 @@ def edge_cases(km, l2):
         tree(closed([u("u1", 100, author="sdk")]), closed([u("u2", 200, author="romp")]),
              closed([u("u3", 300, author={"peer": "s002", "host": "TESTHOST"})]),
              closed([u("u4", 400, author="system")]), closed([u("u5", 450, author="Human")])))
+    letter = u("m1", 200, "the batch is labeled", author={"peer": "s002", "host": "TESTHOST"})
+    add("words typed into a turn a letter opened count at its start", tree(
+        closed([u("u1", 100)]), open_turn([letter, tool("a1", 210), u("u2", 250, "keep the second"), tool("a2", 260)], end=270)))
+    add("a card reply, a command, a Stop and an echo inside such a turn do not", tree(closed([u("u1", 100)]), open_turn([
+        letter, u("u2", 250, "x <!-- romp-goal-id: s1:g1 -->"), u("u3", 251, "/model opus", command="/model"),
+        u("u4", 252, "[Request interrupted by user]"), u("u5", 253, "hi", _echo_text="hi")], end=270)))
     add("the trigger names a later atom", tree(closed([u("u1", 100, author="sdk"), u("u2", 150)], trigger={"uuid": "u2"})))
     add("the trigger names an sdk atom after a human one",
         tree(closed([u("u1", 100), u("u2", 150, author="sdk")], trigger={"uuid": "u2"})))

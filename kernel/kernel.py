@@ -2091,12 +2091,16 @@ def _open_turn_progress(turns):
     return {"since": lt.get("t"), "toolUses": n}
 
 
-def _session_working(turns):
+def _session_working(turns, tm=None):
     """Whether a session is ACTIVELY WORKING — the single source of truth for the working signal (the yellow
     dot on every surface, the auto-nudge orphan check). Derived from the EVENT MODEL: its last turn is OPEN
     (not ended, not idle-terminated) and its last activity isn't stranded before a host sleep (frozen, not
     working). NOT a backend's live row — a backend is just one way to run a session, so the working signal
-    must not depend on it; the transcript is backend-agnostic (the user 2026-06-22)."""
+    must not depend on it; the transcript is backend-agnostic (the user 2026-06-22). The one thing a live row
+    (`tm`) says here is that the CLI lived through the sleep: a turn it still has in flight goes on after the
+    wake, though nothing is written until its command ends (2026-12-28: a session inside a long test run read
+    Ready once the lid opened, and one that had asked to end itself was killed in the middle of the command).
+    The surfaces, the end-on-idle sweep and the held queue's belt hand it over; the jobs keyed on files alone do not."""
     if not turns:
         return False
     lt = turns[-1]
@@ -2115,7 +2119,7 @@ def _session_working(turns):
         i -= 1
     if lt.get("ended") or (i >= 0 and atoms[i].get("type") == "idle"):
         return False
-    return not _suspended_after(lt.get("end", lt.get("t")))
+    return (tm or {}).get("state") in _TURN_OPEN_STATES or not _suspended_after(lt.get("end", lt.get("t")))
 
 
 def _turn_romp_injected(turn):
@@ -2580,6 +2584,11 @@ def _last_human_msg_t(turns):
     return last
 
 
+def _plain_words(a):
+    """The person's own words to the thread, not to one card (a nudge or a typed card-reply carries the marker)."""
+    return a.get("author") == "human" and not a.get("_echo_text") and "romp-goal-id" not in (_atom_user_text(a) or "")
+
+
 def _last_plain_user_turn_t(turns):
     """Timestamp of the most recent GENUINE PLAIN human prompt on this thread — a turn whose trigger atom
     is author 'human' AND carries no `romp-goal-id` marker. That marker rides on BOTH a romp nudge and a
@@ -2587,19 +2596,46 @@ def _last_plain_user_turn_t(turns):
     talking on the thread, not answering one specific card. The feed's re-check derivation uses this: a
     plain reply after a soft block de-urgents that session's blocks (you've re-engaged, so you're no longer
     the bottleneck), while a targeted card-reply de-urgents only its own card via followupPending. 0 if
-    none. (the user 2026-06-27.)"""
+    none. (the user 2026-06-27.)
+
+    Words the person typed into a RUNNING turn count too (2026-12-28): an answer sent while the session was busy
+    with a letter lands inside the turn the letter opened, and read by the opener alone it was no reply, so the
+    card stayed in Needs you. They count at the turn's START, as a question asked in that same turn is dated: one
+    asked after the words, at the turn's end, still needs its answer. (_open_turn_answer_t reads the answer to a
+    question of the open turn itself.)"""
     best = 0
     for turn in turns or []:
         atoms = turn.get("atoms") or []
         trig = turn.get("trigger") or {}
         tuid = trig.get("uuid") if isinstance(trig, dict) else trig
         a = next((x for x in atoms if x.get("uuid") == tuid), None) or (atoms[0] if atoms else None)
-        if not a or a.get("author") != "human" or a.get("_echo_text") or turn.get("echoTurn"):
+        if not a or turn.get("echoTurn"):
             continue    # an echo (a send the transcript never took; since T344 placed by time) is never a prompt turn
-        if "romp-goal-id" in (_atom_user_text(a) or ""):   # a nudge / typed card-reply → targeted, not a plain reply
+        if _plain_words(a):
+            best = max(best, a.get("t") or turn.get("t") or 0)
             continue
-        best = max(best, a.get("t") or turn.get("t") or 0)
+        # of a pre-cut turn's messages only the person's are built (em.passing's reason): the feed asks this of every turn
+        for i, x in (atoms.user_facts() if isinstance(atoms, em.LazyAtoms) else enumerate(atoms)):
+            if x.get("author") == "human" and not em.is_interrupt_record(x) and not atoms[i].get("command") and _plain_words(atoms[i]):
+                best = max(best, turn.get("t") or 0)       # (a Stop's record and a model pick mid-turn are no words)
+                break
     return best
+
+
+def _open_turn_answer_t(turns):
+    """When the person last typed plain words after the newest FINISHED reply of the last turn, 0 if they have not. For a
+    session at work: a background task's notice opens no turn, it folds into the one that asked, so an answer typed
+    while the session handles the notice stands in the question's own turn, whose start is the question's time
+    (2026-12-28: the card stayed in Needs you, with a second card for the answer beside it). Read only while that turn
+    is open: once it ends the closer judges it again, and the unblocker's watermark, a turn's start, would never reach
+    this time and let the card out of Working."""
+    t = 0
+    for a in reversed(turns[-1].get("atoms") or []):
+        if a.get("type") == "assistant" and em._stop_reason(a) == "end_turn":
+            return t
+        if _plain_words(a) and not a.get("command") and not em.is_interrupt_record(a):
+            t = max(t, a.get("t") or 0)
+    return 0
 
 
 def _awake_spans(start, end, acts=None):
@@ -13284,8 +13320,9 @@ def _on_paused_billing(tm, bills):
     other one is servable, its input held by nothing but its own record (_spend_record_stands). A pause that records no
     billing (written before it was recorded) covers every session, as it always did. The side is the CLI's own report
     first (authLive), which the backend keeps until a switch lands, so a session whose new pick still waits for its
-    relaunch reads as the account its running CLI serves it on."""
-    return not bills or _bills_side(tm) == bills
+    relaunch reads as the account its running CLI serves it on. Never a Codex session: its calls bill the ChatGPT plan, and
+    its row says nothing about billing, so its answer read as proof that Claude's cap was gone (2026-12-28)."""
+    return (tm or {}).get("backend") != "codex" and (not bills or _bills_side(tm) == bills)
 
 
 def _auto_resume_retry(now, live_map):
@@ -16508,7 +16545,7 @@ def _turn_open(sid, turns, tm=None, anchor=""):
         if a[0] and (not st or (a[1] or 0) > (t or 0)):
             st, t, cut = a
     if not st:
-        return _session_working(turns)
+        return _session_working(turns, tm)
     if cut or st not in _TURN_OPEN_STATES:
         return False
     if _session_working(turns):
@@ -24930,7 +24967,8 @@ def _codex():
                     # the six postal tools every Codex thread carries as dynamic tools, serviced here over loopback
                     # AS the calling session (2026-09-19): the kernel holds the token and knows the sid; the model
                     # sees a tool, never a credential. None when STATE/codex-postal-tools says off (default on)
-                    postal=(_codex_postal_call if _codex_postal_tools_on() else None))
+                    postal=(_codex_postal_call if _codex_postal_tools_on() else None),
+                    postal_restore=_bus_restore_mail)      # the letters a session was ended with, as the SDK backend's
             except Exception:
                 sys.stderr.write("codex-backend unavailable: %s\n" % traceback.format_exc())
                 _codex_backend = False
@@ -25472,14 +25510,16 @@ def _fire_api_retry(sid, be, manual=False, served=None):
     nothing to pace in one retry per record. A thread the person stopped, an unreadable stop ledger, a retry
     still queued and the one retry per record all hold it as they hold every automatic retry.
 
-    The GATE block is for the AUTO path only: a global pause or a thread the user interrupted must not
-    relapse into the storm, nor may a thread whose stop the kernel cannot currently READ (the suppression
-    ledger unreadable with no proved copy behind it reads every stop as absent; _retry_suppress_unknown
+    The GATE block is for the AUTO path only: a global pause (for a Codex session, only one the person set)
+    or a thread the user interrupted must not relapse into the storm, nor may a thread whose stop the kernel
+    cannot currently READ (the suppression ledger unreadable with no proved copy behind it reads every stop as absent; _retry_suppress_unknown
     holds the auto path until it reads again). A MANUAL Retry-now is an explicit one-shot override: it
     ALWAYS fires so the button is never a dead no-op on a suppressed/paused thread (the user 2026-07-06).
     It fires ONE retry without clearing the suppression, so it doesn't re-arm the auto-loop the user turned off."""
     if not manual and (_retry_paused_on() or _session_retry_suppressed(sid)):
-        if served is None or _session_retry_suppressed(sid):
+        # a pause Claude's own limit or spend cap set holds no Codex session (_limit_hold's rule); one the person set does
+        exempt = be is _codex_backend and bool(_retry_pause_reason())
+        if _session_retry_suppressed(sid) or (served is None and not exempt):
             return
     if not manual and _retry_suppress_unknown():
         _jobs_gate_owe("suppressUnknown")                 # (the jobs pass's gate, shadow: the ledger's next read is the event)
@@ -25998,17 +26038,36 @@ def _predict_working(flavor, ids=None, sid=None):
     client NOW to predict the named card(s) into Working, instead of leaving the other views to wait out the
     rebuild+push round trip. Prediction only: the client runs the same optimistic machinery as its own
     buttons (revert window included) and the next authoritative push reconciles it. An ANSWER names no card —
-    resolve the session's live-blocked card(s) from the LAST BUILT feed payload, the authoritative record of
-    which card(s) the live picker/permission floor sat on (pre-answer by definition: exactly the cards about
-    to unblock). apiError floors are excluded — an answer doesn't lift those."""
-    if ids is None:
-        feed = _built_feed[1] or {}
-        ids = [a.get("itemId") for a in (feed.get("asks") or [])
-               if a.get("sid") == sid and a.get("column") == "needs_input"
-               and (a.get("blocked") or {}).get("state") in _NEEDS_INPUT_STATES]
-    ids = [i for i in ids if i]
+    resolve the session's live-blocked card(s) (_prompt_cards)."""
+    ids = _prompt_cards(sid) if ids is None else [i for i in ids if i]
     if ids:
         _send_to_app("feed", {"type": "cardPredict", "ids": ids, "flavor": flavor})
+
+
+def _prompt_cards(sid):
+    """The session's live-blocked card(s), from the LAST BUILT feed payload: the authoritative record of which card(s)
+    the live picker/permission floor sat on (pre-answer by definition: exactly the cards about to unblock). apiError
+    floors are excluded — an answer doesn't lift those."""
+    return [a["itemId"] for a in ((_built_feed[1] or {}).get("asks") or [])
+            if a.get("itemId") and a.get("sid") == sid and a.get("column") == "needs_input"
+            and (a.get("blocked") or {}).get("state") in _NEEDS_INPUT_STATES]
+
+
+def _prompt_answered(sid):
+    """The person's answer to a live prompt was delivered, the last one of its questions: every feed view moves the card
+    now, and what was announced of it is spent, so the next prompt that stops the session on that card is announced
+    again (2026-12-28: the second question of a long piece of work, and a permission prompt after it, were told
+    nowhere, and the session waited until the user happened to look). The next one may stand the moment this one is
+    answered, the card never out of its column: the entry's `prompt` tells the two apart (_feed_notifications_diff). A
+    picker or a permission answer writes no row in the override journal, so _notify_user_acted_since cannot see it. A
+    new snapshot, as the sweep's: the last one is what the file is compared with."""
+    _predict_working("answer", sid=sid)
+    with _notify_prev_lock:
+        prev = _NOTIFY_PREV[0] or {}
+        spent = {i: dict(prev[i], announced=None, announcedAt=None) for i in _prompt_cards(sid)
+                 if i in prev and prev[i].get("announced") == prev[i].get("column")}
+        if spent:
+            _NOTIFY_PREV[0] = {**prev, **spent}
 
 
 def _ack_card_move(ids, ok, why=""):
@@ -26421,7 +26480,7 @@ def _drive(msg, client):
         # check BEFORE answering (current_ask still holds this sub-question), suppress the flip if more remain.
         _mid = _picker_mid_series(sid)
         if be.on_ask(sid, "answer", msg["target"]):   # the DELIVERY outcome gates the flip (T214)
-            if not _mid: _predict_working("answer", sid=sid)
+            if not _mid: _prompt_answered(sid)
         else:
             _ask_lost(sid, client)
         _mark_views_dirty()
@@ -26430,14 +26489,14 @@ def _drive(msg, client):
     elif t == "submitAsk":
         _mid = _picker_mid_series(sid)                     # mid-series multi-question submit → hold the card (see answerAsk)
         if be.on_ask(sid, "submit"):
-            if not _mid: _predict_working("answer", sid=sid)
+            if not _mid: _prompt_answered(sid)
         else:
             _ask_lost(sid, client)
         _mark_views_dirty()
     elif t == "addCustomAsk" and msg.get("text"):
         _mid = _picker_mid_series(sid)
         if be.on_ask(sid, "custom", str(msg["text"])):
-            if not _mid: _predict_working("answer", sid=sid)
+            if not _mid: _prompt_answered(sid)
         else:
             _ask_lost(sid, client)
         _mark_views_dirty()
@@ -26446,7 +26505,7 @@ def _drive(msg, client):
     elif t == "askText" and msg.get("text"):
         _mid = _picker_mid_series(sid)
         if be.on_ask(sid, "text", str(msg["text"])):
-            if not _mid: _predict_working("answer", sid=sid)
+            if not _mid: _prompt_answered(sid)
         else:
             _ask_lost(sid, client)
         _mark_views_dirty()
@@ -36596,20 +36655,20 @@ def _end_on_idle_save(reqs):
     _atomic_write(jd.STATE / "end-on-idle.json", json.dumps(sorted(reqs)))
 
 
-def _thread_running(sid):
-    """Whether `sid` is a comment thread whose CLI runs now. The live map leaves every thread out (live_sessions keeps
-    them off tabs, lanes and the feed), so a thread's absence from it says nothing about whether it runs. Read from the
-    backend now (Sessions.thread_live for the thread's parent), not from the pusher's thread live map, which holds only
-    the threads of the sessions open as tabs."""
+def _thread_row(sid):
+    """The live row of `sid` when it is a comment thread whose CLI runs now, else None. The live map leaves every
+    thread out (live_sessions keeps them off tabs, lanes and the feed), so a thread's absence from it says nothing
+    about whether it runs. Read from the backend now (Sessions.thread_live for the thread's parent), not from the
+    pusher's thread live map, which holds only the threads of the sessions open as tabs."""
     parent = _comment_thread_parent(Sessions.backend_for(sid), sid)
-    return bool(parent) and str(sid) in Sessions.thread_live({parent})
+    return Sessions.thread_live({parent}).get(str(sid)) if parent else None
 
 
 def _end_on_idle_sweep(now, live_map):
     """Kill each end-on-idle sid once its turn settles — the same clean path as the dashboard × /
     the immediate /end route (intentional death, no reviver, tab closed). A sid already dead by any
     other path just retires its request. A comment thread is never in the live map, so it counts
-    as dead only when its CLI is not running (_thread_running): before that check, a thread that
+    as dead only when its CLI is not running (_thread_row): before that check, a thread that
     ran `romp end self` was told its end was deferred and then had the request dropped at the
     first pass, still running (2026-11-01)."""
     reqs = _end_on_idle_load()
@@ -36617,12 +36676,15 @@ def _end_on_idle_sweep(now, live_map):
         return
     changed = False
     for sid in sorted(reqs):
-        if live_map.get(sid) is None and not _thread_running(sid):   # already dead → the request is spent
+        row = live_map.get(sid)
+        if row is None:
+            row = _thread_row(sid)
+        if row is None:                              # already dead → the request is spent
             reqs.discard(sid); changed = True
             continue
         try:
             ps = _parse(_path_of(sid) or "", sid, now)
-            if _session_working(ps.get("turns") or []):
+            if _session_working(ps.get("turns") or [], row):
                 continue                             # the turn it asked from is still open — its end is the event
         except Exception:
             continue
@@ -37974,7 +38036,8 @@ def _session_awaiting(sid, path, idle, stamp=False):
       2. the JUDGE's durable ⏳ stamp (_session_stamp_full), OPT-IN via stamp=True — the closer's awaiting
          verdict, materialized in the goal store, so it OUTLIVES a kernel restart (sources 0-1 die with the
          backend, which is how a genuinely-waiting session read 'stalled'). LIVE-only: a dormant session's
-         dispatched work died with its CLI, so a stale stamp must not resurrect it. Only the SESSION-scoped
+         dispatched work died with its CLI, so a stale stamp must not resurrect it. And never over an API error
+         the session is stopped on (_api_error), which this source and 2.5 yield to. Only the SESSION-scoped
          display consumers pass stamp=True (the rail chip / chat-view chip / timeline lane, each ONE indicator
          per session, for which "the session is awaiting" is the right summary). The FEED does NOT: it scopes
          the stamp per goal via _goal_awaiting_stamp, so a stamp on one goal never floors its siblings to
@@ -38033,6 +38096,11 @@ def _session_awaiting(sid, path, idle, stamp=False):
         y = _owned_yield_why(sid, path)
         if y:
             return {"kind": "task", "why": y, "since": None, "count": 1, "items": []}   # a live owned dispatch — in-harness work (no single event time to show; the yield names no row)
+        # Stopped on an API error with nothing of its own running: the session is BLOCKED, whatever wait was written
+        # down before the turn that died (a dead turn files nothing, so the mark stands). The feed reads no stamp here
+        # and said so; the chip, the chat and the lane said Awaiting, and the chat drew no error card (2026-12-28).
+        if _api_error(path):
+            return None
         _gid, _at, st_why, st_kind, st_peers = _session_stamp_full(sid)
         if st_why:
             out = {"kind": st_kind, "why": st_why, "since": _at or None,   # the judge's own classification rides the stamp, with its awaitingAt
@@ -41537,6 +41605,7 @@ def _postal_index():
                         # row from before the field existed, whose sender could be either (2026-09-06)
                         "fromHost": o.get("from_host"),
                         "toId": o.get("to_id", ""), "body": o.get("body", ""), "kind": o.get("kind", ""),
+                        "toName": o.get("toName"),   # "<host>:<name>" on a row relayed to another host, whose toId is "peer:<host>"
                         "t": o["t"] if isinstance(o.get("t"), (int, float)) else 0, "park": bool(o.get("park"))}
             continue
         # The message's LATER outcomes ride the same record (T302): the sent card's delivery icon reads them.
@@ -41823,7 +41892,24 @@ def _hydrate_postal(events, index, sid=None, captions=None):
         recs = _bodies[0].get(card["body"]) or ()
         if recs:
             et = em.parse_z(ev.get("ts") or "") or 0
-            rec = min(recs, key=lambda r: abs((r["t"] or 0) - et)) if et else recs[-1]
+            off = lambda r: abs((r["t"] or 0) - et)
+            if et and len(recs) > 1:
+                near = min(map(off, recs))
+                recs = [r for r in recs if off(r) <= near + 60]
+            if len(recs) > 1:
+                # The same words sent to several sessions are several letters, all about as near in time (2026-12-28: every card of
+                # a broadcast wore the first letter's id and receipt): those to this card's peer, by the id or name it gives, else
+                # by a short id or a name without its host. When none is (a session renamed since), all of them, as before. Only
+                # among the nearest: the names are today's, and an old letter's may be another session's now
+                to, bare = card["peer"], card["peer"].rsplit(":", 1)[-1]
+                def rank(r):
+                    sid_, far, own = r["toId"] or "", r.get("toName") or "", _name_of(r["toId"])
+                    if to in (sid_, far, own):
+                        return 0
+                    return 1 if bare in (far.rsplit(":", 1)[-1], own) or len(bare) > 7 and sid_.startswith(bare) else 2
+                ranks = [rank(r) for r in recs]
+                recs = [r for r, k in zip(recs, ranks) if k == min(ranks)]
+            rec = min(recs, key=off) if et else recs[-1]
             card["mid"] = rec["id"]
             cap = caption_for(rec["id"])
             if cap:
@@ -45723,7 +45809,7 @@ def _session_chip(sid, path, session, tm, now):
     working nor awaiting), compacting corroboration, and the interrupt stamp. `session` should be the
     freshest parse the caller has (live-merged where available); `tm` the backend snapshot or None."""
     turns = session.get("turns", [])
-    open_now = _session_working(turns)
+    open_now = _session_working(turns, tm)
     awaiting_why = _session_awaiting(sid, path, not open_now, stamp=True)   # session-scoped chip → durable stamp too
     aerr = _api_error(path) if not (open_now or awaiting_why) else None
     st = (tm or {}).get("state", "") or ""
@@ -45941,6 +46027,9 @@ def _limit_hold(sid):
     fable is excluded exactly as _auto_pause_on_limit excludes it — that window is model-scoped, so a
     session on any other model is still servable.
 
+    A CODEX session is on an account of its own: usage.json and the spend pause are the Claude account's, so
+    neither holds it, and what its own account refuses still does (its launch notice, its own record).
+
     The hold is never silent: it rides the `queued` event onto every parked bubble (so the chat says what
     the queue is waiting for and until when), and every bubble keeps its ✕ — whatever romp is holding, the
     user can see it and drop it."""
@@ -45956,6 +46045,9 @@ def _limit_hold(sid):
     if _le and _le.get("limit"):
         return {"reason": "limit", "resetsAt": None,
                 "what": "waiting for your usage limit to reset", "detail": _le.get("text") or ""}
+    # A Codex session's calls bill the account's ChatGPT plan (the spend guard's exemption, 2026-11-27): with Claude's
+    # 5-hour window full, a message and a model pick for one sat queued until Claude's reset (2026-12-28).
+    codex = Sessions.backend_for(sid) is _codex_backend
     usage = getattr(_live_scope, "usage", _UNSET)
     if usage is _UNSET:
         try:
@@ -45967,7 +46059,7 @@ def _limit_hold(sid):
     u = usage or {}                                   # hoisted reading says so the same way: review find 2026-09-05)
     lim = u.get("limited") or {}
     resets = [(u.get(k) or {}).get("resetsAt") for k in ("fiveHour", "sevenDay") if lim.get(k)]
-    if resets:
+    if resets and not codex:
         known = [r for r in resets if isinstance(r, (int, float)) and r > 0]
         return {"reason": "limit",
                 # both windows capped at once → the queue can only move when the LATER one resets; a
@@ -45990,7 +46082,7 @@ def _limit_hold(sid):
         if row[0] is _UNSET:
             row[0] = (_live_map() or {}).get(str(sid))
         return row[0]
-    if on and (not bills or _on_paused_billing(live_row(), bills)):
+    if on and not codex and (not bills or _on_paused_billing(live_row(), bills)):
         return dict(_SPEND_HOLD)
     path = _path_of(sid)                              # the pause is account-wide, but the transcript is the
     e = _api_error(path) if path else None            # first place the cap shows — hold from that edge too
@@ -46214,7 +46306,7 @@ def _held_working_pass(now):
             turns = session.get("turns") or []
             if not turns:
                 continue                                  # a parse that yields nothing is no verdict
-            open_turn = _session_working(turns)
+            open_turn = _session_working(turns, (_live_map() or {}).get(sid))   # a command that outlived a sleep is no stale count
             if says(sid) is not True:
                 continue                                  # the count cleared during the parse: nothing to say
             row = _session_row(sid, now) or {}
@@ -52247,7 +52339,7 @@ def build_session(sid, now, live_map=None, path_override=None, tail_cap_t=None, 
             events.append({"kind": "queued", "texts": qmsgs, **({"held": _hold} if _hold else {})})
     # WORKING from the event model (open turn, no idle atom) — the one shared signal. Computed up here so the
     # API-error gate just below can use it (it's also read later for the chip + work-timer base).
-    open_now = _session_working(session["turns"])
+    open_now = _session_working(session["turns"], tm0)
     # AWAITING dispatched/delegated work (background agents) — a WORKING flavor, "in flight, not stalled" (the
     # user 2026-06-22), the SAME signal _nudge + build_feed use. Only meaningful when the main turn is idle
     # (_session_awaiting returns None while open_now). Session-scoped chat-view chip → the durable stamp too,
@@ -55722,7 +55814,7 @@ def _feed_session_key(s, tm, ctx, prev_entry):
         if ps is not None:
             ps = _merge_live_atoms(ps, fsid)         # the same LIVE-MERGED session the chat chip + timeline lane read
         try:
-            who_working = _session_working(ps["turns"]) if ps else False
+            who_working = _session_working(ps["turns"], tm) if ps else False
         except Exception:
             who_working = False
         sess_interrupting = _interrupting(fsid, ps or {}, now, tm)   # pops its stamp on the settled path, once per build
@@ -56645,6 +56737,8 @@ def _feed_session_entry(s, ctx):
     plain_user_t = _feed_seg_plain_t(_seg_walk) if ps else 0   # re-check: a plain reply after a soft block de-urgents it
     #                                          (the closed turns' part held with the walk's; a read that raises fails the
     #                                          derivation as before, and the walk then stores nothing)
+    if who_working:
+        plain_user_t = max(plain_user_t, _open_turn_answer_t(ps["turns"]))
     had_working = False                          # does this session show ANY working card? → drives the provisional placeholder
     had_awaiting = False                         # …and does any of them read AWAITING? → the session's await-green dot (below)
     # The live background-task set, once per session: OWNERSHIP for the blocked-yield below (any live
@@ -63270,6 +63364,9 @@ def _lane_segments(sid, session, goals, caps, live, bft, full_prompts=None, head
         turn_open = (live and ti == len(st_turns) - 1 and not turn["ended"]
                      and not any(x["type"] == "idle" for x in turn["atoms"])
                      and not _suspended_after(turn["end"]))   # dead lane (live False) or pre-sleep freeze → not an open bar
+        #                                                      (accepted: nor is that of a command that outlived the sleep, though
+        #                                                      its lane says Working, until the next record. The row's state would
+        #                                                      have to ride every lane's key, here and at the Rust side)
         try:
             segs = _segs_seam(turn, goals)
         except Exception as e:
@@ -64297,7 +64394,7 @@ def _timeline_state(sid, path, tm, session, open_now, goals, with_bars, now):
         # said Awaiting (chip) with a null why beside it, so the hover/stretch had nothing to show
         # (audited live 2026-08-13). Cold cache (comp_sess None) falls back to the raw signal —
         # exactly then the chip fell back to the raw state too, so the pair stays aligned.
-        aw_open = _session_working(comp_sess["turns"]) if comp_sess is not None else open_now
+        aw_open = _session_working(comp_sess["turns"], tm) if comp_sess is not None else open_now
     else:                             # dead lane: NEVER "working" — a turn left open at death (e.g. a stalled API
                                       # turn that never returned a ResultMessage, then ended) must not read as
                                       # active (the user 2026-06-23); badgeFor dims a dead lane anyway.
@@ -75439,7 +75536,7 @@ def _chat_dots_off(now, live_map):
                 elif _session_awaiting(s["sid"], s["path"], True):
                     awaiting.append(s["name"])
                 continue
-            if ps is not None and _session_working(ps["turns"]):
+            if ps is not None and _session_working(ps["turns"], live_map.get(s["sid"])):
                 working.append(s["name"])
             elif ps is not None and _session_awaiting(s["sid"], s["path"], True):
                 awaiting.append(s["name"])
@@ -76472,7 +76569,9 @@ def _card_needs_you(a):
 #     the durable record of every user gesture on a goal that load_goals replays; never the kernel's own
 #     rows there (a nudge/interrupt block, a romp-authored clear). A plain reply in the thread is not a
 #     gesture on the card and is not journaled, so a re-block after one stays silent: the user is in
-#     that thread already, and the board shows the card.
+#     that thread already, and the board shows the card. An ANSWER to the picker or the permission prompt
+#     that held the card is the user's act too and writes no row there: its delivery takes the mark off
+#     (_prompt_answered, 2026-12-28).
 # A working card keeps its announced mark in the store until its session renders without it, so the
 # rule holds across a restart too. The silent first-boot seed counts as told (the user has the board).
 # A working card the user set a bell on (an arm or a mute) is kept in the store too, marked `bell`, though
@@ -76494,7 +76593,8 @@ _NOTIFY_ROSTER_SKIP = ("parked:", "notice:")
 # itemId -> {"sid", "column" (the notified column the card was last SEEN in, None while it sits in
 # working), "announced" (the column last announced, None if never), "announcedAt" (seconds)}; the
 # store holds a card while it is in a notified column or carries an announced mark, and a working card
-# with neither while it carries a bell override of its own ("bell": True). None = this life's first
+# with neither while it carries a bell override of its own ("bell": True). "prompt" beside the column:
+# when the live prompt the card was last seen on was raised (_notify_prompt). None = this life's first
 # build pending.
 _NOTIFY_PREV = [None]
 _NOTIFY_PREV_DISK = [None]    # what notify-prev.json last held: a write happens only when the snapshot changes
@@ -76544,7 +76644,8 @@ def _notify_prev_load():
 def _notify_prev_entry(ent):
     """One store entry, checked field by field, or None for a shape none of our writers produce: sid a
     string; board the card's board (absent on an entry written before the boards: the feed); column a
-    category of THAT board's notify set or None (the card sits outside the set with an announced mark);
+    category of THAT board's notify set or None (the card sits outside the set with an announced mark); prompt a
+    number, there only when a live prompt held the card;
     announced one of the same or None; announcedAt a number or None; and at least one of column /
     announced set, or bell True (a working card remembered for its bell override alone), else there is
     nothing to remember. The check reads the card's board, not the feed's
@@ -76567,7 +76668,17 @@ def _notify_prev_entry(ent):
     out = {"sid": ent["sid"], "board": board, "column": col, "announced": ann, "announcedAt": int(at) if at is not None else None}
     if bell:
         out["bell"] = True
+    if isinstance(ent.get("prompt"), int):
+        out["prompt"] = ent["prompt"]
     return out
+
+
+def _notify_prompt(a):
+    """When the live prompt that holds card `a` was raised, None for a card no prompt holds: the row's `since`, one mark a
+    prompt, the same through the questions of one picker."""
+    state = (a.get("blocked") or {}).get("state")
+    row = (_live_map().get(str(a.get("sid") or "")) or {}) if state in _NEEDS_INPUT_STATES else {}
+    return row.get("since") if row.get("state") == state else None
 
 
 def _notify_user_acted_since(sid, iid, since):
@@ -76763,10 +76874,13 @@ def _feed_notifications_diff(feed):
                  "announced": ent.get("announced") if ent else None,
                  "announcedAt": ent.get("announcedAt") if ent else None}
             nxt[iid] = e
+            prompt = _notify_prompt(a)
+            if prompt is not None:
+                e["prompt"] = prompt
             if first_boot:
                 e["announced"], e["announcedAt"] = col, now_t     # the seed counts as told: the user has the board
-            elif ent is None or ent.get("column") != col:
-                entered.append((iid, a, col, e))
+            elif ent is None or ent.get("column") != col or (prompt is not None and prompt != ent.get("prompt")):
+                entered.append((iid, a, col, e))         # (another prompt on a card that stayed: news once the last was answered)
         elif ent is not None and ent.get("announced"):
             # in working now, but announced before: the mark is what keeps a return to that column silent
             nxt[iid] = {"sid": sid, "board": board, "column": None, "announced": ent["announced"], "announcedAt": ent.get("announcedAt")}

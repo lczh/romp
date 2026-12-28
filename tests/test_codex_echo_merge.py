@@ -55,8 +55,9 @@ class FakeClient:
     def thread_set_name(self, tid, name):
         pass
 
-    def turn_steer(self, tid, expected_turn_id, input_items):
-        self.steers.append((tid, expected_turn_id, input_items))
+    def _request_raw(self, method, params=None):
+        assert method == "turn/steer", method
+        self.steers.append((params["threadId"], params["expectedTurnId"], params["input"]))
 
     def next_notification(self):
         self._park.wait()

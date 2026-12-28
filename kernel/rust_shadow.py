@@ -31,6 +31,7 @@ SINCE_S = 5.0
 SERVE_S = 0.25
 DRAW_S = 0.5                # a whole page's: past it Python makes it
 FETCH_S = 120.0             # between two times a session is read for the timeline alone, or tried again once refused
+FETCH_AGAIN_S = 4 * 3600.0  # held for longer than that since: it begins anew
 READ_S = 10.0               # and no page is asked for so long while it is
 RACED_MOST = 8
 CHECK = 16
@@ -129,6 +130,8 @@ class _Rows:
             mail["captions"] = {mid: said.get(mid) for mid in shown}
             for who in {r["fromId"] for r in mail["index"].values() if r["fromId"]}:
                 mail["names"][who], mail["colors"][who] = km._name_of(who), km._name_color(who)
+            for who in {r["toId"] for recs in mail["bodies"].values() for r in recs if r["toId"]}:
+                mail["names"][who] = km._name_of(who)      # the same words to several sessions: which letter is a card's
             uuids = {e.get("uuid") for e in events}
             self.msg["rows"]["finish"] = {"page": bool(page), "agents": self.stamps, "open": bool(is_open), "cuts": list(cuts), "seams": seams, "mail": mail,
                                           "streamed": sorted(u for u in streamed or () if u in uuids), "branch": branch}
@@ -161,7 +164,7 @@ class Shadow:
         self.more = set()                                   # the sessions of which it was written down that the other side read more
         self.distrust = False                               # a difference was found: no more is served
         self.draws, self.drew_s = False, 0.0                # it draws the timeline's page too; the seconds waited for those
-        self.fetching, self.fetched = 0.0, {}               # until when at most it reads a session for the next page; when each was asked for
+        self.fetching, self.fetched = 0.0, {}               # until when at most it reads a session for the next page; when each was asked for, how often
         self.unkept = None                                  # the ended lane the last page was not drawn for, and its key
         self.moved, self.apart_for = False, 0               # the last page was raced; looks in a row at which the two pages were not the same
         self.failed, self.resting = 0, -9.0                 # drawings that came to nothing in a row, and until when none is asked for
@@ -759,12 +762,17 @@ class Shadow:
     def fetch(self, lanes):
         """Has the process read one of the sessions a page was drawn without, `(sid, path, parse, lane as made, since, prompts, branch)`
         each: one that is muted or silent has no part of the feed made, which is how it comes to hold the others. By the question for its
-        lane, which is compared. One at a time, each once in two minutes at most: it may be put out again for want of room."""
+        lane, which is compared. One at a time. A session that is put out again for want of room is read after two minutes, then four, up
+        to an hour: where the sessions together do not fit, each one read puts out another, and all of them went round (2026-12-28:
+        eleven sessions, one read every ten seconds, 3.7 percent of a core)."""
         now = time.monotonic()
         for sid, path, ps, value, since, prompts, branch in lanes:
-            if now < self.fetching or now - self.fetched.get(sid, -FETCH_S) < FETCH_S:
+            at, tries = self.fetched.get(sid, (-1e9, 0))
+            if now - at > FETCH_AGAIN_S:
+                tries = 0                                   # it was held for a good while
+            if now < self.fetching or now - at < min(3600.0, FETCH_S * 2 ** min(tries - 1, 5)) * (tries > 0):
                 continue
-            self.fetched[sid], self.fetching = now, now + READ_S      # until the answer (`loop`)
+            self.fetched[sid], self.fetching = (now, tries + 1), now + READ_S      # until the answer (`loop`)
             if not self.ask_lane(sid, path, ps, value, prompts, True, branch, since, fetch=True):
                 self.fetching = 0.0
             return

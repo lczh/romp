@@ -122,6 +122,22 @@ class ApiRetryIdempotency(unittest.TestCase):
         self._drive_retry(be)
         self.assertEqual(be.sent, [RETRY], "an empty queue → exactly one retry is sent")
 
+    def test_a_pause_claudes_limit_set_holds_no_codex_sessions_retry(self):
+        # Claude's window full, a Codex session's dropped connection waited for Claude's reset (2026-12-28); its account is
+        # another. The person's own Stop, and their stop of the one thread, hold it as they hold any
+        saved = km._codex_backend, km._retry_pause_reason
+        codex, claude = FakeBackend(pending=[]), FakeBackend(pending=[])
+        km._codex_backend, km._retry_paused_on = codex, lambda: True
+        try:
+            for reason, stopped, n in (("limit", False, 1), ("spend", False, 1), ("", False, 0), ("limit", True, 0)):
+                km._retry_pause_reason, km._session_retry_suppressed = lambda: reason, lambda sid: stopped
+                for be, sent in ((codex, n), (claude, 0)):
+                    del be.sent[:]; km._auto_retry_state.clear()
+                    km._fire_api_retry("s1", be)
+                    self.assertEqual(len(be.sent), sent, (reason, stopped, be is codex))
+        finally:
+            km._codex_backend, km._retry_pause_reason = saved
+
     def test_a_users_own_queued_message_does_not_block_the_auto_retry(self):
         # only an identical romp RETRY_MSG dedups; a real user turn sitting in the queue must not suppress the
         # recovery retry (exact-match, so no false positive on "retry the build" etc.)

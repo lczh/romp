@@ -567,7 +567,8 @@ impl<'a, 'b> Derive<'a, 'b> {
         let hide = facts.flags.as_ref().and_then(J::as_object).is_some_and(|f| f.get("hideFromFeed").is_some_and(py_truthy));
         let tree = if hide { None } else { b.trees.get(fsid).copied() };
         let turns: Option<&'a [Turn]> = tree.map(|t| t.turns.as_deref().unwrap_or_default());
-        let who = turns.is_some_and(|t| layer3::session_working(t, &b.downtime));
+        let state = tm.and_then(|t| t.state.as_ref()).and_then(Option::as_deref);
+        let who = turns.is_some_and(|t| layer3::session_working(t, &b.downtime, state));
         let interrupting = if hide { false } else { *rec.get("_interrupting", &rec.rec().interrupting)? };
         let jact = b.board.jactive.as_ref().is_some_and(|j| j.iter().any(|s| s == fsid));
         let closer = !hide
@@ -1184,6 +1185,10 @@ impl<'a, 'b> Derive<'a, 'b> {
             (false, _) => Num::Int(0),
             (true, Some(held)) => held.borrow_mut().finish(&mut self.walk),
             (true, None) => layer3::feed_seg_plain_t(&self.walk),
+        };
+        let plain_user_t = match turns {
+            Some(t) if who_working => py_max(plain_user_t, layer3::open_turn_answer_t(t)),
+            _ => plain_user_t,
         };
         let mut had_working = false;
         let mut had_awaiting = false;

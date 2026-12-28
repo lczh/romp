@@ -89,6 +89,8 @@ test("a Resume the cap refused is answered on the billing it was refused on: its
   assert.equal(apiCardLine({ apiAuthErr: true, ...STILL }, SPEND, undefined, NOW), AUTH_REMEDY);
   assert.equal(apiCardLine({ apiRefusal: true, ...STILL }, SPEND, undefined, NOW), REFUSAL_REMEDY);
   assert.equal(apiCardLine(STILL, LIMIT, NOW + 4_000, NOW), retryPausedText(LIMIT, NOW), "a usage-window pause has its own line");
+  for (const pause of [LIMIT, SPEND]) assert.match(apiCardLine({ backend: "codex" }, pause, NOW + 4_000, NOW), /^retrying in 4s/, "Claude's limit holds no Codex session");
+  assert.equal(apiCardLine({ backend: "codex" }, MANUAL, NOW + 4_000, NOW), retryPausedText(MANUAL, NOW), "the person's own stop holds every session");
   assert.equal(apiCardLine(STILL, MANUAL, undefined, NOW), "auto-retry off (global)");
   // it rides the session's status, never the pause frame: the page keeps no pause-wide copy of it
   assert.doesNotMatch(R, /globalRetryStill|m\.still\b/);
@@ -163,7 +165,7 @@ test("render.ts reads a card's line through ONE helper, from the card's own sess
   assert.match(lineFor, /const st = apiCardStatus\(sid\);/);
   assert.match(lineFor, /return apiCardSays\(st, \{ paused: globalRetryPaused, resumeAt: globalRetryResumeAt, reason: globalRetryReason \}, next, Date\.now\(\)\);/);
   // the next retry is the tick's schedule for a tab, else the kernel's deadline off the status (a thread's, or a card painted before the first tick)
-  assert.match(lineFor, /const next = sid \? apiRetryNext\.get\(sid\) \?\? \(st\?\.retryNextAt \? st\.retryNextAt \* 1000 : undefined\) : undefined;/);
+  assert.match(lineFor, /const next = sid \? \(globalRetryPaused \? undefined : apiRetryNext\.get\(sid\)\) \?\? \(st\?\.retryNextAt \? st\.retryNextAt \* 1000 : undefined\) : undefined;/);
   // the status is the card's own session's: a tab's, or the open comment thread's for a card in its popover
   assert.match(lineFor, /function apiCardStatus\(sid: string \| null\): Status \| undefined \{\n\s+if \(!sid\) return undefined;\n\s+const s = liveSession\(sid\);\n\s+if \(s\) return s\.status;\n\s+const open = openCommentThread\(\);\n\s+return open && threadSidOf\(open\.th\) === sid \? threadMetaStatus\(open\.th\) : undefined;/);
   // one painter writes the line in its two places, the head's slot (with the whole line as its tooltip) and the body

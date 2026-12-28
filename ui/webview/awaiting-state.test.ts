@@ -165,7 +165,7 @@ test("awaited things show even while WORKING, and kernel watches feed the box (t
 test("the timeline lane's awaitingBg why reads the SAME working signal as its badge (same input, 2026-07-03 rule)", () => {
   // the skeleton build's raw-snapshot open_now fed _session_awaiting while the chip read the event
   // model — a lane badge could say Awaiting with a null why beside it (audited live 2026-08-13)
-  assert.match(KERNEL, /aw_open = _session_working\(comp_sess\["turns"\]\) if comp_sess is not None else open_now/);
+  assert.match(KERNEL, /aw_open = _session_working\(comp_sess\["turns"\], tm\) if comp_sess is not None else open_now/);
   assert.match(KERNEL, /_session_awaiting\(sid, path, not aw_open, stamp=True\) if live else None/);
   // the awaiting stretch's hover labels the wait with the state's one word
   const TL = fs.readFileSync(path.resolve(process.cwd(), "..", "ui", "romp-timeline-view.js"), "utf8");

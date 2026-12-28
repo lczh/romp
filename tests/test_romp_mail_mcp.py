@@ -381,6 +381,8 @@ class TwoServers(unittest.TestCase):
             (world(fault=("says", 500, b'{"error": "no \\ud83d \\udbfe\\udc00"}')), inbox + sent, "no \\ud83d \\udbfe\\udc00"), (world(kernel=("says", 200, b"")), inbox * 2, "No new messages"),
             (world(rows=[*world().rows, {"id": 5, "name": "five"}]), agents + send() + inbox, "Delivered to 'api'."),
             (world(), json.dumps({"id": 1, "method": "tools/call", "params": [1]}).encode() + b"\n", "'list' object has no attribute 'get'"),
+            (world(kernel=("hangs up",)), agents, "can't tell which sessions are live right now: the liveness source (the romp kernel) didn't answer"),
+            (world(kernel=("says", 503, b'{"error": "starting"}')), agents, 'saying: \\"starting\\". This is NOT a claim that there are none.'),
             (world(kernel=("hangs up",)), send() + note, "didn't answer"), (world(kernel=("says", 503, b"no")), inbox * 2, "No new messages")]
         got = self.both([w for w, *_ in steps], [[line] for _, line, _ in steps])
         for (w, line, word), (out, *_) in zip(steps, got):
@@ -406,9 +408,17 @@ class TwoServers(unittest.TestCase):
         w.mail(WEB, "m1", "From: api\n\nhello\n")
         gone = self.plain(**w.env)                               # nobody claims it: the id as it is, the refusal said once
         gone.mail(WEB_OLD, "m1", "From: api\n\nto the old one\n")
+        silent = self.plain(CLAUDE_CODE_SESSION_ID=WEB_NOW, ROMP_SID=WEB)   # a kernel that restarts: the session's own record says whose transcript it is
+        silent.kernel = ("hangs up",)
+        silent.put("sdk/%s.json" % WEB, {"lastSid": WEB_NOW})
+        silent.put("timeline/messages.jsonl", json.dumps({"t": mc.NOW, "ev": "sent", "id": "m2", "from_id": WEB, "to_id": API}) + "\n")
+        silent.mail(WEB, "m1", "From: api\n\nwhile it restarts\n")
         got = self.both([w, gone], [[tool(1, "check_inbox"), tool(2, "send_message", to="api", body="hi", kind="question")], [tool(1, "check_inbox") * 2]])
         self.assertIn(b"hello", got[0][0])
         self.assertIn(b"to the old one", got[1][0])
+        [(out, *_), *_] = self.both([silent], [[tool(1, "check_inbox") + tool(2, "check_sent")]])
+        self.assertIn(b"while it restarts", out)
+        self.assertIn(b"Your recent sent messages", out)
         self.assertEqual(sum(q[0] == "bus body" and '"from_id": "%s"' % WEB in q[1] for q in got[0][2]), 1)
         self.assertEqual(got[1][1].count(b"by-fsid"), 1)
 

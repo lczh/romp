@@ -57,6 +57,7 @@ class ArchiverGiveUp(unittest.TestCase):
         self.tpath.write_text("\n".join(json.dumps(r) for r in self.records) + "\n")
         names = td / "names"; names.mkdir()
         (names / SID).write_text("testsess\t%s\t#abcdef\n" % str(cdir))
+        jd._INDEX_UNHEARD.clear()
         self.saved = (jd.NAMES, jd.PROJECTS, jd.CAPDIR, jd.ARCHDIR, jd.PCACHE,
                       jd.caption_llm, jd.archive_llm, jd.gist_llm)
         jd.NAMES, jd.PROJECTS = names, proj
@@ -104,6 +105,19 @@ class ArchiverGiveUp(unittest.TestCase):
         arch = json.loads((jd.ARCHDIR / (SID + ".json")).read_text())
         self.assertEqual(arch["turns"], 2)
         self.assertNotIn("fails", arch, "a fresh successful record drops the fail counters")
+
+    def test_a_call_the_model_never_got_is_no_failure(self):
+        # 2026-12-28: no network, or a pause, says nothing about the turn set; the record waits for the first call heard
+        failed = lambda last, paused: lambda log: (self.calls.append(1), setattr(jd._judge_ctx, "last_call_fail", last), setattr(jd._judge_ctx, "paused", paused), None)[3]
+        self.addCleanup(lambda: failed(None, False)(""))
+        for last, paused in (({"note": "API Error: 529 Overloaded", "model": "haiku", "transient": True}, False), (None, True)):
+            jd.archive_llm = failed(last, paused)
+            for _ in range(jd.ARCH_FAIL_CAP + 1):
+                jd.run_index(now=T0 + 120)
+        self.assertEqual(len(self.calls), 2 * (jd.ARCH_FAIL_CAP + 1), "asked again each pass")
+        self.assertFalse((jd.ARCHDIR / (SID + ".json")).exists(), "no strike on record")
+        jd.archive_llm = lambda log: setattr(jd._judge_ctx, "paused", False) or {"headline": "h", "abstract": "a"}
+        self.assertEqual(jd.run_index(now=T0 + 120)["archives"], 1)
 
     def test_failure_keeps_serving_the_old_archive(self):
         # a prior GOOD archive must survive fail-counter updates (the TOC keeps its headline)

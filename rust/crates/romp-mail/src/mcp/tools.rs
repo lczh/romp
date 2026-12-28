@@ -69,8 +69,10 @@ impl Server {
             "send_message" => self.send(&me, args),
             "check_inbox" => self.check_inbox(&me),
             "list_agents" => {
-                let v = self.bus().ask("GET", &format!("/agents?me={}", quote(me.name.as_deref().unwrap_or(""), "/")), None)?;
-                well(format::agents(self.rows(&v, "agents")?, me.name.as_deref(), me.id.as_deref()))
+                match self.bus().ask("GET", &format!("/agents?me={}", quote(me.name.as_deref().unwrap_or(""), "/")), None) {
+                    Ok(v) => well(format::agents(self.rows(&v, "agents")?, me.name.as_deref(), me.id.as_deref())),
+                    Err(e) => refused(e.text),
+                }
             }
             "set_working" => self.set_working(&me, args),
             "check_sent" => {

@@ -631,7 +631,8 @@ pub fn session_key(
     let live_rev = sk("live").map_or(KV::Int(0), KV::from_json);
     let watch = dumps_sorted(sk("watch"));
     let rec = facts.recorded.as_ref().expect("required at load");
-    let ask = match tm.and_then(|t| t.state.as_ref()).and_then(Option::as_deref) {
+    let state = tm.and_then(|t| t.state.as_ref()).and_then(Option::as_deref);
+    let ask = match state {
         Some(st) if layer6::NEEDS_INPUT_STATES.contains(&st) => rec.current_ask.as_ref().map_or(KV::None, |a| dumps_sorted(Some(a))),
         _ => KV::None,
     };
@@ -644,7 +645,7 @@ pub fn session_key(
         ps_some = tree.is_some();
         if let Some(t) = tree {
             let turns = t.turns.as_deref().unwrap_or_default();
-            who = layer3::session_working(turns, &b.downtime);
+            who = layer3::session_working(turns, &b.downtime, state);
             end = turns.last().map_or(KV::None, |lt| KV::from_num(lt.end));
         }
         interrupting = *recorded(fsid, "_interrupting", &rec.interrupting)?;
