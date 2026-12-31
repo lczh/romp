@@ -347,6 +347,47 @@ class TheCliNamesTheAccountItUses(_Unit):
         self._connects(s, apiKeySource="apiKeyHelper")
         self.assertEqual([m[2] for m in self.said], ["done"])
 
+    def test_a_pick_while_the_cli_starts_is_no_same(self):
+        # nothing says yet what the starting CLI runs on: "already bills" was said, and the switch then came without a word
+        s = self._live(SID, "web")
+        s._cli_launch = None
+        self.be.set_auth(SID, "login")
+        self.assertEqual(self.be.billing_ask_words(SID), ("wait", "web is starting, and will bill the Claude login."))
+        self.be.set_auth_default("login")
+        self.assertEqual(self.be.billing_default_words()[0], "done", "its own pick: it does not follow")
+        self._relaunched(s)
+        self._connects(s, email="user@example.invalid")
+        self.assertEqual([m[2:] for m in self.said], [("done", "web now bills the Claude login.")])
+
+    def test_the_account_it_should_be_on_is_never_said_to_be_the_one_it_is_on(self):
+        s = self._live(SID, "web", auth="login")
+        self._connects(s, email="user@example.invalid")
+        self.be.set_auth(SID, "key")
+        self._relaunched(s)
+        self._connects(s, email="user@example.invalid")   # it did not take
+        self.assertTrue(self.be.set_auth(SID, "key"))
+        self.assertEqual(self.be.billing_ask_words(SID), ("failed", "web is set to bill the API key, but Claude is using the Claude login. "
+                                                                    "Restart the session to try again."))
+
+    def test_a_pick_on_a_session_at_rest_is_answered_at_its_next_start(self):
+        for lands, state in (({"email": "user@example.invalid"}, "done"), ({"apiKeySource": "apiKeyHelper"}, "failed")):
+            with self.subTest(state=state):
+                self.said.clear()
+                sb.write_reg(self.d, SID, {"sid": SID, "name": "web", "cwd": self.d, "alive": True, "auth": "key", "billingHeard": ["key", ""]})
+                self.be.sessions.clear()
+                self.be.set_auth(SID, "login")
+                self.assertEqual(self.be.billing_ask_words(SID), ("wait", "web bills the Claude login from its next start."))
+                s = self._live(SID, "web", **{k: v for k, v in sb.read_reg(self.d, SID).items() if k not in ("sid", "name", "cwd", "alive")})
+                self._connects(s, **lands)
+                self.assertEqual([m[2] for m in self.said], [state])
+        self.said.clear()
+        self.be.sessions.clear()
+        sb.write_reg(self.d, SID, {"sid": SID, "name": "web", "cwd": self.d, "alive": True, "auth": "key", "billingHeard": ["key", ""]})
+        self.be.set_auth(SID, "login"); self.be.set_auth(SID, "key")
+        self.assertEqual(self.be.billing_ask_words(SID)[0], "same")
+        self._connects(self._live(SID, "web", auth="key", billingHeard=["key", ""], billingAsked=sb.read_reg(self.d, SID)["billingAsked"]), apiKeySource="apiKeyHelper")
+        self.assertEqual(self.said, [], "changed back before it started: no switch")
+
     def test_the_machines_default_says_who_moves_with_it(self):
         self._live(SID, "web"); self._live("11111111-2222-3333-4444-5555cccc0009", "api", auth="login")
         self.be.set_auth_default("login")

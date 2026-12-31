@@ -19286,6 +19286,21 @@ class SdkBackend:
         """An account as the billing pop-ups name it."""
         return "the API key" if side == "key" else "the %s login" % self.login_display(login_id) if login_id else "the Claude login"
 
+    def _billing_want(self, reg: dict, s=None) -> list:
+        """[side, stored login id] a session is set to bill, Automatic resolved."""
+        side, lid = self.billing_pick(reg)
+        return [side or (s.effective_auth() if s else self.default_auth(reg)), lid]
+
+    def _ask_billing(self, sid: str, s=None) -> None:
+        """A switch no running CLI carries yet: none runs, or the one that does is still starting, and nothing says on what. The
+        next word heard answers it (_billing_heard), unless the session was heard on that very account already."""
+        reg = read_reg(self.state_dir, sid) or {}
+        ask = reg.get("billingHeard") != self._billing_want(reg, s)
+        if s and ask:
+            s._billing_word = None
+        if bool(reg.get("billingAsked")) != ask:
+            self._update_reg(sid, billingAsked=ask)
+
     def _billing_heard(self, sess, source) -> None:
         """The CLI named the account it uses: at a connect, in its answer to the handshake, and in each turn's init. When it is not
         the one last heard for this session, the switch has landed, and every chat page pops up with it (the user 2026-12-31, who
@@ -19306,31 +19321,40 @@ class SdkBackend:
         self._update_reg(sess.sid, billingHeard=now, billingAsked=False)
         if reg.get("threadOf") or before is None and not asked:
             return
-        want, is_now = self.billing_pick(reg), self._account_words(*now)
-        if want[0] and list(want) != now:
-            state, text = "failed", "%s is set to bill %s, but Claude is using %s." % (sess.name, self._account_words(*want), is_now)
+        if self.billing_pick(reg)[0] and self._billing_want(reg) != now:
+            state, text = "failed", self._billing_missed(sess.name, self._billing_want(reg), now)
         else:
-            state, text = "done", "%s now bills %s." % (sess.name, is_now)
+            state, text = "done", "%s now bills %s." % (sess.name, self._account_words(*now))
         self._log("billing (%s): %s" % (sess.name, text), problem=state == "failed")
         self._notify("chat", {"type": "billing", "sid": sess.sid, "state": state, "text": text})
 
+    def _billing_missed(self, name, want, now) -> str:
+        return "%s is set to bill %s, but Claude is using %s." % (name, self._account_words(*want), self._account_words(*now))
+
     def billing_ask_words(self, sid: str) -> tuple:
-        """(state, words) for the pop-up that answers a billing pick at once: what happens now, before it has landed."""
+        """(state, words) for the pop-up that answers a billing pick at once: what happens now, before it has landed. That nothing
+        changes is said only where the CLI itself has named that account (billingHeard)."""
         reg, s = read_reg(self.state_dir, sid) or {}, self.sessions.get(sid)
-        name, side = reg.get("name") or sid[:8], self.billing_pick(reg)
-        to = self._account_words(*side) if side[0] else self._account_words(s.effective_auth() if s else self.default_auth())
+        name, want, heard = reg.get("name") or sid[:8], self._billing_want(reg, s), reg.get("billingHeard")
+        to = self._account_words(*want)
         if s and s._auth_pending:
             waits = s.relaunch_waits()
             return "wait", ("%s switches to %s after %s." % (name, to, waits)) if waits else "Switching %s to %s…" % (name, to)
+        if heard == want:
+            return "same", "%s already bills %s." % (name, to)
         if not self._serving(sid, s):
             return "wait", "%s bills %s from its next start." % (name, to)
-        return "same", "%s already bills %s." % (name, to)
+        if heard is None or not isinstance(getattr(s, "_cli_launch", None), dict):
+            return "wait", "%s is starting, and will bill %s." % (name, to)
+        return "failed", self._billing_missed(name, want, heard) + " Restart the session to try again."
 
     def billing_default_words(self) -> tuple:
-        """The same for the machine's default billing, with how many running sessions move with it."""
+        """The same for the machine's default billing, with how many running sessions move with it: those that wait for their
+        relaunch, and those still starting."""
         side = self._explicit_default()
         with self._lock:
-            n = sum(1 for s in self.sessions.values() if s._auth_pending and s.auth not in ("login", "key"))
+            live = [s for s in self.sessions.values() if s.auth not in ("login", "key")]
+        n = sum(1 for s in live if s._auth_pending or self._serving(s.sid, s) and not isinstance(s._cli_launch, dict))
         to = self._account_words(*side) if side[0] else "automatic (%s)" % self._account_words(self.default_auth())
         return "wait" if n else "done", "This machine's default billing is now %s.%s" % (
             to, " %d running session%s, once nothing would be cut." % (n, " that follows it switches" if n == 1 else "s that follow it switch") if n else "")
@@ -23850,8 +23874,10 @@ class SdkBackend:
                 s.auth_live = ""                   # nothing serves it: the next launch's init reports afresh
                 s.auth_switched_at = float(fields["authSwitchedAt"])
             self._retarget_billing(s)
-        elif reg.get("authPending") and not serving:
-            self._update_reg(sid, authPending=False)   # nothing serves it: its next launch carries the billing it reads
+        else:
+            if reg.get("authPending") and not serving:
+                self._update_reg(sid, authPending=False)   # nothing serves it: its next launch carries the billing it reads
+            self._ask_billing(sid)
         self._log("auth (%s): %s" % (reg.get("name") or sid[:8],
                                      "follows the machine default again" if follow else
                                      "bills %s from now on" % (self.login_display(login_id) or side)))
@@ -23881,9 +23907,11 @@ class SdkBackend:
         if not self._serving(s.sid, s):
             s._auth_pending = ""
             self._drop_pick_wait(s, "billing", authPending=False)
+            self._ask_billing(s.sid, s)
             return
         have = getattr(s, "_cli_launch", None)
         if not isinstance(have, dict):
+            self._ask_billing(s.sid, s)
             return
         if (have.get("auth") or "", have.get("authLogin") or "") == want:
             if s._auth_pending or (read_reg(self.state_dir, s.sid) or {}).get("authPending"):
@@ -24016,6 +24044,7 @@ class SdkBackend:
                     s._auth_pending = ""
                     s.auth_live = ""                      # nothing serves it: the next launch's init reports afresh
                     s.auth_switched_at = landed
+                self._ask_billing(sid, s)
             except Exception as e:
                 self._log("auth (%s): the machine default's switch could not land: %s"
                           % (reg.get("name") or sid[:8], e), problem=True)

@@ -762,6 +762,7 @@ class _Session:
         self.loaded_client_generation = None  # ...on WHICH app-server (client generation): a
                                               # replacement server has never seen the thread, so
                                               # `loaded` counts only while this matches the current one
+        self.turn_began = 0           # when the app-server last took a turn of this session's
         self.stuck_since = None       # since when the queue's turn cannot start, once that has shown it will not pass by itself: the
                                       # request was refused for good, or failed at every wait up to the longest. A hiccup the worker
                                       # is over a moment later is no stop (2026-12-31); the kernel's launchStop reads it
@@ -891,6 +892,7 @@ class CodexBackend:
                 s.context = r.get("context")
                 s.note = r.get("note", "")
                 s.launch_error = r.get("launchError") if isinstance(r.get("launchError"), dict) else None
+                s.stuck_since = (s.launch_error or {}).get("stands")   # the same stop, not a new one to ring for
                 if bool(r.get("compacting")):
                     # A row still reading compacting at load is a compaction whose outcome this kernel can never learn
                     # (2026-09-21, the post-merge review of the native compaction): the app-server was the previous
@@ -3253,7 +3255,7 @@ class CodexBackend:
         return True
 
     def _work(self, s):
-        retry_delay, failing = CLIENT_RETRY_MIN, None      # failing: since when every try has failed (s.stuck_since)
+        retry_delay, failing = CLIENT_RETRY_MIN, s.stuck_since   # failing: since when every try has failed
         try:
             while True:
                 s.kick.wait()
@@ -3286,6 +3288,7 @@ class CodexBackend:
                         with s.lock:
                             if s.turn_rejection == rejection:
                                 s.turn_rejection = None
+                    tried = time.time()
                     try:
                         progressed = self._run_turn(s)
                     except _CompactionInFlight as e:
@@ -3319,7 +3322,7 @@ class CodexBackend:
                         try:
                             with s.lock:
                                 s.launch_error = {"text": "codex %s rejected: %s" % (e.operation, e),
-                                                  "at": time.time(), "limit": False}
+                                                  "at": time.time(), "limit": False, "stands": s.stuck_since}
                                 s.state = "waiting"
                                 s.turn_id = None
                                 # Record the generations of the REJECTED request, not whatever is
@@ -3338,7 +3341,7 @@ class CodexBackend:
                         try:
                             with s.lock:
                                 s.launch_error = {"text": "codex turn failed: %s" % e,
-                                                  "at": time.time(), "limit": False}
+                                                  "at": time.time(), "limit": False, "stands": s.stuck_since}
                                 s.state = "waiting"
                                 s.turn_id = None
                                 # compacting: as the rejection's save above (2026-09-21)
@@ -3350,6 +3353,8 @@ class CodexBackend:
                     if progressed:
                         retry_delay, failing, s.stuck_since = CLIENT_RETRY_MIN, None, None
                         continue
+                    if s.turn_began >= tried:
+                        retry_delay, failing = CLIENT_RETRY_MIN, None      # it had started, so what came before is over
                     failing = failing or time.time()
                     if retry_delay == CLIENT_RETRY_MAX and not s.stuck_since:
                         s.stuck_since = failing            # tried at every wait up to the longest: this does not pass by itself
@@ -3397,7 +3402,7 @@ class CodexBackend:
             try:
                 with s.lock:
                     s.launch_error = {"text": self._client_failure_text(), "at": time.time(),
-                                      "limit": False}
+                                      "limit": False, "stands": s.stuck_since}
                     # compacting: as the worker's other saves (2026-09-21)
                     self._save_registry(s, fields=("launchError", "compacting"))
             except Exception:
@@ -3513,7 +3518,8 @@ class CodexBackend:
                 s.turn_id = turn_id
                 s.state = "working"
                 s.since = time.time()
-                s.launch_error = None
+                s.launch_error = s.stuck_since = None
+                s.turn_began = time.time()
                 s.turn_rejection = None
                 # the row names the accepted turn in the same write that takes its prompt off the queue (2026-09-22):
                 # a kernel exit from here to the turn's end leaves the mark, which the next load settles

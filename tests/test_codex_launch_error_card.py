@@ -120,6 +120,10 @@ class CodexLaunchErrorCard(unittest.TestCase):
             while time.time() < end and len(seen) < n + 2:
                 time.sleep(.01)
             self.assertEqual(stop()["at"], at, "tried again: the same stop, since the first failure")
+            km._codex_backend = cb.CodexBackend(jd.STATE, client_factory=refused, log=self.logs.append)
+            self.assertEqual(stop()["at"], at, "and the next kernel's: nothing new to ring for")
+            km._codex_backend.kill(sid)
+            km._codex_backend = be
             be.kill(sid)
 
     def _assert_framed_as_the_app_servers(self, text):
