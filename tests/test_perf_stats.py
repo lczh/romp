@@ -15,6 +15,7 @@ import concurrent.futures
 import inspect
 import io
 import json
+import mmap
 import os
 import re
 import sys
@@ -541,13 +542,12 @@ class Collector(unittest.TestCase):
 
 
 class ProcessStatsFallback(unittest.TestCase):
-    """_process_stats reads VmRSS from /proc/self/status; a platform without /proc (macOS) gets
-    ru_maxrss, which the kernel there reports in bytes and Linux in KB, so only the darwin branch
-    scales. Both branches are driven here: /proc is made to fail on every platform, and the
-    platform name and the rusage read are patched so the figure is exact."""
+    """_process_stats reads VmRSS from /proc/self/status. Without it Linux gets ru_maxrss, in KB, and macOS its
+    physical footprint, the current size: ru_maxrss is the peak, and stood there until 2026-12-31. /proc is made to
+    fail on every platform, and the platform name and the rusage read are patched so the figure is exact."""
 
     class _Usage:
-        ru_maxrss = 2048 * 1024                              # bytes on darwin, KB on linux
+        ru_maxrss = 2048 * 1024
 
     def _stats(self, platform):
         real_open = open
@@ -570,9 +570,20 @@ class ProcessStatsFallback(unittest.TestCase):
             self.assertIn(k, st)
         self.assertEqual(st["pid"], os.getpid())
 
-    def test_on_darwin_ru_maxrss_is_bytes_and_is_scaled_to_kb(self):
-        st = self._stats("darwin")
-        self.assertEqual(st["rss_kb"], 2048, "ru_maxrss // 1024")
+    def test_on_darwin_it_is_the_footprint_which_goes_down_again(self):
+        with mock.patch.object(km, "_footprint_bytes", lambda: 3000 * 1024 + 5):
+            self.assertEqual(self._stats("darwin")["rss_kb"], 3000)
+        with mock.patch.object(km, "_footprint_bytes", side_effect=OSError("refused")):
+            self.assertEqual(self._stats("darwin")["rss_kb"], 0, "never the peak in its place")
+        if sys.platform != "darwin":
+            self.skipTest("no proc_pid_rusage on this platform")
+        before = km._process_stats()["rss_kb"]
+        held = mmap.mmap(-1, 64 << 20)                        # (freed by malloc, a block this size may stay the process's)
+        held.write(b"x" * (64 << 20))
+        grown = km._process_stats()["rss_kb"]
+        self.assertGreater(grown - before, 56 << 10)
+        held.close()
+        self.assertLess(km._process_stats()["rss_kb"], grown - (48 << 10), "a trim is seen")
 
     def test_with_proc_present_the_fallback_is_not_used(self):
         import resource

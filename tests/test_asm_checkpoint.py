@@ -274,7 +274,6 @@ class StringRowsAndRestoreSplit(Harness):
             "build": lambda la, k: la[k],
             "text_flags": lambda la, k: la._index.text_flags(la._rows[k]),
             "uuid_of": lambda la, k: la._index.uuid_of(la._rows[k]),
-            "uuids": lambda la, k: la.uuids(),
             "user_facts (the tally)": lambda la, k: km_._interrupt_marks_facts([{"id": "t", "t": 0, "atoms": la}]),
             "tool_ids (the background hold)": lambda la, k: la.tool_ids(),
         }

@@ -430,7 +430,7 @@ class ProvisionalLegsMatchBuilt(unittest.TestCase):
     """Round three (the medium): over constructed legs, the provisional status equals the REAL built status on every key the
     skeleton chip painter reads (tab-widgets.ts and render.ts: the state, the five on-you flags, faded, ctx, ctxColor and
     ctxTone), plus the tints. A real session on disk (the snapshot test's fixture shape), the real build_session."""
-    PAINTER_KEYS = ("state", "apiTooLong", "apiSpendLimit", "apiModelLimit", "apiAuthErr", "apiRefusal", "faded", "ctx", "ctxColor",
+    PAINTER_KEYS = ("state", "apiTooLong", "apiSpendLimit", "apiModelLimit", "apiAuthErr", "apiRefusal", "apiLaunch", "faded", "ctx", "ctxColor",
                     "ctxTone", "ctxOver", "needsYou", "needsYouCount", "modelColor", "effortColor", "modelTone", "effortTone")
 
     @staticmethod

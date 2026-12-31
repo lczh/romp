@@ -966,6 +966,17 @@ class NeverAnotherPart(_Shadowed):
             got = self.feed(); self.assertEqual(self.sh.n["served"], 3, self.sh.report())
             self.assertEqual(self.same(got)["blocked:" + api]["text"], "Which database?")
 
+    def test_a_session_that_could_not_start_is_blocked_on_its_goal_or_on_a_card_of_its_own(self):
+        web, api = fm.SIDS[:2]
+        f = jd.GOALDIR / (api + ".json"); st = json.loads(f.read_text()); st["nodes"], st["status"] = {}, {}; st.pop("lastNode", None); f.write_text(json.dumps(st))
+        for at in (NOW - 50, 0):
+            self.live.update({s: dict(self._row(), launchStop={"text": "codex turn failed: boom", "at": at}) for s in (web, api)})
+            time.sleep(.02)
+            self.sh.n.clear()
+            got = self.feed(); self.assertEqual(self.sh.n["served"], 3, self.sh.report())
+            cards = self.same(got)
+            self.assertEqual([(cards[i]["column"], cards[i]["blocked"]["launch"]) for i in (web + ":g1", "blocked:" + api)], [("needs_input", True)] * 2)
+
     def test_a_question_before_the_ask_is_filed_is_no_working_card(self):
         # the person's ask has no goal yet, and its stand-in said Working while the session waited on them (2026-12-28)
         api = fm.SIDS[1]

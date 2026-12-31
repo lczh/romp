@@ -463,6 +463,13 @@ class JudgeUsageIncrementalCache(unittest.TestCase):
                            "in": kw.get("i", 10), "out": kw.get("o", 5),
                            "cost": kw.get("cost", 0.01), "ms": 100})
 
+    def test_the_rows_share_their_field_names(self):
+        for t in (NOW - 1800, NOW - 600):
+            with open(jd.STATE / "judge-usage.jsonl", "a") as fh:
+                fh.write(self._row(t) + "\n")
+            rows = km._judge_usage_rows()                # each its own read: a live log grows a row at a time
+        self.assertTrue(all(a is b for a, b in zip(*rows)), "one string a name, not one a row (2026-12-31)")
+
     def test_appends_parse_incrementally_and_rollup_reads_the_cache(self):
         p = jd.STATE / "judge-usage.jsonl"
         p.write_text(self._row(NOW - 1800) + "\n")

@@ -80,6 +80,12 @@ test("a refusal block names the refusal and the remedy — never a bare \"API er
   assert.doesNotMatch(rf400.text, /API error 400/);
 });
 
+test("a session that could not start is said so, not called an API error", () => {
+  const la = badgeNotices([base({ blocked: { state: "apiError", launch: true, text: "claude: not found" } })], new Set()).notices[0];
+  assert.match(la.text, /could not start/);
+  assert.doesNotMatch(la.text, /API error/);
+});
+
 test("a refusal after a plain error on the same card is a NEW episode — its own bell entry", () => {
   // the signature's class slot must discriminate the refusal, or a refusal arriving while a status-less
   // transient episode is still in the seen set (error → auto-retry → refusal) mints no entry at all

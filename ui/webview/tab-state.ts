@@ -13,6 +13,7 @@ export interface TabStateLike {
   apiModelLimit?: boolean;
   apiAuthErr?: boolean;
   apiRefusal?: boolean;
+  apiLaunch?: boolean;   // the session could not start (an expired login, a CLI that does not start): on you, nothing retries it
   needsYou?: boolean | null;   // the FEED's per-session needs-you verdict (build_session's status; null before the first feed build)
   needsYouCount?: number | null;   // the count of this session's needs-you cards (needsYouCount, additive beside needsYou, the same feed rule tallied); the numbered badge's value, null/absent before the first feed build or from an older kernel (plans/tab-state-badge.md)
 }
@@ -23,10 +24,10 @@ export function tabStateClass(s: TabStateLike | null | undefined): string {
   if (st === "working") return "tab-working";
   // "blocked" is an API error. An on-YOU one — "prompt is too long" (compact), a monthly spend cap
   // (raise it, the user 2026-07-14), a spent model allowance (switch model, the user 2026-08-01), an
-  // auth failure, or a safeguards refusal (rewrite the ask, the user 2026-08-15) — is alarm-red
+  // auth failure, a safeguards refusal (rewrite the ask, the user 2026-08-15), or a session that could not start — is alarm-red
   // dashed; a TRANSIENT API error is auto-retrying and needs no attention → the amber retrying
   // treatment, not red (the user 2026-06-29).
-  if (st === "blocked") return (s!.apiTooLong || s!.apiSpendLimit || s!.apiModelLimit || s!.apiAuthErr || s!.apiRefusal) ? "tab-blocked" : "tab-retrying";
+  if (st === "blocked") return (s!.apiTooLong || s!.apiSpendLimit || s!.apiModelLimit || s!.apiAuthErr || s!.apiRefusal || s!.apiLaunch) ? "tab-blocked" : "tab-retrying";
   if (st === "needsInput" || st === "awaiting") return "tab-awaiting";   // legacy name = an older remote kernel
   if (st === "retrying") return "tab-retrying";                          // amber: soft-blocked on an API auto-retry
   if (st === "compacting" || st === "clearing") return "tab-compacting"; // both: a context op in flight

@@ -9,7 +9,9 @@ climbs back when it leaves (the fold entry rebuilt, the prefix released); every 
 list. The proto-2 base never ends on one of the kernel's transient live-tail keys (an input echo, the command chip;
 2026-09-19): the landing that replaces such a key is a delta after the record before it, and a full frame sent to a
 client holding a base is counted by reason and filed as a client-diag row. Synthetic transcripts only (the stage 4a served fixture's builder and the golden compaction scenarios)."""
+import collections
 import contextlib
+import gc
 import io
 import json
 from unittest import mock
@@ -21,6 +23,7 @@ import sys
 import tempfile
 import time
 import unittest
+import weakref
 from pathlib import Path
 from romp_load import load_source
 HERE = os.path.dirname(os.path.realpath(__file__))
@@ -1560,6 +1563,64 @@ class HydrationRace(Harness):
             with em._ASM_CKPT_LOCK:
                 em._HYDRATED.pop("x1", None)
         em._hydrate_one({"uuid": "x2"}, {"uuid": "x2"})                   # a finished atom: a no-op, not a KeyError
+
+
+class ATreeTheStoreReplaced(Harness):
+    """2026-12-31: a live kernel held 16 restored trees for 11 sessions. A memo that knows a tree by identity kept the old one
+    until its tab was built again, and a tab at rest is not."""
+
+    def setUp(self):
+        super().setUp()
+        self.live = {SID: collections.defaultdict(lambda: None, state="idle", since=NOW - 600, t=NOW - 600)}
+        km._live_map = lambda: self.live
+        for memo in (km._intr_marks_memo, km._task_fold_memo, km._ledger_memo, km._merge_sets_memo, km._lanes_memo, km._BG_TOPS_CACHE):
+            memo.clear()
+
+    def views(self):
+        """Every view over the tree the store holds, each leaving its memo; the three a session at rest does not fill, by hand."""
+        km.build_session(SID, NOW, {}); km.build_feed(NOW, self.live); km.build_timeline(NOW, self.live)
+        tree = km._parse(self.leaf, SID, NOW)
+        km._merge_tx_sets(tree, SID)
+        km._ledger_memo[SID] = (None, tree, None, [], []); km._BG_TOPS_CACHE[SID] = (tree, None, {})
+        self.tick()
+
+    def tick(self):
+        km._interrupt_block_tick(NOW, self.live)                         # the pusher's, every cycle, with the sweep at its end
+
+    def held(self):
+        return {"marks": len(km._intr_marks_memo), "tasks": len(km._task_fold_memo[SID]), "ledger": len(km._ledger_memo),
+                "merge": len(km._merge_sets_memo), "lanes": len(km._lanes_memo), "tops": len(km._BG_TOPS_CACHE)}
+
+    def test_no_memo_keeps_it_and_a_tab_at_rest_over_the_stores_tree_loses_nothing(self):
+        self.write(transcript(NOW - 86400, turns=60, compact_every=25))
+        self.document(); self.fresh()
+        self.views()
+        whole = self.held()
+        self.assertTrue(all(whole.values()), "each memo has its entry over this tree: %r" % whole)
+        self.tick()
+        self.assertEqual(self.held(), whole, "a tab at rest keeps them, cycle after cycle")
+        self.assertIs(km._chat_fold[SID]["parsed"], km._parse(self.leaf, SID, NOW))
+        old = weakref.ref(km._parse(self.leaf, SID, NOW)["turns"][0]["atoms"])
+        with em._ASM_LOCK:
+            em._ASM_CACHE.clear()
+        jd._PARSE_CACHE.clear(); jd._CHAIN_MEMO.clear()                                          # the tree is restored anew, and no tab is built for it
+        self.assertIsNot(km._parse(self.leaf, SID, NOW)["turns"][0]["atoms"], old())
+        self.tick(); gc.collect()
+        self.assertIsNone(old(), "nothing holds the tree the store has replaced")
+        self.assertIsNone(km._chat_fold[SID]["parsed"], "the chat's prefix stays, without it")
+
+    def test_the_chat_still_folds_onto_a_prefix_whose_tree_was_let_go(self):
+        recs = transcript(NOW - 86400, turns=30, compact_every=100)
+        self.write(recs)
+        km.build_session(SID, NOW, {})
+        last = _last_uuid(recs)
+        self.write(recs + [G.uline(NOW - 500, "and the last one?", "u_z", last), G.aline(NOW - 490, "done", "a_z", "u_z", stop="end_turn")])
+        km._parse(self.leaf, SID, NOW)                                   # a judge reads the turn first: another tree, folded
+        self.tick()
+        self.assertIsNone(km._chat_fold[SID]["parsed"])
+        before = dict(km._CHAT_FOLD_STATS)
+        km.build_session(SID, NOW, {})
+        self.assertEqual({k: v - before.get(k, 0) for k, v in km._CHAT_FOLD_STATS.items() if v != before.get(k, 0)}, {"fold": 1})
 
 
 if __name__ == "__main__":

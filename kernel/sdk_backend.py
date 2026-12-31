@@ -10094,7 +10094,14 @@ class SdkSession:
                 parts.append("the turn for %d finished background task%s" % (n, "" if n == 1 else "s"))
         if self._ask_parked():
             parts.append("its question to you" if cut else "your answer to its question")
-        lock = getattr(self, "_sub_lock", None)
+        parts += self.beside_the_turn()
+        if len(parts) > 1:
+            return ", ".join(parts[:-1]) + " and " + parts[-1]
+        return parts[0] if parts else ""
+
+    def beside_the_turn(self) -> list:
+        """The work a relaunch waits for beside a turn, in words: "1 subagent", "2 background tasks"."""
+        parts, lock = [], getattr(self, "_sub_lock", None)
         if lock is not None:
             with lock:
                 subs = set(getattr(self, "_subagents", None) or ())
@@ -10103,9 +10110,7 @@ class SdkSession:
                 parts.append("%d subagent%s" % (len(subs), "" if len(subs) == 1 else "s"))
             if tasks:
                 parts.append("%d background task%s" % (len(tasks), "" if len(tasks) == 1 else "s"))
-        if len(parts) > 1:
-            return ", ".join(parts[:-1]) + " and " + parts[-1]
-        return parts[0] if parts else ""
+        return parts
 
     def _busy_words(self, running: bool = False) -> str:
         """What holds a relaunch, in words. `running`: the words end in "running" (the waiting line's), said after the
@@ -22233,6 +22238,17 @@ class SdkBackend:
         reg = read_reg(self.state_dir, sid)
         return {"modelFallback": self.fallback_row_for_reg(reg)} if reg else {}
 
+    def picks_waiting(self, sid: str) -> dict:
+        """{pick (PICK_LAUNCH_KEYS): what the relaunch that carries it waits for (relaunch_waits)}, {} when none waits."""
+        s = self.sessions.get(sid)
+        words = s.relaunch_waits() if s else ""
+        wait = (read_reg(self.state_dir, sid) or {}).get("relaunchWait") if words else None
+        return {pick: words for pick in (wait or {}).get("picks") or {}}
+
+    def beside_the_turn(self, sid: str) -> list:
+        s = self.sessions.get(sid)
+        return s.beside_the_turn() if s else []
+
     def rename(self, sid: str, new_name: str) -> bool:
         reg = read_reg(self.state_dir, sid)
         if not reg:
@@ -24428,7 +24444,7 @@ class SdkBackend:
         so live_sessions can guard it PER SESSION (one bad row must not hide the other sessions)."""
         s = self.sessions.get(sid)
         if s and s.thread.is_alive():
-            return s.snapshot(retry_on=retry_on)
+            return dict(s.snapshot(retry_on=retry_on), launchError=self.launch_error(sid))
         ls = last_state(self.state_dir, sid)
         st = ls.get("state") or "waiting"
         # A NOT-running (dormant, resumable) SDK session can't actually be mid-turn: after a kernel
@@ -24445,6 +24461,7 @@ class SdkBackend:
         _dl = self.default_login(reg)   # once per row: the stored login the reg names, or the explicit default's (2026-09-14)
         return {"state": st,
                     "since": str(ls.get("t") or ""),
+                    "launchError": self.launch_error(sid),   # beside the snapshot's too: why its CLI could not start
                     # not running (e.g. post-restart): prefer the last LIVE model we persisted
                     # (liveModel), else the chosen alias — so the badge isn't blank while dormant.
                     "model": model_label(reg.get("liveModel") or "", reg.get("model") or ""),

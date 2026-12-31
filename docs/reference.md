@@ -41,7 +41,7 @@ These are for scripting and for agents rather than daily use:
 | `romp mail …` | The postal service from the shell (below) |
 | `romp send <session> [--tag <label>] <text>` | Hand a session a message, on either backend. Anything a script, cron job, or launcher composes SHOULD carry a tag (one word, letters/digits/dashes, up to 24 chars): the chat then renders it as machine-sent under that label instead of as the user's typed words. Raw POST /send callers pass it as the JSON `tag` field (`{name, text, tag}`; a malformed tag fails the whole send, loudly); `--tag` is the CLI's equivalent. Both resolve to the `<!-- romp-tag: <label> -->` marker in the delivered text |
 | `romp new --speed standard\|fast <name>` | The speed the SDK session starts at, written as the session's own pick (its fast badge's **Slow** or **Fast**) before its first launch, so that launch already runs at it and nothing is typed into the conversation; its forks and comment threads inherit it, unless a thread is given a speed of its own (the comment dialog, or the Fast comment threads default). Without the flag the machine's Always fast switch decides. Any other word creates nothing, and a Codex session, which has no fast mode, is refused. If `<name>` already runs, the pick is taken only where nothing has to be typed: recorded for the next launch of a session that is not connected, applied by a relaunch once nothing would be cut where the running CLI was launched without fast mode's opt-in, and recorded alone where it already runs at that speed. Where the change is the typed `/fast` command it is refused, with a line naming the session's Fast badge, and nothing changes |
-| `romp new --env NAME=VALUE <name>` | A per-session env var for the SDK session, repeatable; a re-run against a running `<name>` replaces the whole set; vars not re-named are dropped |
+| `romp new --env NAME=VALUE <name>` | A per-session env var for the SDK session, repeatable; a re-run against a running `<name>` replaces the whole set; vars not re-named are dropped. On a session that is busy, a model, effort or env change waits, and the command says `queued` with what it waits for instead of `applied` |
 | `romp new --no-env <name>` | Clear a running SDK session's per-session env (declares the empty set) |
 | `romp new --in <tag> <name>` | Put the new SDK or Codex session in `<tag>`, so its tab lands in that group (repeatable; a name that does not exist yet creates the tag). Applies to `<name>` if it already runs. The kernel echoes `tags` (the session's tags) and, per `--in`, the stored name it landed as (`tagsApplied`, beside `tagsRequested`): a name the store trimmed or clamped prints as "applied as"; a missing echo, or a tag the kernel refused, prints a warning |
 | `romp new --no-inherit <name>` | Run inside a romp session, `romp new` sends that session's stable id (`ROMP_SID`) as the new session's `parent` (marked `parentAuto`), and the kernel copies the parent's tags onto the child; inside a comment thread, the parent is the session the thread belongs to. This flag withholds the parent, so the new session starts outside them. A kernel that never ran the calling session creates the session untagged and echoes `parentIgnored`, which the CLI reports in one line. Raw POST /new callers pass `parent` (a live name or a known sid; an unknown one is a 400 unless `parentAuto` is set) and `tags` (a list of names); opening a name that already runs never inherits; a name that is being registered by another request right now is a 409 whose `error` says which door holds it |
@@ -3221,8 +3221,10 @@ The snapshot's fields, all plain numbers (`ms` is milliseconds of wall time):
 
 - `now`, `since`, `uptime_s`, `log`: the clock, when the counters started,
   seconds since the process started, and whether the `romp-perf` log is on.
-- `process`: `rss_kb` (resident set size in KB: the current size on Linux,
-  read from `/proc`; the peak, `ru_maxrss`, on macOS, which has no `/proc`),
+- `process`: `rss_kb` (the process's current size in KB: the resident set on
+  Linux, read from `/proc`; on macOS the physical footprint, which Activity
+  Monitor calls Memory and which counts pages the system has compressed; it
+  was the peak, `ru_maxrss`, until 2026-12-31),
   `threads`, `cpu_s`, `pid`, and `malloc`, glibc's own books for the process
   (2026-11-14; `mallinfo2`, glibc 2.33 and later): `arena` (the main heap and
   every further arena, in use and free), `mmapped` (chunks served by `mmap`
@@ -3352,10 +3354,10 @@ The snapshot's fields, all plain numbers (`ms` is milliseconds of wall time):
   until it expires). It weighs atoms as built: a
   hydrated atom also holds its body, which `hydrated` counts only while its
   memo holds it. `restoredIndexes` is the live lazy indexes: `indexes`,
-  `rows` and `rowBytes` (the encoded atom rows), `records` (the document's
-  record rows, counted once when several indexes share one document's list,
-  and also counted by the assembly document memo while it holds the
-  document) and `userFacts`. The block reads a length,
+  `rows` and `rowBytes` (the atom rows, packed, with an offset a row),
+  `records` and `recordBytes` (the document's record rows likewise; both
+  counted once when several indexes share one document's) and `userFacts`.
+  The block reads a length,
   a counter or a number a holder keeps per cache, under the cache's own lock
   where its readers take one and over a copied value list otherwise, and
   the estimates never iterate a records list or an index's rows; on a plain
@@ -5262,7 +5264,7 @@ The snapshot's fields, all plain numbers (`ms` is milliseconds of wall time):
   recomputed, never read as dead; a refused row stands on disk until the
   next changed write), `computeMs` the whole milliseconds the cold tallies
   took, `persisted` the rows held. The light facts the tally reads are cached
-  per pre-cut index (user rows only, about 447 bytes each, at most 8192 rows
+  per pre-cut index (user rows only, about 490 bytes each, at most 8192 rows
   an index, the cache cleared whole past that; the parse cache holds up to
   256 indexes, so about 937 MB at the theoretical worst; `asmIndex.userFacts`
   on `/perf` is the gauge of resident facts summed over the live indexes,

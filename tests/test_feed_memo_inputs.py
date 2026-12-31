@@ -134,6 +134,8 @@ km = load_source("romp_kernel_feed_memo_inputs", os.path.join(BIN, "romp-kernel"
 HELPERS = {
     # the transcript (the cache-only parse, the anchors, the api-error tail, the background scans)
     "_api_error": ("sig", ("transcript",)),
+    "_launch_err": ("sig", ("row",)),
+    "_launch_placeholder": ("pure", "over _launch_err's record and the session's name"),
     "_open_turn_progress": ("sig", ("transcript",)),
     "_pure_delegation_top": ("sig", ("transcript",)),
     "_seg_key": ("sig", ("transcript",)),
@@ -251,7 +253,8 @@ ROW_READERS = {
     "_cap_switch_offer": ("tm", {"authLive", "auth", "authPending"}),
     "_bg_live_norm": ("live", {"bgTasks"}),
     "_awaiting_live_rows": ("tm", {"subagents"}),
-    "_session_awaiting": ("live", set()),                                   # `live is not None` alone: no field
+    "_launch_err": ("tm", {"launchStop"}),
+    "_session_awaiting": ("live", {"launchStop"}),
     "_warm_wanted": ("tm", {"state"}),
     "_interrupting": ("tm", {"interrupting", "snapT"}),
 }

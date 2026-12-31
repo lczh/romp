@@ -253,6 +253,14 @@ class StreamScannerMatchesTheReference(unittest.TestCase):
                     self.assertEqual(nread, len(blob), "the stream read every byte to the end, the partial included")
                     self.assertEqual(pos, len(blob), "and left the file at its end, where the reader's guard capture seeks from")
 
+    def test_a_tables_rows_share_their_field_names_across_reads(self):
+        """2026-12-31: a name was a string of its own in every row, most of a table of small rows. A row that is no object is as it was."""
+        rows = [{"at": 1, "from": "web", "nested": {"at": 2}}, {"at": 3, "from": "api"}, ["at"], 7]
+        got = [em._scan_jsonl_stream(io.BytesIO(json.dumps(r).encode() + b"\n"), 0)[0][0] for r in rows]
+        self.assertEqual(got, rows)
+        self.assertEqual([list(r) for r in got[:2]], [["at", "from", "nested"], ["at", "from"]])
+        self.assertTrue(all(a is b for a, b in zip(got[0], got[1])), "one string a name, whichever read made the row")
+
     def test_the_partial_is_left_and_the_offsets_carry_the_base(self):
         blob = self.CASES["a trailing partial line without its newline"]
         ref, st, nread, _ = self._both(blob, 1000)

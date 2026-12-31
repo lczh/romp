@@ -36,11 +36,13 @@ memory stayed. Pinned here, all through the kernel's own heap block:
   entries' own size is said to be a count alone.
 
 Synthetic fixtures only: placeholder uuids, the notes-api demo names, invented text."""
+import array
 import gc
 import io
 import json
 import os
 import shutil
+import sys
 import tempfile
 import threading
 import types
@@ -133,6 +135,13 @@ def _turn_after(recs, k):
              "message": {"role": "user", "content": "and then the tests for the api"}},
             {"type": "assistant", "timestamp": _iso(t + 10), "uuid": a, "parentUuid": u,
              "message": {"role": "assistant", "stop_reason": "end_turn", "content": [{"type": "text", "text": "Two more."}]}}]
+
+
+class _NoWalkArray(array.array):
+    """A packed run's offsets: a gauge asks their number, and no row is read without them."""
+    def _no(self, *_a):
+        raise AssertionError("a gauge read a packed row")
+    __getitem__ = __iter__ = _no
 
 
 class _NoWalk(list):
@@ -829,18 +838,21 @@ class RestoredIndexes(Base):
         h1 = _heap()["restoredIndexes"]
         rb = sum(len(r.encode("utf-8")) for r in rows)
         self.assertEqual(_delta(h0, h1, "indexes", "rows", "rowBytes", "records", "userFacts"),
-                         {"indexes": 1, "rows": 40, "rowBytes": rb, "records": 30, "userFacts": 3})
-        self.assertEqual(h1["bytes"] - h0["bytes"],
-                         rb + 40 * em.INDEX_ROW_OVERHEAD_BYTES + 30 * em.INDEX_RECORD_ROW_BYTES + 3 * em.USER_FACT_BYTES)
+                         {"indexes": 1, "rows": 40, "rowBytes": rb + 41 * 4, "records": 30, "userFacts": 3})   # an offset a row, and the end's
+        self.assertEqual(h1["bytes"] - h0["bytes"], h1["rowBytes"] - h0["rowBytes"] + h1["recordBytes"] - h0["recordBytes"] + 3 * em.USER_FACT_BYTES)
+        self.assertEqual([ix.rowb[k].decode() for k in range(40)], rows)
+        self.assertEqual([ix.records[k] for k in range(30)], recs, "a record row comes back as the document had it, None and numbers too")
+        held = sum(sys.getsizeof(x) for run in (ix.rowb, ix.records) for x in (run.buf, run.at))
+        self.assertLess(held, h1["bytes"] - h0["bytes"] + 400, "and nothing is held a row beyond what the gauge says")
+        self.assertLess((h1["recordBytes"] - h0["recordBytes"]) / 30, 150, "a list of ten was 430 bytes")
         del ix
         gc.collect()
         self.assertEqual(_heap()["restoredIndexes"], h0, "a dropped index takes its share with it")
 
     def test_indexes_over_one_document_count_its_record_rows_once(self):
-        """Red at the first cut (review of 2026-10-01): an index keeps its document's record rows by reference, and the
-        restore road's document is the memo's shared object, so every restore of one leaf while the memo holds the document
-        builds an index over the very same list; with two such indexes alive the gauge counted the rows twice. The atom rows
-        are encoded per index, so those still count per index."""
+        """Red at the first cut (review of 2026-10-01): two trees restored from one document share its rows, and with both
+        alive the gauge counted them twice. Since 2026-12-31 they share the packed runs, the atom rows' among them, however
+        the document was read each time; a row patched in one is patched in that one alone."""
         rows = [json.dumps({"syn": True, "s": {"uuid": "bbbbbbbb-2222-3333-4444-%012d" % k, "type": "assistant", "t": T0 + k}})
                 for k in range(5)]
         recs = [["cccccccc-2222-3333-4444-%012d" % k, "k", "u", None, 1000 + k, T0 + k, 0, 300 + k, 0, None] for k in range(9)]
@@ -848,10 +860,17 @@ class RestoredIndexes(Base):
         _collect_leftovers()
         h0 = _heap()["restoredIndexes"]
         a = em.LazyIndex(doc, SID % 8, str(self.proj / "web.jsonl"))
-        b = em.LazyIndex(doc, SID % 8, str(self.proj / "web.jsonl"))
-        self.assertIs(a.records, b.records, "both indexes hold the document's one list")
+        b = em.LazyIndex(json.loads(json.dumps(doc)), SID % 8, str(self.proj / "web.jsonl"))
+        self.assertTrue(a.records.buf is b.records.buf and a.rowb.buf is b.rowb.buf, "both indexes hold the document's rows once")
+        other = em.LazyIndex(dict(doc, atoms=rows[:4]), SID % 8, str(self.proj / "web.jsonl"))
+        self.assertIsNot(other.rowb.buf, a.rowb.buf, "another document's rows are its own")
+        del other
+        gc.collect()
         h1 = _heap()["restoredIndexes"]
-        self.assertEqual(_delta(h0, h1, "indexes", "rows", "records"), {"indexes": 2, "rows": 10, "records": 9})
+        self.assertEqual(_delta(h0, h1, "indexes", "rows", "records"), {"indexes": 2, "rows": 5, "records": 9})
+        b.rowb[1] = b'{"syn": 1, "s": {"uuid": "a longer row than the one that stood here", "type": "assistant", "text": "x"}}'
+        self.assertEqual([a.rowb[k].decode() for k in range(5)], rows)
+        self.assertEqual((b.uuid_of(1)[:8], [b.rowb[k].decode() for k in (0, 2, 3, 4)]), ("a longer", [rows[k] for k in (0, 2, 3, 4)]))
         del a
         gc.collect()
         h2 = _heap()["restoredIndexes"]
@@ -899,10 +918,11 @@ class Cheap(Base):
             em._JSONL_CACHE[str(grown)] = ent_g[:4] + (_NoWalk(ent_g[4]),) + ent_g[5:]
         ix = em.LazyIndex({"atoms": [json.dumps({"syn": True, "s": {"uuid": "dddd", "t": T0}})] * 5, "records": [["dddd"]] * 3,
                            "fsids": []}, SID % 4, str(self.proj / "api.jsonl"))
-        ix.rowb, ix.records = _NoWalk(ix.rowb), _NoWalk(ix.records)
+        for run in (ix.rowb, ix.records):
+            run.at = _NoWalkArray("I", run.at)
         with em._JSONL_CACHE_LOCK:
             lists = [ad._src[str(whole)], ad_g._src[str(grown)], em._JSONL_CACHE[str(other)][4],
-                     em._JSONL_CACHE[str(grown)][4], ix.rowb, ix.records]
+                     em._JSONL_CACHE[str(grown)][4]]
 
         def bounded(what):
             reads = [l.reads for l in lists]

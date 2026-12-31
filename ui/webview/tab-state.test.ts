@@ -15,6 +15,7 @@ test("executed: tabStateClass — the strip's rule, on-you blocks red, transient
   assert.equal(tabStateClass({ state: "blocked", apiModelLimit: true }), "tab-blocked");
   assert.equal(tabStateClass({ state: "blocked", apiAuthErr: true }), "tab-blocked");
   assert.equal(tabStateClass({ state: "blocked", apiRefusal: true }), "tab-blocked");
+  assert.equal(tabStateClass({ state: "blocked", apiLaunch: true }), "tab-blocked", "a session that could not start: nothing retries it");
   assert.equal(tabStateClass({ state: "needsInput" }), "tab-awaiting");
   assert.equal(tabStateClass({ state: "awaiting" }), "tab-awaiting", "the legacy name an older remote kernel sends");
   assert.equal(tabStateClass({ state: "retrying" }), "tab-retrying");

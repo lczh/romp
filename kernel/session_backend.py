@@ -115,7 +115,8 @@ class SessionBackend(ABC):
     def live_sessions(self) -> dict:
         """{sid: {state, model, effort, mode, since, context, color, backend, ...}} for every session this
         backend currently runs. state ∈ working|waiting|idle|permission|compacting (compacting/context% are
-        None on a backend with no such signal). The kernel MERGES every backend's map for one liveness view
+        None on a backend with no such signal), and `launchError` is launch_error's record: a session that could
+        not start reads blocked from it (kernel _launch_stop). The kernel MERGES every backend's map for one liveness view
         across every session."""
 
     # ── control (per-sid) ────────────────────────────────────────────────────────────────────────

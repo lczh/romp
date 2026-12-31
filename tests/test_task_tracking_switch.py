@@ -782,7 +782,7 @@ class TheGoalCardRules(_Base):
         for sid in (self.LIVE, self.GONE):
             for k in [k for k in km._intr_marks_memo if k[0] == sid]:
                 km._intr_marks_memo.pop(k, None)
-            km._INTR_MARKS_DISK.pop(sid, None)
+            km._INTR_MARKS_DISK.pop(sid, None); km.jd.parse_cache_drop(sid)
             km._lift_seen.pop(sid, None); km._BG_TOPS_CACHE.pop(sid, None); km._PLACEMENT_IDX.pop(sid, None)
             km._states_overlay_cache.pop(str(km.jd.STATE / "states" / ("%s.jsonl" % sid)), None)
         for p in (self.live_path, self.gone_path):
@@ -791,12 +791,14 @@ class TheGoalCardRules(_Base):
 
     def _seed(self):
         for sid, path in ((self.LIVE, self.live_path), (self.GONE, self.gone_path)):
-            km._intr_marks_memo[(sid, "judge")] = ("pinned parse",)
+            tree = {"rompUuid": sid, "turns": []}
+            km.jd._PARSE_CACHE[(sid, 0.0, path)] = {False: ("key", tree, path, False, sid, "full")}   # a memo keeps no tree but the store's
+            km._intr_marks_memo[(sid, "judge")] = (tree["turns"],)
             km._INTR_MARKS_DISK[sid] = [0, 0, 0.0, "", False, 0.0, 0.0]
             km._states_overlay_cache[str(km.jd.STATE / "states" / ("%s.jsonl" % sid))] = ("fold",)
             km._SUBAGENT_TREES[str(km._subagents_dir(path))] = ("tree",)
             km._lift_seen[sid] = ("fingerprint",)
-            km._BG_TOPS_CACHE[sid] = ("parse", "store", {})
+            km._BG_TOPS_CACHE[sid] = (tree, "store", {})
             km._PLACEMENT_IDX[sid] = ("store", {})
 
     def _held(self, sid, path):

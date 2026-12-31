@@ -111,6 +111,28 @@ class ListSurface(Restored):
         self.assertEqual(em.asm_index_stats()["materialized"], sum(len(s["atoms"]) for i in range(tree["cutTurn"]) for s in em.segments(tree["turns"][i])) and em.asm_index_stats()["materialized"], "segments build their slices only")
 
 
+class OneOfEach(Restored):
+    def test_a_uuid_a_kind_and_a_tools_name_are_held_once_each(self):
+        """2026-12-31: a restored tree held three strings a uuid, a tuple a record for its kind and a string a call for its tool's name."""
+        path, whole, tree = self.restored_tree("author_kinds")
+        with em._ASM_LOCK:
+            seed = next(e["ad"].seed for e in em._ASM_CACHE.values() if e.get("path") == str(path))
+        own = {u: u for u in seed["types"]}
+        pre = tree["turns"][:tree["cutTurn"]]
+        self.assertTrue(all(own.get(u, u) is u for t in pre for u in t["uuids"] + list(t["pcs"])))
+        kinds = list(seed["types"].values())
+        self.assertLess(len(set(kinds)), len(kinds))
+        self.assertEqual(len({id(k) for k in kinds}), len(set(kinds)))
+        names = [n for td in em._pre_turns_of(json.loads(json.dumps({"records": [], "turns": [
+            {"id": "t", "t": 0, "end": 1, "ended": 1, "atoms": [], "uuids": [], "segs": [], "tools": [["c1", "Bash"], ["c2", "Bash"]]}]})), None) for _i, n in td["tools"]]
+        self.assertIs(names[0], names[1])
+        decodes = em.asm_index_stats()["rowDecodes"]
+        for t in pre:
+            self.assertEqual(t["atoms"].uuids(), [t["atoms"]._index.uuid_of(r) for r in t["atoms"]._rows], "the list's uuids are its rows'")
+            self.assertTrue(all(a is b for a, b in zip(t["atoms"].uuids(), t["uuids"])))
+        self.assertEqual(em.asm_index_stats()["rowDecodes"] - decodes, sum(len(t["uuids"]) for t in pre), "and only this test decoded the rows for them")
+
+
 class Passing(Restored):
     """A reader that looks at each atom once and keeps a result of its own (em.passing): what it looked at does not stay (2026-12-26:
     the feed's first build left 87,000 atoms, about 150 MB, in a live kernel)."""

@@ -1138,6 +1138,13 @@ impl<'a, 'b> Derive<'a, 'b> {
             reads.push(("usage", Out::Bool(true)));
         }
         let auth_login_lbl = layer4::login_refusal_label(if row_truthy(tm) { tm } else { None }, aerr)?;
+        // a session that could not start: the same floor and gate, from the live row (kernel._launch_err)
+        let stop = tm.and_then(|r| r.launch_stop.as_ref()).and_then(J::as_object);
+        let launch = stop.filter(|_| !(aerr_t || who_working || why_t)).map(
+            |m| serde_json::json!({"text": m.get("text"), "t": m.get("at"), "noRetry": true}),
+        );
+        let aerr = launch.as_ref().or(aerr);
+        let aerr_t = aerr.is_some_and(py_truthy);
         let aobj: Option<&serde_json::Map<String, J>> = aerr.filter(|a| py_truthy(a)).and_then(J::as_object);
         let aget = |k: &str| aobj.and_then(|o| o.get(k));
         let aflag = |k: &str| aget(k).is_some_and(py_truthy);
@@ -1694,8 +1701,11 @@ impl<'a, 'b> Derive<'a, 'b> {
                     ("authErr", Out::Bool(aflag("authErr"))),
                     ("refusal", Out::Bool(aflag("refusal"))),
                     ("noRetry", Out::Bool(aflag("noRetry"))),
-                    ("what", what),
                 ]);
+                if launch.is_some() {
+                    m.push(("launch", Out::Bool(true)));
+                }
+                m.push(("what", what));
                 obj(m)
             } else if is_jauth {
                 let j = jerr.expect("jauth_top is set only with a latch entry");
@@ -1796,7 +1806,9 @@ impl<'a, 'b> Derive<'a, 'b> {
         if had_awaiting && !who_working && matches!(ent_awaiting, Out::Null) {
             ent_awaiting = self.name.clone();
         }
-        if !had_working && perm_top.is_none() && ps.is_some() {
+        if let Some(l) = launch.as_ref().filter(|_| api_top.is_none()) {
+            ent_asks.push(self.launch_placeholder(live, l));
+        } else if !had_working && perm_top.is_none() && ps.is_some() {
             let prompt = perm_state.filter(|p| NEEDS_INPUT_STATES.contains(p));
             let pc = if self.store_faulted || prompt.is_some() {
                 None
@@ -1934,6 +1946,41 @@ impl<'a, 'b> Derive<'a, 'b> {
             ("provisional", Out::Bool(true)),
             ("tree", Out::Array(Vec::new())),
         ]))
+    }
+
+    /// kernel._launch_placeholder(name, color, fsid, live, launch).
+    fn launch_placeholder(&self, live: bool, launch: &J) -> Out {
+        let text = || jv(launch.get("text"));
+        let at = || launch.get("t").filter(|t| py_truthy(t)).map_or(Out::Null, ToJson::to_json);
+        let mut m = vec![
+            ("itemId", Out::Str(format!("blocked:{}", self.fsid))),
+            ("sid", Out::Str(self.fsid.to_string())),
+            ("name", self.name.clone()),
+            ("color", self.color.clone()),
+            ("text", text()),
+            ("t", at()),
+            ("live", Out::Bool(live)),
+            ("_ageT", at()),
+        ];
+        m.extend(["turnId", "origin", "followupPending", "summary", "blockSummary", "background"].map(|k| (k, Out::Null)));
+        m.extend([
+            (
+                "blocked",
+                obj(vec![
+                    ("state", Out::Str("apiError".into())),
+                    ("text", text()),
+                    ("noRetry", Out::Bool(true)),
+                    ("launch", Out::Bool(true)),
+                    ("what", text()),
+                ]),
+            ),
+            ("column", Out::Str("needs_input".into())),
+            ("board", Out::Str("feed".into())),
+            ("category", Out::Str("needs_input".into())),
+            ("provisional", Out::Bool(true)),
+            ("tree", Out::Array(Vec::new())),
+        ]);
+        obj(m)
     }
 
     /// kernel._awaiting_card(s, name, color, fsid, live, now, why, kind, since, count, items): None (null in asks) for a

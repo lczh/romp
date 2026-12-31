@@ -17,6 +17,7 @@ export interface ApiCardStatus {
   apiSpendLimit?: boolean;
   apiModelLimit?: boolean;
   apiAuthErr?: boolean;
+  apiLaunch?: boolean;           // the session could not start: nothing retries it, and the card keeps its Retry
   apiNoRetry?: boolean;          // a notice nothing retries: the card draws no line and no buttons at all (render.ts)
   backend?: string;              // a pause Claude's own limit or spend cap set holds no "codex" session (_fire_api_retry)
   retrySuppressed?: boolean;
@@ -31,7 +32,7 @@ export interface ApiCardStatus {
 // card drawn for the thread, whose status the kernel projects to a list of keys (_THREAD_LIVE_STATUS_KEYS in
 // kernel/kernel.py): a field read here and missing there makes a thread's card wear the wrong line (a thread stopped
 // on a spend cap read as about to retry). apierror-line.test.ts holds the two lists together.
-export const API_CARD_STATUS_KEYS = ["apiSpendLimit", "apiModelLimit", "apiAuthErr", "apiRefusal", "apiNoRetry",
+export const API_CARD_STATUS_KEYS = ["apiSpendLimit", "apiModelLimit", "apiAuthErr", "apiRefusal", "apiNoRetry", "apiLaunch",
                                      "retrySuppressed", "retryNextAt", "retryTries", "spendStill"] as const satisfies readonly (keyof ApiCardStatus)[];
 
 /** The global retry pause as the kernel's globalRetryPaused frame carries it. */
@@ -57,13 +58,15 @@ export const MODEL_LIMIT_REMEDY = apiErrorReason({ modelLimit: true });
 // A dead credential: the feed card's sentence for it (the kernel's _feed_session_entry `what`; the test pins the two
 // equal). The feed names the stored login instead when it knows which one was refused; this card says the general one.
 export const AUTH_REMEDY = "this session's sign-in or API key isn't working — fix the login (claude /login) or the key, or switch which one it bills";
+// A session that could not start (2026-12-31): the card's own words say why, this line what to do about it.
+export const LAUNCH_REMEDY = "this session cannot run until the cause below is fixed — then Retry now";
 // A thread the person interrupted: its auto-retry stays off until a turn of theirs lands.
 export const SUPPRESSED_LINE = "auto-retry stopped for this session — send a message to resume";
 
 /** Whether nothing retries this card automatically, pause or no pause: a refusal, a spend cap, a spent
- *  model allowance or a dead credential. The pause is about automatic retries, so it never words these. */
+ *  model allowance, a dead credential or a start that failed. The pause is about automatic retries, so it never words these. */
 export function apiCardOnYou(st: ApiCardStatus | null | undefined): boolean {
-  return !!(st && (st.apiRefusal || st.apiSpendLimit || st.apiModelLimit || st.apiAuthErr));
+  return !!(st && (st.apiRefusal || st.apiSpendLimit || st.apiModelLimit || st.apiAuthErr || st.apiLaunch));
 }
 
 /** The paused line names why and until when: a usage-window pause carries the window's reset, so the card
@@ -97,6 +100,7 @@ export function apiCardSays(st: ApiCardStatus | null | undefined, pause: RetryPa
   if (st?.apiSpendLimit) return remedy(st.spendStill ? SPEND_STILL_REMEDY : SPEND_CAP_REMEDY);
   if (st?.apiModelLimit) return remedy(MODEL_LIMIT_REMEDY);
   if (st?.apiAuthErr) return remedy(AUTH_REMEDY);
+  if (st?.apiLaunch) return remedy(LAUNCH_REMEDY);
   if (pause.paused && !(pause.reason && st?.backend === "codex")) return { line: retryPausedText(pause, nowMs, !!st?.spendStill), remedy: pause.reason === "spend" };
   if (st?.retrySuppressed) return remedy(SUPPRESSED_LINE);
   if (!nextAtMs) return short("retrying soon…");

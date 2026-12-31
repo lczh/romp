@@ -6715,22 +6715,22 @@ class EffortCapability(unittest.TestCase):
     a family heuristic: Fable and Mythos (every version), Opus >= 4.6 and Sonnet >= 4.6 run adaptive
     thinking; Haiku 4.5 and older, Sonnet 4.5 and older, Opus 4.5 and older and every claude-3 model do
     not — that is the CLI's own hardcoded denylist. A bare alias is the catalog's head for it (`haiku` is
-    Haiku 4.5, below the line). A stranger — no family it knows, or no readable version — gets what the
+    Haiku 5.5, past the line). A stranger — no family it knows, or no readable version — gets what the
     CLI gives an unlisted first-party model: adaptive thinking, --effort forwarded, and thinking:disabled
     REFUSED (dropped from the request), so the answer is True and the effort lever, announced once on
     stderr. Answering False there — the env var as the "cost-safe" choice — gets it backwards on
     first-party: that var is exactly the parameter the CLI drops for such a model."""
 
-    ADAPTIVE = ("fable", "opus", "sonnet", "fable[1m]", "Claude-Opus-5", "claude-fable-5", "claude-fable-5-1",
+    ADAPTIVE = ("fable", "opus", "sonnet", "haiku", "claude-haiku-5-5", "fable[1m]", "Claude-Opus-5", "claude-fable-5", "claude-fable-5-1",
                 "claude-opus-5", "claude-sonnet-5", "claude-opus-4-8", "claude-opus-4-7", "claude-opus-4-6",
                 "claude-sonnet-4-6", "claude-opus-4-6-20260115", "us.anthropic.claude-sonnet-5-20260301-v1:0",
                 "claude-opus-5@20260301", "claude-mythos-5", "claude-mythos-5-1")
-    NOT = ("haiku", "claude-haiku-4-5", "claude-sonnet-4-5", "claude-opus-4-5", "claude-opus-4-1",
+    NOT = ("claude-haiku-4-5", "claude-sonnet-4-5", "claude-opus-4-5", "claude-opus-4-1",
            "claude-opus-4-0", "claude-sonnet-4-0", "claude-sonnet-4-5[1m]", "claude-sonnet-4-5-20250929",
            "claude-opus-4-20250514", "claude-3-7-sonnet-20250219", "claude-3-5-haiku-20241022")
 
     def setUp(self):
-        # `haiku -> False` below reads the table only while the alias record is empty: cleared here so
+        # the bare aliases below read the table only while the alias record is empty: cleared here so
         # the pin does not depend on AliasHeadDrift's tearDown having run in the same xdist worker
         jd._ALIAS_SERVED.clear()
 
@@ -6777,11 +6777,14 @@ class EffortCapability(unittest.TestCase):
         jd._UNKNOWN_MODEL_LOGGED.clear()
 
     def test_a_bare_alias_is_the_catalog_head_not_a_blanket_yes(self):
-        # the catalog's aliases block: fable → 5.1, opus → 5, sonnet → 5 (all past the line) but
-        # haiku → 4.5 (below it) — an alias is placed by the version it resolves to, never by family
+        # an alias is placed by the version it resolves to, never by family: every head the table names is past the
+        # line (sonnet 5.6 and haiku 5.5 as Claude Code 2.1.354 serves them), and haiku at 4.5 was below it
+        self.assertEqual((jd._ALIAS_HEAD["sonnet"], jd._ALIAS_HEAD["haiku"]), ((5, 6), (5, 5)))
         with contextlib.redirect_stderr(io.StringIO()) as err:
-            for alias, want in (("fable", True), ("opus", True), ("sonnet", True), ("haiku", False)):
-                self.assertEqual(jd._adaptive_thinking(alias), want, alias)
+            for alias in ("fable", "opus", "sonnet", "haiku"):
+                self.assertTrue(jd._adaptive_thinking(alias), alias)
+            with mock.patch.dict(jd._ALIAS_HEAD, haiku=(4, 5)):
+                self.assertFalse(jd._adaptive_thinking("haiku"))
         self.assertEqual(err.getvalue(), "", "every alias is placeable — nothing announced")
 
 
@@ -6789,7 +6792,7 @@ class IndexTierLever(unittest.TestCase):
     """The index tier's cost lever is EFFORT on a model with adaptive thinking (2026-09-01): the
     thinking-off env var is a no-op the CLI drops on Fable and Mythos (full-cost thinking, silently),
     and effort is the lever those models honor. _judge_run resolves the tier's model first, then: no
-    adaptive thinking (Haiku, Sonnet 4.5, Opus 4.5 and older) → MAX_THINKING_TOKENS=0 and no --effort
+    adaptive thinking (Haiku 4.5, Sonnet 4.5, Opus 4.5 and older) → MAX_THINKING_TOKENS=0 and no --effort
     flag; adaptive thinking (Fable, Mythos, Opus 4.6+, Sonnet 4.6+, and any model the CLI's catalog does
     not place — its first-party default) → `--effort <index-effort setting, default low>`, with the env
     var riding beside it (unconditional on the index tier since the PR #880 review: honored on 4.6+
@@ -6848,18 +6851,18 @@ class IndexTierLever(unittest.TestCase):
                          "the var rides unconditionally on the index tier: a no-op where the CLI drops it (Fable), "
                          "the honored lever on 4.6+ Sonnet/Opus — effort is what lands on Fable")
 
-    def test_opus_and_sonnet_index_models_take_the_same_lever(self):
-        for m in ("opus", "sonnet", "claude-opus-4-8", "claude-opus-5", "claude-sonnet-5", "claude-fable-5-1",
+    def test_opus_sonnet_and_haiku_index_models_take_the_same_lever(self):
+        for m in ("opus", "sonnet", "haiku", "claude-opus-4-8", "claude-opus-5", "claude-sonnet-5", "claude-fable-5-1",
                   "claude-sonnet-4-6", "claude-opus-4-6", "claude-mythos-5-1"):
             self.calls.clear()
             cmd, env, _ = self._run(m)
             self.assertEqual(self._effort_of(cmd), "low", m)
             self.assertEqual(env.get("MAX_THINKING_TOKENS"), "0", "%s: the var always rides the index tier" % m)
 
-    def test_haiku_index_model_keeps_thinking_off_and_passes_no_effort_flag(self):
-        cmd, env, _ = self._run("haiku")
-        self.assertEqual(env.get("MAX_THINKING_TOKENS"), "0", "Haiku has no adaptive thinking: the old lever stays")
-        self.assertNotIn("--effort", cmd, "no effort flag by default on Haiku (the long-standing shape)")
+    def test_a_haiku_4_5_index_model_keeps_thinking_off_and_passes_no_effort_flag(self):
+        cmd, env, _ = self._run("claude-haiku-4-5")
+        self.assertEqual(env.get("MAX_THINKING_TOKENS"), "0", "Haiku 4.5 has no adaptive thinking: the old lever stays")
+        self.assertNotIn("--effort", cmd, "no effort flag by default on it (the long-standing shape)")
 
     def test_pre_4_6_sonnet_and_opus_index_models_keep_thinking_off_and_pass_no_effort_flag(self):
         # Red under a family-only rule ("not Haiku"): Sonnet 4.5 and Opus 4.5 (both in the gear's version
@@ -6905,7 +6908,7 @@ class IndexTierLever(unittest.TestCase):
         # env var
         (jd.STATE / "index-effort").write_text("low")
         jd._state_cache.clear()
-        cmd, env, _ = self._run("haiku")
+        cmd, env, _ = self._run("claude-haiku-4-5")
         self.assertEqual(self._effort_of(cmd), "low")
         self.assertEqual(env.get("MAX_THINKING_TOKENS"), "0")
 
@@ -6927,7 +6930,7 @@ class IndexTierLever(unittest.TestCase):
         # call of this test (setUp cleared the latch) and the second is quiet by the latch — in any order
         self.assertEqual(err2, "", "same model again → no second line (one line per lever change)")
         self.calls.clear()
-        _cmd, _env, err3 = self._run("haiku")
+        _cmd, _env, err3 = self._run("claude-haiku-4-5")
         self.assertIn("MAX_THINKING_TOKENS=0", err3, "a model change re-logs, naming the other lever")
 
     def test_triage_tier_is_untouched(self):
@@ -6960,6 +6963,11 @@ class AliasHeadDrift(unittest.TestCase):
         jd.USAGE = self._td / "judge-usage.jsonl"
         (jd.STATE / "index-effort").unlink(missing_ok=True)
         self._reset()
+        # a table of this class's own, with haiku below the adaptive line: what is tested is a table the CLI has moved
+        # past, whatever versions the real one names today
+        head = mock.patch.dict(jd._ALIAS_HEAD, sonnet=(5, 0), haiku=(4, 5))
+        head.start()
+        self.addCleanup(head.stop)
         os.environ.pop("MAX_THINKING_TOKENS", None)
 
         def fake_run(cmd, **kw):

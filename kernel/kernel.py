@@ -228,11 +228,25 @@ def _malloc_stats(rss_kb):
             "keepcost": int(mi.keepcost), "other": int(rss_kb) * 1024 - arena - mmapped, "readMs": round(read_ms, 3)}
 
 
+_RUSAGE_FN = []         # the library with macOS's proc_pid_rusage, opened once and kept (as _MALLINFO2_FN)
+
+
+def _footprint_bytes():
+    """macOS: what this process holds now, the figure Activity Monitor calls Memory: its own pages, those the system has
+    compressed or swapped among them. The peak stood here until 2026-12-31, and no trim could be seen in it."""
+    import ctypes, struct
+    if not _RUSAGE_FN:
+        _RUSAGE_FN.append(ctypes.CDLL(None))
+    lib, info = _RUSAGE_FN[0], ctypes.create_string_buffer(96)   # rusage_info_v0: a uuid of 16 bytes, then ten counters
+    if lib.proc_pid_rusage(os.getpid(), 0, info):
+        raise OSError("proc_pid_rusage")
+    return struct.unpack_from("Q", info, 72)[0]           # ri_phys_footprint
+
+
 def _process_stats():
-    """rss_kb, thread count, CPU seconds and pid for the /perf snapshot. VmRSS from /proc is the CURRENT
-    resident size; where /proc is absent (macOS) ru_maxrss is the PEAK, in bytes there, so it is scaled
-    to KB and the field is still called rss_kb. The restart ledger's samplers read this too, some under a
-    session lock, so it reaches nothing but /proc: glibc's books are _process_stats_perf's, the snapshot's."""
+    """rss_kb, thread count, CPU seconds and pid for the /perf snapshot. rss_kb is the CURRENT size: VmRSS from
+    /proc, and on macOS, which has none, the physical footprint (_footprint_bytes). The restart ledger's samplers read this
+    too, some under a session lock, so it reaches nothing else: glibc's books are _process_stats_perf's, the snapshot's."""
     rss = 0
     try:
         with open("/proc/self/status") as fh:
@@ -242,9 +256,11 @@ def _process_stats():
                     break
     except Exception:
         try:
-            import resource
-            r = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
-            rss = int(r // 1024) if sys.platform == "darwin" else int(r)
+            if sys.platform == "darwin":
+                rss = _footprint_bytes() // 1024
+            else:
+                import resource
+                rss = int(resource.getrusage(resource.RUSAGE_SELF).ru_maxrss)
         except Exception:
             rss = 0
     return {"rss_kb": rss, "threads": threading.active_count(), "cpu_s": time.process_time(),
@@ -263,7 +279,7 @@ def _resident_bytes():
     and re-read the memory bound at every fold-in, 115 syscalls on a five-level cgroup path, and its review measured a
     median of 27 to 52 ms per fold-in so spent, 0.4 s at worst; this is three, and the bound is read once
     (gc_freeze's _read_gate). The counters are the ones VmRSS and /perf's process.rss_kb report. Where the file cannot
-    be read (macOS, a masked /proc) _process_stats answers with its own fallbacks: VmRSS, else getrusage's peak."""
+    be read (macOS, a masked /proc) _process_stats answers with its own: VmRSS, macOS's footprint, else getrusage's peak."""
     try:
         if not _PAGE_BYTES:
             _PAGE_BYTES.append(int(os.sysconf("SC_PAGE_SIZE")))
@@ -534,8 +550,8 @@ class _PerfStats:
     milliseconds of wall time, `*_s` seconds:
       now, since, uptime_s, log    clock; when the counters started (a restart resets them); seconds
                                    since the process started; whether the romp-perf stderr log is on
-      process                      rss_kb (the CURRENT resident size on Linux, from /proc; the PEAK,
-                                   ru_maxrss, on macOS: _process_stats), threads, cpu_s
+      process                      rss_kb (the CURRENT size: resident on Linux, from /proc; on macOS
+                                   the physical footprint: _process_stats), threads, cpu_s
                                    (time.process_time), pid
       heap                         where that resident size sits at the read (_heap_stats): the allocator's
                                    live blocks (null unless the GET says ?walk=1: the count walks every pool),
@@ -2470,6 +2486,34 @@ def _intr_marks_forget(alive):
     with _INTR_MARKS_DISK_LOCK:                          # the persisted rows are bounded by the same alive set (T401 (3) target 3)
         for sid in [x for x in _INTR_MARKS_DISK if x not in alive]:
             _INTR_MARKS_DISK.pop(sid, None); _INTR_MARKS_DISK_DIRTY[0] = True
+
+
+def _old_trees_let_go():
+    """The memos that know a session's tree by identity let go of a tree the parse store no longer holds (2026-12-31). Such an
+    entry cannot hit again, yet only the next build of its tab replaced it, and a tab at rest has none: a tree restored anew left
+    the old copy, its rows and their adapter's facts behind each of them. A tab at rest over the store's tree loses nothing. The
+    chat fold keeps its entry, whose prefix stands by the turns' fingerprints, and gives up the tree alone; the task fold keeps
+    the turns the new tree shares with the old one."""
+    byid = [(memo, sid, e, e[i]) for memo, i in ((_ledger_memo, 1), (_merge_sets_memo, 0), (_lanes_memo, 0), (_BG_TOPS_CACHE, 0))
+            for sid, e in list(memo.items())]
+    marks, tasks, folds = list(_intr_marks_memo.items()), list(_task_fold_memo.items()), list(_chat_fold.values())
+    trees = jd.parsed_trees() + [e[1] for e in list(_thread_tail_memo.values())]   # read AFTER the memos: a tree one of them holds
+    known, turns = {id(t) for t in trees}, {id(t["turns"]) for t in trees}         #  and the store does not is old, not newer
+    with _LANES_LOCK:                                     # the lanes' own lock: _lanes_forget walks that dict on the pusher
+        for memo, sid, e, tree in byid:
+            if id(tree) not in known and memo.get(sid) is e:
+                memo.pop(sid, None)
+    for key, e in marks:
+        if id(e[0]) not in turns and _intr_marks_memo.get(key) is e:
+            _intr_marks_memo.pop(key, None)
+    for e in folds:
+        if id(e["parsed"]) not in known:
+            e["parsed"] = None
+    for sid, e in tasks:
+        atoms = {id(t["atoms"]) for tree in trees if tree["rompUuid"] == sid for t in tree["turns"]}
+        kept = {k: v for k, v in e.items() if k in atoms}
+        if len(kept) < len(e) and _task_fold_memo.get(sid) is e:
+            _task_fold_memo[sid] = kept
 
 
 def _intr_marks_memo_report():
@@ -16232,6 +16276,7 @@ def _interrupt_block_tick(now, live_map):
     alive_sids = {s["sid"] for s in alive}              # a sid that left the alive set is the event that retires
     _intr_marks_forget(alive_sids)                      # its interrupt-marks entries and its states-overlay fold
     _states_overlay_forget(alive_sids)                  # entry alike
+    _old_trees_let_go()                                 # ...and a tree the store has replaced, from the memos that still hold it
     _subagent_trees_forget(alive)                       # ...and the subagents walk memo's root, by the row's path (2026-09-16)
     # a flip's writer marked the views dirty and woke the pusher: the next cycle carries it (docstring)
 
@@ -18460,6 +18505,26 @@ def _launch_error(sid):
         return None
 
 
+def _launch_error_words(le, codex):
+    """A launch error as its card says it. A missing dependency already reads as a whole sentence with its own remedy; only
+    the raw failures need the "could not start" framing to make sense of a bare stderr line. A Codex session's texts are
+    framed by the Codex backend itself (the login hint, "codex turn failed: …", a raw client failure as the app-server's:
+    CodexBackend._client_failure_text), and several land mid-life (a turn the account refused, an app-server that died), so
+    the claude framing named the wrong process at the wrong moment for every one of them (2026-09-11)."""
+    return le["text"] if le.get("dep") or codex else "This session's claude process could not start — %s" % le["text"]
+
+
+def _launch_stop(le, codex=False):
+    """The live row's `launchStop`, {text, at}: the session is stopped because it could not start (an expired login, a CLI
+    that does not start), or None. Not a usage limit (nothing is broken, the queue waits for the reset), nor a notice
+    nothing retries (noRetry: a compaction that ended loudly, on a session that is fine), nor a Codex failure its worker may be
+    over in a moment (`stands`: since when it is not, CodexBackend's stuck_since). On the row, so the chip, the lane and the card
+    read one fact, the Rust reader's included; the backend's record clears when the session starts."""
+    if not le or le.get("limit") or le.get("noRetry") or codex and not le.get("stands"):
+        return None
+    return {"text": _launch_error_words(le, codex), "at": int(le.get("stands") or le.get("at") or 0)}
+
+
 def _compact_end(sid):
     """The backend's record of the session's compaction ends, or None: {ends, kind, text, at}
     (SessionBackend.compact_end, 2026-09-21; the Codex bracket's end counter with the last end's kind, words
@@ -20614,6 +20679,16 @@ def _speed_error(speed):
     return 'speed must be "standard" or "fast" (got %r)' % (speed,)
 
 
+def _pick_parked_until(sid, be=None):
+    """When a pick parked in the session's queue applies, in the words `romp new` prints (POST /new's `waits`). With `be`, a pick
+    that needs a relaunch, which waits for the work beside the turn as well, a monitor's hours included."""
+    if _limit_hold(sid) is not None:
+        return "when the account's limit lifts"
+    what = "its compaction" if _compacting_now(sid) else "the session's turn"
+    beside = be.beside_the_turn(str(sid)) if hasattr(be, "beside_the_turn") else []
+    return "when %s and its %s end" % (what, " and ".join(beside)) if beside else "when %s ends" % what
+
+
 def _apply_new_session_prefs(sid, body):
     """POST /new's optional per-spawn "model"/"effort" (the user 2026-08-14) and "env": applied through the SAME
     park-aware setters as the dashboard's setModel/setEffort ops, and echoed back so the caller can be
@@ -20633,6 +20708,12 @@ def _apply_new_session_prefs(sid, body):
     `effort`: the setter's verdict used to be dropped here, so `romp new --effort` printed the level as
     applied and exited 0 while nothing changed.
 
+    A pick that did not apply yet is named in `waits` too, {pick: when it applies}: parked in the session's queue (a
+    turn, a compaction, a held account), or taken by the backend and waiting for the relaunch that carries it, which
+    waits for running work (2026-12-31: `romp new --effort` on a busy session printed "applied" and the change landed
+    13 minutes later). The key is absent when nothing waits, and the echoes stay, so an older `romp new` reads the ack
+    as before.
+
     "speed" (`romp new --speed standard|fast`, the user 2026-11-15, who wanted a session's speed chosen where it is
     created) is the one pref that does NOT go through a park-aware setter: _set_fast_or_park parks a "/fast" chip in
     the session's queue whenever a turn is open or the account is held, and its drain may send the literal text,
@@ -20640,7 +20721,7 @@ def _apply_new_session_prefs(sid, body):
     set_speed_pick: on a fresh spawn a registry write the first connect reads (no session object exists yet, so the
     first launch already runs at that speed); on a name that already runs, taken only where nothing has to be sent
     and otherwise echoed as `refused` in the backend's own sentence, which names the Fast badge."""
-    out = {}
+    out, waits = {}, {}
     m = str((body or {}).get("model") or "").strip()
     e = str((body or {}).get("effort") or "").strip()
     ev = (body or {}).get("env")
@@ -20659,7 +20740,8 @@ def _apply_new_session_prefs(sid, body):
         return out
     if m:
         if _pick_vouched(m, be):
-            _set_model_or_park(be, str(sid), m)
+            if _set_model_or_park(be, str(sid), m):
+                waits["model"] = _pick_parked_until(sid)
             out["model"] = m
         else:
             # refused (a value the kernel cannot vouch for: an extra gateway model whose switch is off, a typo)
@@ -20669,7 +20751,9 @@ def _apply_new_session_prefs(sid, body):
             out["refused"] = _model_refusal(m)
             sys.stderr.write("model %r for %s refused (POST /new): not a model this kernel offers\n" % (m, sid))
     if e:
-        took, _parked = _set_effort_or_park(be, str(sid), e)
+        took, parked = _set_effort_or_park(be, str(sid), e)
+        if parked:
+            waits["effort"] = _pick_parked_until(sid, be)
         if took:
             out["effort"] = e
         else:
@@ -20687,8 +20771,16 @@ def _apply_new_session_prefs(sid, body):
         else:
             out["speed"] = sp
     if ev is not None and hasattr(be, "set_env"):
-        _set_env_or_park(be, str(sid), dict(ev))
+        if _set_env_or_park(be, str(sid), dict(ev)):
+            waits["env"] = _pick_parked_until(sid, be)
         out["env"] = dict(ev)
+    if hasattr(be, "picks_waiting"):
+        for pick, work in be.picks_waiting(str(sid)).items():
+            pick = "speed" if pick == "fast" else pick
+            if pick in out:
+                waits.setdefault(pick, "after %s" % work)
+    if waits:
+        out["waits"] = waits
     _push_soon()
     return out
 
@@ -22692,7 +22784,7 @@ _THREAD_LIVE_STATUS_KEYS = ("state", "sinceEpoch", "ctx", "ctxOver", "ctxColor",
                             # a thread stopped on a spend cap read as about to retry and offered Retry now. The page's
                             # decider names the fields it reads (ui/webview/api-card-line.ts API_CARD_STATUS_KEYS, pinned
                             # equal to this tail by apierror-line.test.ts)
-                            "apiSpendLimit", "apiModelLimit", "apiAuthErr", "apiRefusal", "apiNoRetry",
+                            "apiSpendLimit", "apiModelLimit", "apiAuthErr", "apiRefusal", "apiNoRetry", "apiLaunch",
                             "retrySuppressed", "retryNextAt", "retryTries", "spendStill")
 
 
@@ -27560,6 +27652,7 @@ def _sdk_live_norm(st):
     the thread live map (_thread_live) so a thread's row reads exactly as a tab's does (thread-live-1, 2026-10-14)."""
     ctx = st.get("ctx")   # SDK context-fill % from usage (None until a turn lands / while dormant)
     return {"state": st.get("state", ""), "since": _num(str(st.get("since") or "")),
+            "launchStop": _launch_stop(st.get("launchError")),
             "model": st.get("model", ""), "effort": st.get("effort", ""),
             "modelId": str(st.get("modelId") or ""),   # the raw id the CLI reported ("" until one lands): the fast-capability read's key
             "modelPending": bool(st.get("modelPending")),   # a /model switch resolving → badge shows switching-dots
@@ -27658,6 +27751,7 @@ class Sessions:
                     # the Codex backend reports the fields it truly has; everything Claude-only
                     # (fast, auth, compaction %) stays absent rather than faked (plan doc)
                     out[sid] = {"state": st.get("state", ""), "since": _num(str(st.get("since") or "")),
+                                "launchStop": _launch_stop(st.get("launchError"), codex=True),
                                 "model": st.get("model", ""), "effort": st.get("effort", ""),
                                 "context": st.get("context") if isinstance(st.get("context"), (int, float)) else None,
                                 "compactPct": None, "color": (st.get("color") or None),
@@ -34731,7 +34825,7 @@ def _kernel_process_sample() -> dict:
     is written before the exit's work, 2026-10-05; a late full row written after the drain carries the same sample, taken
     at the exit's start, 2026-10-06) and the settled boot (the boot row: the process just born), so the
     kernel's own growth between restarts
-    is a series with no sampler of its own. _process_stats reads /proc (macOS: ru_maxrss, the peak). Never
+    is a series with no sampler of its own. _process_stats reads /proc (macOS: the footprint). Never
     raises; an unreadable process is an empty dict, and the row simply lacks the two fields."""
     try:
         ps = _process_stats()
@@ -38126,7 +38220,8 @@ def _session_awaiting(sid, path, idle, stamp=False):
         # Stopped on an API error with nothing of its own running: the session is BLOCKED, whatever wait was written
         # down before the turn that died (a dead turn files nothing, so the mark stands). The feed reads no stamp here
         # and said so; the chip, the chat and the lane said Awaiting, and the chat drew no error card (2026-12-28).
-        if _api_error(path):
+        # (A session that could not start is stopped the same way, 2026-12-31.)
+        if _api_error(path) or (live or {}).get("launchStop"):
             return None
         _gid, _at, st_why, st_kind, st_peers = _session_stamp_full(sid)
         if st_why:
@@ -41024,6 +41119,19 @@ def _api_error(path):
         return _api_error_read(path, key, latch=False)[0]
     except OSError:
         return None
+
+
+def _launch_err(tm):
+    """The start that failed (the live row's launchStop), in _api_error's shape, or None."""
+    stop = (tm or {}).get("launchStop")
+    return {"text": stop["text"], "t": stop["at"], "status": None, "noRetry": True, "launch": True} if stop else None
+
+
+def _stopped_on(path, tm):
+    """What a session is stopped on: the API error its transcript ends with, else the start that failed, which wrote no
+    transcript to say so. Such a session read Ready on its tab and lane and had no card (2026-12-24: the login expired
+    and every session looked Ready)."""
+    return _api_error(path) or _launch_err(tm)
 
 
 def _api_last_failed(path):
@@ -45833,12 +45941,13 @@ def _session_chip(sid, path, session, tm, now):
     READY while the timeline lane sat on raw-snapshot 'working' — two derivations of the same fact
     diverged. This is the ONE formula, called by build_session (the chip) AND build_timeline (the lane
     badge): event-model WORKING (open turn), awaiting-background, the api-error gate (only when neither
-    working nor awaiting), compacting corroboration, and the interrupt stamp. `session` should be the
-    freshest parse the caller has (live-merged where available); `tm` the backend snapshot or None."""
+    working nor awaiting; a session that could not start is stopped under it too, _stopped_on), compacting
+    corroboration, and the interrupt stamp. `session` should be the freshest parse the caller has (live-merged
+    where available); `tm` the backend snapshot or None."""
     turns = session.get("turns", [])
     open_now = _session_working(turns, tm)
     awaiting_why = _session_awaiting(sid, path, not open_now, stamp=True)   # session-scoped chip → durable stamp too
-    aerr = _api_error(path) if not (open_now or awaiting_why) else None
+    aerr = _stopped_on(path, tm) if not (open_now or awaiting_why) else None
     st = (tm or {}).get("state", "") or ""
     compacting = _compacting(sid, st, session, now, (tm or {}).get("since"))
     return ("clearing" if _clearing_now(sid) else   # a /clear in flight — a context operation, like compacting
@@ -47992,9 +48101,11 @@ def _set_env_or_park(be, sid, value):
     """Apply a per-session env change (POST /new's "env", the spawn-time slice) now — or park it while
     the session compacts, in the same FIFO as /model and /effort: a CHANGE applies by reconnecting
     (env is connect-time, like effort), which mid-compaction would derail the compaction exactly the
-    way an effort switch would. An unchanged re-assert is a no-op inside set_env either way."""
-    if not _gate_or_park(sid, ("env", value)):
-        be.set_env(sid, value)
+    way an effort switch would. An unchanged re-assert is a no-op inside set_env either way. True when it parked."""
+    if _gate_or_park(sid, ("env", value)):
+        return True
+    be.set_env(sid, value)
+    return False
 
 
 def _set_fast_or_park(be, sid, value):
@@ -52419,17 +52530,8 @@ def build_session(sid, now, live_map=None, path_override=None, tail_cap_t=None, 
         # a red error card on top of it would read as damage instead of a wait.
         _lerr = _launch_error(sid)
         if _lerr and not _lerr.get("limit"):
-            # A missing dependency already reads as a whole sentence with its own remedy; only the raw
-            # failures need the "could not start" framing to make sense of a bare stderr line. A Codex
-            # session's texts are framed by the Codex backend itself (the login hint, "codex turn
-            # failed: …", a raw client failure as the app-server's: CodexBackend._client_failure_text),
-            # and several land mid-life (a turn the account refused, an app-server that died), so the
-            # claude "could not start" framing named the wrong process at the wrong moment for every
-            # one of them (2026-09-11): shown as the backend wrote them.
-            _codex_lane = _session_backend(sid, live_map.get(sid)) == "codex"
             events.append({"kind": "apiError",
-                           "text": _lerr["text"] if _lerr.get("dep") or _codex_lane else
-                           "This session's claude process could not start — %s" % _lerr["text"]})
+                           "text": _launch_error_words(_lerr, _session_backend(sid, live_map.get(sid)) == "codex")})
             # a notice nothing retries (SessionBackend.launch_error's noRetry: the Codex compaction bracket's end
             # notices, 2026-09-21): the card wears the API-error dress, whose Retry press sent the literal word into
             # the thread as a turn and compacted nothing, so the status says to draw it with no Retry and no countdown
@@ -52620,6 +52722,9 @@ def build_session(sid, now, live_map=None, path_override=None, tail_cap_t=None, 
                   # service.env) — and with per-session auth it's how a session that landed on a broken
                   # side gets seen at all instead of idling as an invisible transient (the user 2026-08-08)
                   "apiAuthErr": bool(aerr and aerr.get("authErr")),
+                  # blocked, and on no API error: the session could not start (_stopped_on, 2026-12-31). On-you like the
+                  # others (red tab, no automatic retry); its card keeps Retry, the way to start it once it is fixed
+                  "apiLaunch": chip == "blocked" and not aerr,
                   # the model's safeguards refused the prompt itself — on-you like the four above (red
                   # tab), and never auto-retried: a refusal is deterministic on the same input, so a
                   # retry re-sends the same prompt and manufactures the same refusal (12/12 in the
@@ -54506,6 +54611,25 @@ def _blocked_placeholder(s, name, color, fsid, live, now, perm_state, since):
             "provisional": True, "tree": []}
 
 
+def _launch_placeholder(name, color, fsid, live, launch):
+    """The Needs you card of a session that could not start and has no open goal to floor (`launch`: _launch_err), dated by
+    the failure. A placeholder like the others (a click opens the session, nothing to clear or answer), but it stands until
+    the session starts, so it rings and counts as a card does (_passing_placeholder)."""
+    text, at = launch["text"], launch["t"] or None
+    return {"itemId": "blocked:" + fsid, "sid": fsid, "name": name, "color": color, "text": text,
+            "t": at, "live": live, "_ageT": at,
+            "turnId": None, "origin": None, "followupPending": None,
+            "summary": None, "blockSummary": None, "background": None,
+            "blocked": {"state": "apiError", "text": text, "noRetry": True, "launch": True, "what": text},
+            "column": "needs_input", "board": "feed", "category": "needs_input", "provisional": True, "tree": []}
+
+
+def _passing_placeholder(a):
+    """A stand-in card the judges are about to replace: the bells and the badge pass it over. Not the one of a session that
+    could not start, which nothing replaces (_launch_placeholder)."""
+    return bool(a.get("provisional")) and not (a.get("blocked") or {}).get("launch")
+
+
 # LEGACY question-intent tell for postal rows that predate the schema `kind` field (QUESTION/ASK/Q lead
 # word). Rows that CARRY a kind use it directly — the sender's declared intent is the designed source; the
 # body regex is only the fallback for old log rows (the user 2026-06-22 / the 2026-07-22 unification).
@@ -55051,7 +55175,7 @@ _FEED_NUDGE_FIELDS = ("count", "failed", "failedAt")  # the fields the card read
 # The `row` component's positions and the live-row fields each folds (2026-09-18): _feed_row_key reads them by name,
 # the input census (tests/test_feed_memo_inputs.py RowFieldCensus) pins them to the readers' constant reads, and a
 # row miss is attributed to the positions that moved (row_by).
-_FEED_ROW_FIELDS = ("state", "since", "billing", "retry", "agents", "tasks")   # `billing`, not `auth`: miss_by's `auth` is the
+_FEED_ROW_FIELDS = ("state", "since", "billing", "retry", "agents", "tasks", "stop")   # `billing`, not `auth`: miss_by's `auth` is the
 #                                                  machine's key on hand (_auth_key_present), a board-wide input; this is one row's fields
 _FEED_ROW_AUTH_FIELDS = ("authLive", "auth", "authPending", "authLogin", "authLoginLive", "authLabel")   # the billing position's fields:
 #                                                  _cap_switch_offer (authLive, auth, authPending); _login_refusal_label and the body's refused-login
@@ -55530,6 +55654,7 @@ def _feed_row_key(tm):
         set falls to the transcript scan, an empty set is authoritative) and each task's (toolUseId, type, desc, since,
         taskId), the fields _bg_live_norm reads. desc stays: a task_progress event may rename a task, and
         _agent_task_label renders the name.
+      stop: launchStop's text and stamp (_launch_err, _session_awaiting), empty while the session starts fine.
     Not the whole row (2026-09-18): the raw token count, the context percent and its overflow flag move on every context refresh (after each landed
     turn, on connect, on a model switch) and a background agent's task-row last-tool name on its every tool call; no card
     reads them, yet the sorted whole row re-derived the owning session in every cycle that saw them moved (row rode
@@ -55551,7 +55676,8 @@ def _feed_row_key(tm):
             (tm.get("retryCount"),) + tuple(info.get(k) for k in _FEED_ROW_RETRY_FIELDS),
             tuple(tuple(a.get(k) for k in _FEED_ROW_AGENT_FIELDS) for a in (tm.get("subagents") or ()) if isinstance(a, dict)),
             ("bgTasks" in tm,
-             tuple(tuple(t.get(k) for k in _FEED_ROW_TASK_FIELDS) for t in (tm.get("bgTasks") or ()) if isinstance(t, dict))))
+             tuple(tuple(t.get(k) for k in _FEED_ROW_TASK_FIELDS) for t in (tm.get("bgTasks") or ()) if isinstance(t, dict))),
+            tuple((tm.get("launchStop") or {}).values()))
 
 
 def _feed_store_replayed(sident, snap_key, st):
@@ -56725,6 +56851,10 @@ def _feed_session_entry(s, ctx):
         # until this session's inputs move (a retry writes a new record), where the inline body re-marked it from the
         # stale error on every build. Read as better, not as a gap.
         lg.mark_refused(jd.STATE, str((tm or {})["authLogin"]), aerr.get("text") or "the API refused this login")
+    # …and a session that could not start (2026-12-31): the same floor and gate, from the live row, so it needs no parse; its
+    # words are the card's, it reads no usage window and offers no billing switch
+    launch = None if aerr or who_working or sess_awaiting_why else _launch_err(tm)
+    aerr = aerr or launch
     api_top = None
     if aerr:
         api_top = _focus_open_top(nodes, store.get("lastNode"), status)   # rollup status, not raw nodeComplete (see perm floor)
@@ -57254,6 +57384,7 @@ def _feed_session_entry(s, ctx):
                          # on-you flag above so a client can tell it from a transient API error (2026-09-23,
                          # the review of this lane: without it the badge and the bell called it one)
                          "noRetry": bool(aerr.get("noRetry")),
+                         **({"launch": True} if launch else {}),
                          "what": ("this account hit its monthly spend limit — raise it at claude.ai/settings/usage to continue" if aerr.get("spendLimit")
                                   else "this session's prompt is too long — compact it to continue" if aerr.get("tooLong")
                                   # the CLI's own text names the model and the two remedies; the card
@@ -57340,7 +57471,9 @@ def _feed_session_entry(s, ctx):
     # verdicts, so no sibling card is floored by it (what the session-wide _await_ok would have done).
     if had_awaiting and not who_working and ent_awaiting is None:
         ent_awaiting = name
-    if not had_working and perm_top is None and ps:   # cache-only: the live-prompt placeholder needs the parse → after the warm
+    if launch and api_top is None:                    # it could not start and has no open goal to floor: a card of its own
+        ent_asks.append(_launch_placeholder(name, color, fsid, live, launch))
+    elif not had_working and perm_top is None and ps:   # cache-only: the live-prompt placeholder needs the parse → after the warm
         # perm_top excluded: a live-blocked focus card no longer counts as "working" (it reports needs_input
         # now), so without this guard a session whose ONLY card is the picker-blocked one would ALSO get a
         # provisional working placeholder — a duplicate. A floored perm_top already covers the live prompt.
@@ -63888,7 +64021,7 @@ def _judge_usage_read():
         except Exception:
             continue
         if isinstance(o, dict):
-            c["rows"].append(o)
+            c["rows"].append(em.shared_keys(o))
     c["size"] += cut + 1
     c["mtime"] = st.st_mtime
     # retention keyed to the DATA's own newest row, never the wall clock (a replayed/synthetic log's
@@ -67040,7 +67173,7 @@ def _light_status(sid, path, tm, now):
     aerr = None
     if not (working or aw):
         try:
-            aerr = _api_error(path)
+            aerr = _stopped_on(path, tm)
         except Exception:
             aerr = None
     chip = ("compacting" if compacting else
@@ -67072,7 +67205,7 @@ def _light_status(sid, path, tm, now):
             "awaitingItems": (aw or {}).get("items") or [], "awaitingTasks": [], "awaitingTaskIds": [], "bgServiceIds": [],
             "apiTooLong": bool(aerr and aerr.get("tooLong")), "apiSpendLimit": bool(aerr and aerr.get("spendLimit")),
             "apiModelLimit": bool(aerr and aerr.get("modelLimit")), "apiAuthErr": bool(aerr and aerr.get("authErr")),
-            "apiRefusal": bool(aerr and aerr.get("refusal")),
+            "apiRefusal": bool(aerr and aerr.get("refusal")), "apiLaunch": bool(aerr and aerr.get("launch")),
             "retrySuppressed": _session_retry_suppressed(sid), "retryNextAt": int(next_at) or None, "retryTries": tries or None,
             "spendStill": _spend_still(tm),
             "backend": _session_backend(sid, tm), "model": tm.get("model", ""), "effort": tm.get("effort", ""),
@@ -76705,7 +76838,10 @@ def _notify_prev_entry(ent):
 
 def _notify_prompt(a):
     """When the live prompt that holds card `a` was raised, None for a card no prompt holds: the row's `since`, one mark a
-    prompt, the same through the questions of one picker."""
+    prompt, the same through the questions of one picker. A start that failed is one mark too, whichever card it holds: its goal's
+    cleared, the session's own takes it up."""
+    if (a.get("blocked") or {}).get("launch"):
+        return ((_live_map().get(str(a.get("sid") or "")) or {}).get("launchStop") or {}).get("at")
     state = (a.get("blocked") or {}).get("state")
     row = (_live_map().get(str(a.get("sid") or "")) or {}) if state in _NEEDS_INPUT_STATES else {}
     return row.get("since") if row.get("state") == state else None
@@ -76867,7 +77003,7 @@ def _feed_notifications_diff(feed):
         _NOTIFY_PREV_DISK[0] = None if first_boot else dict(prev)
     cur = {}
     for a in feed.get("asks") or []:
-        if a.get("provisional"):
+        if _passing_placeholder(a):
             continue                                 # placeholder churn — not a stable card yet
         cur[str(a.get("itemId"))] = a
     # the sessions that RENDERED this build: the live roster minus the dead read-only tabs (they
@@ -76960,7 +77096,7 @@ def _feed_notifications_diff(feed):
 def _needs_you_count(feed):
     """How many real (non-provisional) cards sit in needs_input — the number the app icon wears.
     Counted from the same feed build the notifications diff, so badge and bell can never disagree."""
-    return sum(1 for a in (feed.get("asks") or []) if not a.get("provisional") and _card_needs_you(a))   # the one rule, board-aware
+    return sum(1 for a in (feed.get("asks") or []) if not _passing_placeholder(a) and _card_needs_you(a))   # the one rule, board-aware
 
 
 # The count the shell clients last heard (None = nothing sent since boot). The badge moves on feed

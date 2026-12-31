@@ -83,6 +83,16 @@ PY
     [[ "$output" == *"romp new: applied effort high, speed fast"* ]]
 }
 
+@test "new: a pick the kernel says is waiting is queued, not applied; the rest of the ack still reads applied" {
+    _fake_kernel '{"ok": true, "existing": true, "id": "11111111-2222-3333-4444-555555555555", "model": "fable", "effort": "high", "env": {"FEATURE_FLAG": "1"}, "waits": {"effort": "when the session'"'"'s turn ends", "env": "after 2 background tasks"}}'
+    run "$ROMP_SCRIPT" new --model fable --effort high --env FEATURE_FLAG=1 web
+    [ "$status" -eq 0 ]
+    [ "$(printf '%s\n' "$output" | grep 'romp new: applied')" = "romp new: applied model fable" ]
+    [[ "$output" == *"romp new: queued: effort high, applies when the session's turn ends"* ]]
+    [[ "$output" == *"romp new: queued: env FEATURE_FLAG=1, applies after 2 background tasks"* ]]
+    [[ "$output" != *"did not acknowledge"* ]]
+}
+
 @test "new without --speed sends no speed, and --in and --env still split cleanly behind it" {
     _fake_kernel '{"ok": true, "id": "11111111-2222-3333-4444-555555555555", "tags": ["research"], "tagsRequested": ["research"], "tagsApplied": ["research"], "env": {"FEATURE_FLAG": "1"}}'
     run "$ROMP_SCRIPT" new --in research --env FEATURE_FLAG=1 web

@@ -25,6 +25,7 @@ import os
 import tempfile
 import time
 import unittest
+from unittest import mock
 from romp_load import load_source
 from pathlib import Path
 
@@ -45,6 +46,7 @@ sb = load_source("romp_sdk_backend_launcherr_card", os.path.join(BIN, "romp_sdk_
 jd = km.jd
 
 SID = "11111111-2222-3333-4444-555555555555"
+NOW_T = 1781100000
 # What str() makes of the OSError a missing or broken codex binary raises from CodexClient(...).start().
 ERRNO_LINE = str(OSError(2, "No such file or directory", "codex"))
 
@@ -87,6 +89,38 @@ class CodexLaunchErrorCard(unittest.TestCase):
         cards = [e for e in out["events"] if e.get("kind") == "apiError"]
         self.assertEqual(len(cards), 1, cards)
         return cards[0]["text"]
+
+    def test_a_codex_session_that_cannot_run_is_blocked_and_a_notice_nothing_retries_is_not(self):
+        be = self._bind(_no_login)
+        sid = be.spawn("api", str(self.td.name))
+        row = km.Sessions.live()[sid]
+        self.assertEqual(row["launchStop"]["text"], cb.LOGIN_HINT, "in the backend's own words")
+        self.assertEqual(km._session_chip(sid, "", {"turns": []}, row, time.time()), "blocked")
+        s = be._session(sid)
+        s.launch_error = dict(s.launch_error, noRetry=True)   # a compaction that ended loudly: the session is fine
+        self.assertIsNone(km.Sessions.live()[sid]["launchStop"])
+
+    def test_a_failure_its_worker_may_be_over_in_a_moment_is_no_stop(self):
+        # one dropped connection turned the tab red and rang, and was over a quarter of a second later (2026-12-31)
+        def refused():
+            raise ConnectionRefusedError(61, "Connection refused")
+        with mock.patch.object(cb, "CLIENT_RETRY_MIN", 0.05), mock.patch.object(cb, "CLIENT_RETRY_MAX", 0.4):
+            be = self._bind(refused)
+            sid = be.spawn("api", str(self.td.name)); s = be._session(sid)
+            stop = lambda: km.Sessions.live()[sid]["launchStop"]
+            seen = []
+            be.push_session = lambda sid_: seen.append((bool(s.launch_error), stop()))
+            be.send(sid, "fix the README")
+            end = time.time() + 15
+            while time.time() < end and not stop():
+                time.sleep(.01)
+            at = stop()["at"]
+            self.assertIn((True, None), seen, "it had failed, and that alone was no stop")
+            n = len(seen)
+            while time.time() < end and len(seen) < n + 2:
+                time.sleep(.01)
+            self.assertEqual(stop()["at"], at, "tried again: the same stop, since the first failure")
+            be.kill(sid)
 
     def _assert_framed_as_the_app_servers(self, text):
         """The frame is asserted by shape, not by wording: the errno line is kept whole at the end, and
@@ -182,6 +216,36 @@ class SdkLaunchErrorCardKeepsTheClaudeFraming(unittest.TestCase):
         self.assertIsNotNone(out)
         self.assertEqual([e["text"] for e in out["events"] if e.get("kind") == "apiError"],
                          ["This session's claude process could not start — RuntimeError: boom"])
+
+    def test_a_session_that_could_not_start_reads_blocked_until_it_starts(self):
+        # the login expired and every session read Ready on its tab and lane (2026-12-24)
+        cwd = Path(self.td.name) / "proj"
+        cwd.mkdir()
+        sb.write_reg(self.be.state_dir, SID, {"sid": SID, "name": "api", "cwd": str(cwd), "mode": "acceptEdits", "alive": True})
+        path = str(cwd / "none.jsonl")
+
+        def states():
+            live = km.Sessions.live()
+            built = km.build_session(SID, int(time.time()), live)["status"]
+            light = km._light_status(SID, path, live[SID], int(time.time()))
+            self.assertEqual((light["state"], light["apiLaunch"]), (built["state"], built["apiLaunch"]), "the resting tab as the built one")
+            self.assertEqual(km._session_chip(SID, path, {"turns": []}, live[SID], time.time()), built["state"], "and the lane")
+            return built["state"], built["apiLaunch"]
+        self.assertEqual(states(), ("ready", False))
+        sess = _FakeSdkSess(SID, "api")
+        self.be._record_launch_error(sess, RuntimeError("Not logged in, please run /login"))
+        self.assertEqual(states(), ("blocked", True))
+        saved = km._session_stamp_full
+        km._session_stamp_full = lambda sid: ("g1", NOW_T, "the sweep", "job", [])      # a wait written down before it stopped
+        try:
+            self.assertEqual(states(), ("blocked", True))
+        finally:
+            km._session_stamp_full = saved
+        self.be._clear_launch_error(SID)                  # the connect that went through
+        self.assertEqual(states(), ("ready", False))
+        self.be._record_launch_error(sess, RuntimeError("Claude usage limit reached"))
+        self.assertTrue(self.be.launch_error(SID)["limit"])
+        self.assertEqual(states(), ("ready", False), "a parked queue is a wait, not a stop")
 
 
 if __name__ == "__main__":

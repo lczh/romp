@@ -12,6 +12,7 @@ import os
 import tempfile
 import threading
 import unittest
+from unittest import mock
 import urllib.request
 from contextlib import redirect_stderr
 from http.server import ThreadingHTTPServer
@@ -139,6 +140,36 @@ class NewRoutePrefs(unittest.TestCase):
         # one stderr line in the typed route's shape, the door named so a log reader can tell which one refused
         self.assertEqual([ln for ln in err.getvalue().splitlines() if "refused" in ln],
                          ["effort 'bogus-level' for %s refused by object (POST /new)" % SID])
+
+    def test_a_pick_that_has_not_applied_yet_is_named_in_waits(self):
+        # `romp new --effort` on a busy session: the setter's `parked` word was dropped here, so the command said
+        # "applied" for a change that landed 13 minutes later (2026-12-31)
+        km._live_names = lambda *_: {"opt": SID}
+        saved = km._limit_hold, km._compacting_now, km._set_env_or_park
+        self.addCleanup(lambda: [setattr(km, n, v) for n, v in
+                                 zip(("_limit_hold", "_compacting_now", "_set_env_or_park"), saved)])
+        km._limit_hold, km._compacting_now = lambda sid: None, lambda sid: False
+        ask = {"model": "claude-fable-5", "effort": "high"}
+        self.assertNotIn("waits", km._apply_new_session_prefs(SID, ask), "nothing waits: the ack an older command knows")
+        km._set_effort_or_park = lambda be, sid, v: (True, True)
+        r = self._post(dict(ask, name="opt", dir=self.dir))
+        self.assertEqual((r["model"], r["effort"]), ("claude-fable-5", "high"), "the echoes stay, for an older command")
+        self.assertEqual(r["waits"], {"effort": "when the session's turn ends"})
+        busy = mock.Mock(spec=["beside_the_turn"], beside_the_turn=lambda sid: ["1 subagent", "2 background tasks"])
+        self.assertEqual(km._pick_parked_until(SID, busy), "when the session's turn and its 1 subagent and 2 background tasks end")
+        km._set_model_or_park = lambda be, sid, v: True
+        km._limit_hold = lambda sid: {"reason": "limit"}
+        self.assertEqual(km._apply_new_session_prefs(SID, ask)["waits"],
+                         dict.fromkeys(("model", "effort"), "when the account's limit lifts"))
+        # taken by the backend, but its relaunch waits for running work; a pick this ask did not name is not reported
+        class Be:
+            def set_env(self, sid, env): return True
+            def set_speed_pick(self, sid, speed): return ""
+            def picks_waiting(self, sid): return dict.fromkeys(("env", "fast", "billing"), "2 background tasks")
+        km.Sessions.backend_for = staticmethod(lambda sid: Be())
+        km._set_env_or_park = lambda be, sid, v: False
+        self.assertEqual(km._apply_new_session_prefs(SID, {"env": {"FEATURE_FLAG": "1"}, "speed": "fast"})["waits"],
+                         dict.fromkeys(("env", "speed"), "after 2 background tasks"))
 
 
 class NewRouteEnv(unittest.TestCase):

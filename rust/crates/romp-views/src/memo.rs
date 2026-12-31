@@ -535,6 +535,7 @@ fn row_key(tm: Option<&LiveRow>, plant: Option<Plant>) -> KV {
             KV::Bool(live_extra(tm, "bgTasks").is_some()),
             KV::Tuple(live_dicts(tm, "bgTasks").map(|t| KV::Tuple(TASK_FIELDS.iter().map(|k| get_kv(t, k)).collect())).collect()),
         ]),
+        KV::Tuple(tm.launch_stop.as_ref().and_then(J::as_object).map_or(vec![], |m| vec![get_kv(m, "text"), get_kv(m, "at")])),
     ])
 }
 
