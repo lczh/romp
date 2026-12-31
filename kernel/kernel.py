@@ -26794,6 +26794,9 @@ def _drive(msg, client):
             client["send"](json.dumps({"type": "warn",
                                        "text": ("Couldn't set this machine's default billing: %s." % why) if why
                                        else "Couldn't set this machine's default billing."}))
+        else:
+            _state, _words = be.billing_default_words()
+            _send_to_app("chat", {"type": "billing", "sid": "", "state": _state, "text": _words})
         _push_soon()
     elif t == "setAuth" and msg.get("value") == "auto":
         # Automatic is a choice for the MACHINE default only (T380 review): a session's own billing is a login, the API
@@ -26827,6 +26830,11 @@ def _drive(msg, client):
                                        else "Couldn't switch the account this session bills — "
                                             "it isn't an SDK session, no API key is configured, "
                                             "or this machine has no Claude login to switch to."}))
+        else:
+            # taken: said at once on every chat page (the feed's switch button has no pop-up of its own), and again when the CLI
+            # names the new account (SdkBackend._billing_heard, 2026-12-31)
+            _state, _words = be.billing_ask_words(sid)
+            _send_to_app("chat", {"type": "billing", "sid": sid, "state": _state, "text": _words})
         _push_soon()
     elif t == "stopTask" and msg.get("taskId"):
         # the SDK's designed stop_task control request, addressed by the id the bg-task box shows.

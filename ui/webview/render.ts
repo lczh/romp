@@ -14781,6 +14781,29 @@ function ephemeralWarnToast(msg: string): void { warnToast(msg).dataset.ephemera
 // for itself. For an act that succeeded, never a refusal: those stay warnings.
 function ephemeralNoteToast(msg: string): void { const t = warnToast(msg); t.classList.add("note"); t.dataset.ephemeral = "1"; }
 
+// A billing switch, said where it cannot be missed (the user 2026-12-31): asked for, landed (the CLI's own word on the account it
+// uses) or landed on another account. One pop-up a session, the later word in the earlier one's place; a failure stays until it
+// is dismissed.
+const BILLING_HEADS: Record<string, string> = { wait: "Switching billing", done: "✓ Billing switched", same: "Billing unchanged", failed: "⚠ Billing did not switch" };
+function billingToast(sid: string, state: string, text: string): void {
+  const box = ensureToastBox();
+  for (const old of Array.from(box.children)) if ((old as HTMLElement).dataset.billing === sid) old.remove();
+  const t = el("div", "warn-toast billing " + state);
+  const body = el("div", "warn-toast-msg");
+  const head = el("div", "billing-head"); head.textContent = BILLING_HEADS[state] || "Billing";
+  const words = el("div", ""); words.textContent = text;
+  body.append(head, words);
+  const x = el("button", "warn-toast-x");
+  x.setAttribute("aria-label", "Dismiss"); x.title = "dismiss (Esc)"; x.textContent = "✕";
+  t.append(body, x);
+  t.setAttribute("role", "status");
+  t.dataset.billing = sid; t.dataset.ephemeral = "1";
+  box.prepend(t);
+  if (state === "failed") return;
+  setTimeout(() => t.classList.add("fade"), 19000);
+  setTimeout(() => t.remove(), 20000);
+}
+
 // Tail-windowing (see the View comment): a fresh/rewound view renders only the
 // last WINDOW_TAIL events; scrolling within EXPAND_TRIGGER_PX of the top reveals
 // the next EXPAND_CHUNK older ones.
@@ -24594,6 +24617,7 @@ listenForFrames(perfFrameHandler("chat", (m) => vscodeApi?.postMessage(m), (e: M
     notifyShell("refused", m.text, typeof m.sid === "string" ? m.sid : "");
     warnToast(m.text);
   }
+  else if (m.type === "billing" && typeof m.text === "string" && m.text) billingToast(String(m.sid || ""), String(m.state || ""), m.text);
   else if (m.type === "warn" && typeof m.text === "string" && m.text) {
     // A warn that names a session (sid) is the kernel's refusal of something sent INTO that session: a slash command
     // a Codex session cannot take, refused before any backend saw it (2026-09-19). It is never a create's verdict,

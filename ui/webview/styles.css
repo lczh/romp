@@ -3911,6 +3911,20 @@ body.picker-lifted > #picker.kb-tight { align-items: flex-start; padding: 12px 1
    made the bell command's "Notifications enabled" read as a failure. The standard hairline the quiet notices wear
    (the seek note, the jump chip), no error or warning tint; two classes, so it wins the base rule's border. */
 .warn-toast.note { border-color: var(--menu-border); }
+/* a billing switch (render.ts billingToast): larger than the other toasts, with a head of its own and a bar in the colour of
+   what happened, since which account pays must not be missed */
+.warn-toast.billing {
+  padding: 12px 14px; font-size: 1em; line-height: 1.4; border-color: var(--menu-border); border-left: 5px solid var(--dim);
+  animation: billing-in 0.25s ease-out;
+}
+.warn-toast.billing .billing-head { font-weight: 600; margin-bottom: 2px; }
+.warn-toast.billing .warn-toast-x { margin-left: auto; }
+.warn-toast.billing.done { border-left-color: var(--green); }
+.warn-toast.billing.done .billing-head { color: var(--green); }
+.warn-toast.billing.failed { border-color: var(--vscode-errorForeground, #f48771); }
+.warn-toast.billing.failed .billing-head { color: var(--vscode-errorForeground, #f48771); }
+@keyframes billing-in { from { transform: translateX(24px); opacity: 0; } }
+@media (prefers-reduced-motion: reduce) { .warn-toast.billing { animation: none; } }
 
 /* INTERRUPTING… chip (the user 2026-07-02): the stop is in flight — busy-yellow like working (it still
    is, briefly) but dimmed and static (no pulse, no timer); clears to READY on its own when the stop lands. */

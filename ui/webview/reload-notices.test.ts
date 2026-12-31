@@ -362,3 +362,12 @@ test("render.ts keeps the notices on the core's hook alone, pagehide keeps the s
   assert.equal((RENDER.match(/takeReloadNotices\(/g) || []).length, 1, "consumed once, at load");
   assert.equal((RENDER.match(/keepReloadNotices\(/g) || []).length, 1, "written from one place");
 });
+
+test("a billing switch pops up larger than a warning, one a session, and a failure stays (2026-12-31)", () => {
+  assert.match(RENDER, /else if \(m\.type === "billing" && typeof m\.text === "string" && m\.text\) billingToast\(/);
+  const f = RENDER.slice(RENDER.indexOf("function billingToast("), RENDER.indexOf("// Tail-windowing"));
+  assert.match(f, /dataset\.billing === sid\) old\.remove\(\)/, "the landing takes the place of the word that it was asked for");
+  assert.match(f, /t\.dataset\.ephemeral = "1"/, "the page after a reload reads the billing for itself");
+  assert.ok(f.indexOf('if (state === "failed") return;') < f.indexOf("setTimeout("), "a switch that did not happen is not faded away");
+  for (const s of ["wait", "done", "same", "failed"]) assert.match(RENDER, new RegExp(`BILLING_HEADS[^\\n]*\\b${s}: "`));
+});

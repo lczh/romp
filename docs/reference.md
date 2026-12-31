@@ -760,7 +760,11 @@ got past). It applies by relaunching the session's CLI, which waits for a quiet
 session: until then the row's sub-line reads "applying…", or "applies after 2
 background tasks" when work the relaunch would end is still running, and
 messages sent meanwhile go out on the account the running CLI bills. A newer
-pick replaces one not yet applied, and one relaunch carries the latest; a pick
+pick replaces one not yet applied, and one relaunch carries the latest. A pop-up
+on the chat page answers the pick at once (switching, or what it waits for), and
+a second one confirms it when the relaunched CLI names the account it uses,
+before any message is sent: "web now bills the API key", or, in red and until it
+is dismissed, that the switch landed on another account. A pick
 back to what the running CLI already bills clears the pending mark and, when
 picks alone asked for the relaunch, the relaunch with it. A pick made while no
 launch record is on hand (the session between two CLIs, an attach in progress)
