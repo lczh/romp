@@ -1,0 +1,155 @@
+#!/usr/bin/env python3
+"""The rows of an open chat as it is sent, from its render floor to its end, against those the Rust side makes of the transcript alone
+(_live_rows_check): over the random sessions of test_rust_chat_page.py, tabs that grew and were kept in part among them. Nothing of the other
+side's is shown. Where the two differ the kernel makes the rows once more from nothing, and a chat whose kept rows were the wrong ones is
+drawn anew."""
+import collections
+import json
+import os
+import random
+import tempfile
+import time
+import unittest
+from unittest import mock
+
+from romp_load import load_source
+
+os.environ["XDG_STATE_HOME"] = tempfile.mkdtemp()   # before the load: the kernel resolves its state root at import time
+os.environ.pop("ROMP_STATE_DIR", None)
+pg = load_source("rust_chat_page_for_live", os.path.join(os.path.dirname(os.path.realpath(__file__)), "test_rust_chat_page.py"))
+cf, fm, km, jd, rsh, NOW, T0, REAL, until = pg.cf, pg.fm, pg.km, pg.jd, pg.rsh, pg.NOW, pg.T0, pg.REAL, pg.until
+TESTS = [k for k in vars(pg.Pages) if k.startswith("test_")] + [k for k in vars(cf.Finished) if k.startswith("test_")]
+
+
+@unittest.skipUnless(REAL.exists(), "scripts/build-rust-ext.sh was not run")
+class Live(pg.Pages):
+    vars().update(dict.fromkeys(TESTS))                                               # their own files'
+
+    def setUp(self):
+        super().setUp()
+        for q in (mock.patch.object(rsh, "LIVE_S", -1.0), mock.patch.object(rsh, "BEGIN_S", 30.0), mock.patch.object(rsh, "ROWS_S", 1e9)):
+            q.start(); self.addCleanup(q.stop)
+
+    def open(self, sid):
+        """The chat built as a push builds it, and looked at; what came of it."""
+        self.sh.mode, self.sh.holds, self.sh.live_note, self.sh.live_at = "serve", frozenset(fm.SIDS), None, -1e9; before = collections.Counter(self.sh.n)
+        m = km.build_session(sid, NOW, self.live); self.assertIsNotNone(self.sh.live_note); km._live_rows_check(NOW, self.live)
+        self.assertIsNone(self.sh.live_note); return m, {k: v - before[k] for k, v in self.sh.n.items() if k.startswith("live ") and v != before[k]}
+
+    def test_an_open_chats_rows_are_what_the_transcript_says(self):
+        seen = collections.Counter(); real = km._thread_reg
+
+        def each(r, sid, t, uuids):
+            self.mail(r); store_of = jd.load_goals_shared_or_fault; turns = km._parse(str(self.tpath[sid]), sid, NOW)["turns"]
+            ids = [g["id"] for x in turns for g in km._segs_seam(x, {})]
+            seams = [{"segs": [jd._seg_key(i) for i in r.sample(ids, min(len(ids), 2))], "t": T0 + 5, "top": "g", "text": ""} for _ in range(r.randrange(3))]
+            fork = r.choice((None, {"sid": fm.SIDS[0], "cut": r.choice((*uuids, "")), "t": T0 + 5, "name": "old"})); marks = {u: {0} for u in uuids if r.random() < .3}
+
+            def store(s, *a, **k):
+                got, fault = store_of(s, *a, **k)
+                return (dict(got, seams=seams) if got is not None else got), fault
+            floor = r.choice((0, 0, r.randrange(len(turns))))
+            with mock.patch.object(jd, "load_goals_shared_or_fault", store), mock.patch.object(km, "_thread_reg", lambda s: dict(real(s), **({"forkedFrom": fork} if fork else {}))), \
+                    mock.patch.object(km, "_msg_summaries", lambda: {"m%d" % i: "about %d" % i for i in range(0, 27, 2)}), mock.patch.object(km.nar, "narration_marks", lambda *_: marks), \
+                    mock.patch.object(km, "_asm_cut_turn", lambda s: min(floor, len(s["turns"]) - 1)):
+                km._chat_fold.pop(sid, None); km._RENDER_FLOOR.pop(sid, None)
+                text = self.tpath[sid].read_text(); lines = text.splitlines(True)
+                for cut in sorted(r.sample(range(2, len(lines)), min(2, max(0, len(lines) - 2)))):           # a tab that grew, twice
+                    self.tpath[sid].write_text("".join(lines[:cut])); km.build_session(sid, NOW, self.live)
+                self.tpath[sid].write_text(text)
+                if r.random() < .5:
+                    self.tails[sid] = self.tail(r, sid, t)
+                m, came = self.open(sid)
+            if came != {"live same": 1}:                     # the random cuts of the spend guard stop nothing: one that lies in a kept turn is passed over there, and by a page, and taken for a later stop by neither side alone
+                self.assertEqual((came, self.log()[-1]["why"].split(": ", 2)[2]), ({"live fold": 1}, "interruptCause, interruptSpend"), dict(self.sh.reasons)); seen["a cut that stopped nothing"] += 1
+            info = km._chat_fold_last_info(); seen["kept in part"] += (info.get("k") or 0) > (m.get("floor") or 0); seen["above a floor"] += (m.get("floor") or 0) > 0
+            for e in m["events"]:
+                seen[e["kind"]] += 1; seen.update(k for k in ("streamed", "running", "orphaned", "agentId", "narration", "undelivered") if e.get(k))
+        self.chats(23, 60, each)
+        self.assertLess(seen["a cut that stopped nothing"], 6)
+        for k in ("kept in part", "above a floor", "tool", "user", "assistant", "thinking", "postal-service", "streamed", "agentId", "narration", "undelivered", "retried", "cmdGesture"):
+            with self.subTest(k):
+                self.assertGreater(seen[k], 9, {k: v for k, v in seen.items() if v})
+
+    def chat(self):
+        """An open chat of twelve turns of which the closed ones are kept."""
+        page, n = self.asked("serve"); sid = fm.SIDS[0]
+        rec = lambda i, k: json.dumps({"type": k, "uuid": "p%d" % i, "parentUuid": "p%d" % (i - 1) if i else None, "timestamp": fm.iso(T0 + 60 * i), "promptSource": "typed", "message": {      # noqa: E731
+            "role": k, "id": "p%d" % i, "model": "m1", "content": [{"type": "text", "text": "words %d" % i}], "stop_reason": "end_turn"}}) + "\n"
+        recs = [rec(i, k) for i, k in enumerate(("user", "assistant") * 12)]
+        self.tpath[sid].write_text("".join(recs[:20])); km._chat_fold.pop(sid, None); km.build_session(sid, NOW, self.live); self.tpath[sid].write_text("".join(recs))
+        return sid, lambda: self.open(sid)[1]
+
+    def log(self):
+        return [json.loads(x) for x in (jd.STATE / rsh.LOG).read_text().splitlines()]
+
+    def test_a_kept_row_that_is_old_is_found_and_the_chat_drawn_anew(self):
+        sid, look = self.chat(); self.assertEqual(look(), {"live same": 1}); pushed = []
+        km._chat_fold[sid]["events"][3]["md"] = "what it said before"; km._built_chat[sid] = ("sig", {"events": []}, None, None)
+        self.assertEqual(next(e for e in km.build_session(sid, NOW, self.live)["events"] if e.get("uuid") == "p3")["md"], "what it said before", "the kept row is what is shown")
+        with mock.patch.object(km, "_push_session_soon", pushed.append):
+            self.sh.live_note = None; self.assertEqual(look(), {"live fold": 1}); self.assertEqual((pushed, sid in km._chat_fold, sid in km._built_chat), ([sid], False, False))
+            self.assertRegex(self.log()[-1]["why"], r"^live rows: row 3 of \d+ and \d+, assistant: md$")
+            self.sh.live_note = None; self.assertEqual(look(), {"live same": 1}, "drawn from nothing it is right")
+            km._chat_fold[sid]["events"][3]["md"] = "and again"; self.sh.live_note = None; self.assertEqual(look(), {"live fold": 1}); self.assertEqual(pushed, [sid], "not twice in ten minutes")
+            waits = []
+            for _ in range(10):                              # one that differs every time: after ten minutes, twenty, up to a day
+                at, times = self.sh.healed[sid]; wait = next(w for w in range(600, 90000, 600) if (self.sh.healed.update({sid: (time.monotonic() - w, times)}), self.sh.heal(sid))[1]); waits.append(wait)
+            self.assertEqual(waits, [600, 1200, 2400, 4800, 9600, 19200, 38400, 76800, 86400, 86400])
+        self.assertEqual(sum(x.get("live") == "fold" for x in self.log()), 1, "and is written down once")
+
+    def test_a_row_the_other_side_makes_otherwise_ends_it_and_a_page_goes_on(self):
+        sid, look = self.chat(); real = self.sh.chat_page
+
+        def other(*a, **k):
+            rows, size = real(*a, **k); rows[5] = dict(rows[5], md="of its own"); return rows, size
+        with mock.patch.object(self.sh, "chat_page", other):
+            self.assertEqual(look(), {"live diff": 1})
+        self.assertNotIn("own", self.log()[-1]["why"]); self.assertFalse(self.sh.live_due(sid, 9)); self.assertFalse(self.sh.chat_over); self.assertIn(sid, km._chat_fold, "what is kept was right")
+        self.word("serve"); self.sh.look(); self.sh.mode = ""; self.word("serve timeline"); self.sh.look(); self.sh.holds = frozenset((sid,)); self.assertTrue(self.sh.live_due(sid, 9))
+
+    def test_rows_more_or_less_and_rows_that_move(self):
+        sid, look = self.chat(); real = self.sh.chat_page; cut = lambda n: lambda *a, **k: (lambda g: (g[0][:n], g[1]))(real(*a, **k))      # noqa: E731
+        with mock.patch.object(self.sh, "chat_page", cut(-1)):
+            self.assertEqual(look(), {"live diff": 1}); self.assertIn("a row more or less", self.log()[-1]["why"])
+        self.sh.chat_afresh(); build = km.build_session
+
+        def moved(*a, **k):
+            m = build(*a, **k)
+            if k.get("page"):
+                m["events"][5]["md"] = "something else again"
+            return m
+
+        def other(*a, **k):
+            rows, size = real(*a, **k); rows[5] = dict(rows[5], md="x"); return rows, size
+        self.open(sid)
+        with mock.patch.object(self.sh, "chat_page", other), mock.patch.object(km, "build_session", moved):
+            self.assertEqual(look(), {"live raced": 1}); self.assertFalse(self.sh.live_over)
+        with mock.patch.object(self.sh, "chat_page", lambda *a, **k: None):
+            self.assertEqual(look(), {"live unmade": 1})
+        self.assertIsNone(km._page_dep_scope.rec)
+
+    def test_when_one_is_noted(self):
+        sid, look = self.chat(); sh = self.sh; look(); sh.live_at = -1e9; due = lambda n=9: sh.live_due(sid, n)      # noqa: E731
+        self.assertTrue(due()); self.assertFalse(due(rsh.LIVE_ROWS + 1)); sh.live_note = (); self.assertFalse(due(), "one waits already"); sh.live_note = None
+        for name, v in (("distrust", True), ("live_over", True), ("mode", "on"), ("holds", frozenset()), ("chat_rest", [time.monotonic() + 9, 1]), ("chat_unfit", {sid: (time.monotonic() + 9, 1)})):
+            with mock.patch.object(sh, name, v):
+                self.assertFalse(due(), name)
+        with mock.patch.object(rsh, "LIVE_S", 30.0):
+            real = sh.chat_page; self.open(sid); self.assertFalse(due()); self.assertAlmostEqual(sh.live_at - time.monotonic(), 30, delta=2); sh.live_at -= 31; self.assertTrue(due())
+            with mock.patch.object(sh, "chat_page", lambda *a, **k: (time.sleep(.5), real(*a, **k))[1]):
+                self.open(sid); self.assertGreater(sh.live_at - time.monotonic(), 45, "a long one is followed by a longer rest"); sh.live_at = -1e9
+        for how in (dict(page=(0, 4)), dict(path_override=str(self.tpath[sid])), dict(path_override=str(self.tpath[sid]), sidechain=True)):
+            km.build_session(sid, NOW, self.live, **how); self.assertIsNone(sh.live_note, how)
+
+    def test_the_pusher_wakes_the_thread_and_a_late_pusher_lets_it_go(self):
+        sid, look = self.chat(); sh = self.sh; ran = []; sh.holds = frozenset((sid,)); km.build_session(sid, NOW, self.live); note = sh.live_note; self.assertEqual(note[0], sid)
+        with mock.patch.object(km, "_live_rows_check", lambda *a: ran.append(1)), mock.patch.object(km, "_warm_stands_down", lambda: True):
+            km._live_rows_pass(); self.assertEqual((ran, sh.live_note), ([], None))
+        sh.live_note = note
+        with mock.patch.object(km, "_live_rows_check", mock.Mock(side_effect=ValueError)):
+            km._live_rows_pass(); self.assertEqual(sh.n["live unheld"], 1)
+
+
+if __name__ == "__main__":
+    unittest.main()

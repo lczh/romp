@@ -425,6 +425,7 @@ BUILD_SESSION_SITES = {
     "_chat_history_page": "one history page of turns [lo, hi) (no live overlays, no chat tab frame)",
     "_page_both_ways": "that same page made once more, by the Rust side and where they differ from here, to hold the two together (compared and "
                        "dropped, sends no frame)",
+    "_live_rows_check": "an open chat's rows once more from nothing, where the Rust side's differ from those that were sent (compared and dropped)",
     "_page_sample": "a history page taken at random, for the Rust side's to be held against (neither is kept, sends no frame)",
     "_dispatch_ws": "the proto-1 loadOlder slice (index clients' history; sends no session frame)",
     "_tail_first_frame": "the tail-first shadow's provisional build (tail_first: every live input dark, no live merge, nothing cached; "
