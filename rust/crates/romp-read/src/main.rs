@@ -214,8 +214,8 @@ impl Mail {
         if grew && let Some(e) = store.get(Path::new(path)) {
             let new: Vec<Value> = (self.read.1..now.1).map(|i| e.line(i).decode().map_err(|e| e.reason().to_string())).collect::<Result<_, _>>()?;
             postal_more(&mut self.index, &new).map_err(|e| e.0.to_string())?;
-            if self.book.as_mut().is_some_and(|b| b.more(&new).is_err()) {
-                self.book = None; // made again, and refused again, by the page that needs it
+            if let Some(b) = &mut self.book {
+                b.more(&new);
             }
             if !matches!(self.waits.as_mut().map(|w| w.more(&new)), Ok(Ok(true))) {
                 self.waits = Waits::of(&all(store)?);
@@ -236,7 +236,7 @@ impl Mail {
         if self.book.is_none() {
             let mut book = chat::book::Book::default();
             if let Some(store) = &mut self.store {
-                book.more(&rows(store, path)?)?;
+                book.more(&rows(store, path)?);
             }
             self.book = Some(book);
         }
@@ -551,6 +551,8 @@ fn shown(tree: &Tree, over: &Value) -> Result<Tree, String> {
 
 struct Answer {
     part: Option<String>,
+    /// A part in pieces, for a long one.
+    pieces: Vec<String>,
     /// A timeline lane for a page of them, and a row; the row is written down when it goes as a part of its own.
     lane: Option<Rc<lane::Made>>,
     row: Option<Value>,
@@ -575,12 +577,18 @@ struct Answer {
 
 impl Answer {
     fn none() -> Answer {
-        Answer { part: None, lane: None, row: None, stood: 0, head: Value::Null, anchors: Value::Null, looked: Value::Null, refused_login: false, light: None, tree: "none", inputs: "none", helpers: vec![], entry: "none", why: String::new(), ms: [0.0; 2] }
+        Answer { part: None, pieces: vec![], lane: None, row: None, stood: 0, head: Value::Null, anchors: Value::Null, looked: Value::Null, refused_login: false, light: None, tree: "none", inputs: "none", helpers: vec![], entry: "none", why: String::new(), ms: [0.0; 2] }
     }
 
     fn refused(why: String) -> Answer {
         Answer { tree: "refused", entry: "refused", why, ..Answer::none() }
     }
+}
+
+/// A page to be shown, over another tree than the kernel's: nothing is made of it.
+fn refuse_page(mut a: Answer) -> Answer {
+    a.entry = "refused";
+    a
 }
 
 fn answer(msg: &Value, sessions: &mut HashMap<String, Session>, mail: &mut Mail, cache: &mut Files, shared: &mut Shared, tick: u64) -> Answer {
@@ -673,6 +681,9 @@ fn answer(msg: &Value, sessions: &mut HashMap<String, Session>, mail: &mut Mail,
         a.tree = if same { "same" } else { "diff" };
         if !same {
             a.why = format!("the turns, {} here", tree.turns.len());
+            if *get(get(get(msg, "rows"), "finish"), "book") == Value::Bool(true) {
+                return refuse_page(a);
+            }
         }
     }
     if *get(msg, "turns") != Value::Null {
@@ -738,9 +749,11 @@ fn answer(msg: &Value, sessions: &mut HashMap<String, Session>, mail: &mut Mail,
         a.ms[1] = t1.elapsed().as_secs_f64() * 1e3;
         return match made {
             Ok(v) => {
-                (a.part, a.entry) = (Some(if shown { romp_json::dumps_list(list(&v)) } else { dumps(&v) }), "given");
+                a.entry = "given";
                 if shown {
-                    a.head = Value::Bool(true); // on a line of its own, for the one who asked to read
+                    (a.pieces, a.head) = (romp_json::dumps_list(list(&v)), Value::Bool(true)); // on a line of its own, for the one who asked to read
+                } else {
+                    a.part = Some(dumps(&v));
                 }
                 a
             }
@@ -1284,7 +1297,9 @@ fn main() {
             ("dropped", Value::Int(dropped)),
             ("holds", Value::Array(sessions.iter().filter(|(_, x)| x.live.leaf().is_some()).map(|(k, _)| s(k)).collect())), // with a parse that stands
         ]);
-        let said = writeln!(out, "{}", dumps(&row)).and_then(|()| part.map_or(Ok(()), |p| writeln!(out, "{p}"))).and_then(|()| out.write_all(rows.as_bytes())).and_then(|()| out.flush());
+        let said = writeln!(out, "{}", dumps(&row)).and_then(|()| part.map_or(Ok(()), |p| writeln!(out, "{p}")))
+            .and_then(|()| a.pieces.iter().try_for_each(|p| out.write_all(p.as_bytes()))).and_then(|()| if a.pieces.is_empty() { Ok(()) } else { writeln!(out) })
+            .and_then(|()| out.write_all(rows.as_bytes())).and_then(|()| out.flush());
         if said.is_err() {
             return;
         }
@@ -1327,16 +1342,16 @@ mod tests {
         };
         let path = std::env::temp_dir().join(format!("romp-read-letters-{}.jsonl", std::process::id()));
         let p = path.to_string_lossy().into_owned();
-        let (mut grew, mut waits, mut refused) = (0, 0, 0);
+        let (mut grew, mut waits, mut refused, mut letters) = (0, 0, 0, 0);
         for _ in 0..60 {
             let (mut mail, mut body, mut t) = (Mail::default(), String::new(), 100);
             for _ in 0..25 {
                 let mut row = || {
                     t += [0, 1, 4, -2][below(4)];
                     let (f, to) = (["a", "b", "c"][below(3)], ["a", "b", "c", "peer:x"][below(4)]);
-                    let ev = ["sent", "sent", "sent", "sent", "exec", "bounced"][below(6)];
+                    let ev = ["sent", "sent", "sent", "sent", "exec", "bounced", "unexec"][below(7)];
                     let host = if below(6) == 0 { r#", "from_host": "h", "from": "n""# } else { "" };
-                    format!(r#"{{"ev": "{ev}", "id": "m{}", "from_id": "{f}", "to_id": "{to}", "toName": "h:n", "kind": "{}", "t": {t}{host}}}"#, below(30), ["question", "coordinate"][below(2)]) + "\n"
+                    format!(r#"{{"ev": "{ev}", "id": "m{}", "from_id": "{f}", "to_id": "{to}", "toName": "h:n", "body": "w{}", "why": "x", "kind": "{}", "t": {t}{host}}}"#, below(30), below(4), ["question", "coordinate"][below(2)]) + "\n"
                 };
                 let more: String = (0..3).map(|_| row()).collect();
                 let last = row();
@@ -1367,10 +1382,19 @@ mod tests {
                 }
                 assert_eq!((&mail.index, &mail.waits), (&anew.index, &anew.waits), "{body}");
                 assert!(mail.index == had || mail.version > was);
+                let said = |m: &mut Mail| {
+                    let b = m.letters(&p).unwrap();
+                    ((0..30).map(|i| b.letter(&format!("m{i}"))).collect::<Vec<_>>(), (0..4).map(|i| b.of_words(&format!("w{i}"))).collect::<Vec<_>>())
+                };
+                let (book, want) = (said(&mut mail), said(&mut anew));
+                assert_eq!(book, want, "{body}");
+                let whole = |o: &Value| book.1.iter().flatten().flatten().any(|l| l == o);
+                assert!(book.0.iter().all(|l| l.as_ref().unwrap().as_ref().is_none_or(whole)), "a letter is found by its words too");
+                letters += book.0.iter().filter(|l| matches!(l, Ok(Some(l)) if *get(l, "bounced") != Value::Null)).count();
                 waits += usize::from(mail.waits.as_ref().is_ok_and(|w| *w != Waits::default()));
             }
         }
         let _ = std::fs::remove_file(&path);
-        assert!(grew > 500 && waits > 500 && refused > 20, "{grew} {waits} {refused}");
+        assert!(grew > 500 && waits > 500 && refused > 20 && letters > 200, "{grew} {waits} {refused} {letters}");
     }
 }

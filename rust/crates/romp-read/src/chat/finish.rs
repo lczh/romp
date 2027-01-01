@@ -224,8 +224,11 @@ impl Mail<'_> {
         get(get(self.facts, table), key)
     }
 
-    fn letter(&self, id: &str) -> &Value {
-        self.book.map_or_else(|| self.of("index", id), |b| b.letter(id).unwrap_or(&Value::Null))
+    fn letter(&self, id: &str) -> Res<Value> {
+        match self.book {
+            Some(b) => Ok(b.letter(id)?.unwrap_or(Value::Null)),
+            None => Ok(self.of("index", id).clone()),
+        }
     }
 
     /// kernel._postal_out_card, of a send_message call.
@@ -257,13 +260,13 @@ impl Mail<'_> {
     fn out(&self, row: &Value, to: &str, body: &str, kind: &Value, status: Value) -> Res<Value> {
         let mut card = obj(vec![("kind", s("postal-service")), ("direction", s("out")), ("peer", s(to)), ("color", self.of("byName", to).clone()), ("body", s(body)),
                                 ("intent", s(&intent(kind, body)?)), ("status", status), ("ts", get(row, "ts").clone()), ("uuid", get(row, "uuid").clone())]);
-        let all = self.book.map_or_else(|| list(self.of("bodies", body)).iter().collect(), |b| b.of_words(body));
+        let all = self.book.map_or_else(|| Ok(list(self.of("bodies", body)).to_vec()), |b| b.of_words(body))?;
         if all.is_empty() {
             return Ok(card);
         }
         let at = parse_z(or_blank(get(row, "ts"), "a row's time")?).map_err(|e| e.0.to_string())?.unwrap_or(0);
         let mut recs = Vec::new(); // each with how far in time it is; without a time to go by they are all as near
-        for r in all {
+        for r in &all {
             let d = if at == 0 { 0.0 } else { (num(get(r, "t")).ok_or("a message's time is no number held here")?.as_f64() - at as f64).abs() };
             if d.is_nan() {
                 return Err("a message's time that is no time".into());
@@ -353,15 +356,16 @@ impl Mail<'_> {
                 out.push((row, Some(i)));
                 continue;
             }
-            let mut recs: Vec<&Value> = Vec::new();
-            for rec in ids.iter().map(|m| self.letter(m)).filter(|r| **r != Value::Null) {
-                let to = or_blank(get(rec, "toId"), "a message's recipient")?;
-                if to.is_empty() || self.sid.is_empty() || to == self.sid {
+            let mut recs: Vec<Value> = Vec::new();
+            for m in &ids {
+                let rec = self.letter(m)?;
+                let to = or_blank(get(&rec, "toId"), "a message's recipient")?;
+                if rec != Value::Null && (to.is_empty() || self.sid.is_empty() || to == self.sid) {
                     recs.push(rec);
                 }
             }
             if recs.len() == ids.len() {
-                for rec in recs {
+                for rec in &recs {
                     out.push((self.arrived(&row, rec)?, None));
                 }
                 continue;
@@ -402,6 +406,18 @@ pub fn finish(a: &Ask, mut rows: Vec<Value>) -> Res<Vec<Value>> {
         let row = num(at).and_then(|n| rows.get_mut(n.as_f64() as usize)).ok_or("an agent's row that is not there")?;
         if let Value::Object(o) = stamps {
             o.iter().for_each(|(k, v)| put(row, k, v.clone()));
+        }
+    }
+    if a.book.is_some() {
+        // the kernel stamps the agents of a page that is shown: of several calls under one id the last alone, be it past the page's end, be it
+        // one the mail replaces below
+        let mut last: HashMap<Option<String>, usize> = HashMap::new();
+        let id = |r: &Value| text(get(r, "toolUseId")).map(str::to_string);
+        last.extend(rows.iter().enumerate().filter(|(_, r)| is(r, "kind", "tool")).map(|(i, r)| (id(r), i)));
+        for (i, r) in rows.iter_mut().enumerate() {
+            if is(r, "kind", "tool") && matches!(text(get(r, "name")), Some("Agent" | "Task")) && last.get(&id(r)) != Some(&i) {
+                put(r, "_past", Value::Bool(true));
+            }
         }
     }
     // which turn each row was made in; a row the mail replaced is found by its record
@@ -464,14 +480,7 @@ pub fn finish(a: &Ask, mut rows: Vec<Value>) -> Res<Vec<Value>> {
     }
     if a.page {
         if a.ext > a.hi && let Some(end) = turns.iter().position(|t| t.unwrap_or(a.lo) >= a.hi) {
-            // of two agents' calls under one id the kernel stamps the last: one past the end, where there is any
-            let past: Vec<Value> = rows[end..].iter().filter(|r| is(r, "kind", "tool")).map(|r| get(r, "toolUseId").clone()).collect();
             rows.truncate(end);
-            if a.book.is_some() && !past.is_empty() {
-                for r in rows.iter_mut().filter(|r| matches!(text(get(r, "name")), Some("Agent" | "Task")) && is(r, "kind", "tool") && past.contains(get(r, "toolUseId"))) {
-                    put(r, "_past", Value::Bool(true));
-                }
-            }
         }
         let fork = get(a.facts, "branch");
         let cut = or_blank(get(fork, "cut"), "a fork's cut")?;
@@ -481,7 +490,9 @@ pub fn finish(a: &Ask, mut rows: Vec<Value>) -> Res<Vec<Value>> {
             rows.insert(at + 1, obj(vec![("kind", s("branch")), ("uuid", s(&format!("branch:{cut}"))), ("fromSid", get(fork, "fromSid").clone()),
                                          ("fromName", get(fork, "fromName").clone()), ("cut", s(cut)), ("ts", ts)]));
         }
-        tools::uniq_event_uuids(&mut rows)?;
+        if a.book.is_none() {
+            tools::uniq_event_uuids(&mut rows)?; // of a page that is shown the kernel's, once it has added what it adds: a key may be a digest of the row
+        }
     }
     Ok(rows)
 }

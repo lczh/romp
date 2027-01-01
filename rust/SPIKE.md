@@ -4680,14 +4680,28 @@ The kernel's other threads run while it waits.
 
 **How.** `build_session` goes the usual way up to its loop, with everything a page starts from: the notes and how far they were read, the seams, whether the turn is open. There it asks (`Shadow.chat_page`) in place of the loop. Of the mail only the names and colors go along: `romp-read` reads the log itself (`chat/book.rs`), each letter with what came of it, and keeps it as the log grows. The captions go on afterwards, as do file links, previews, pins, task outputs, the queue's ids and the agents' stamps, by the very helpers the loop uses (`_dress`). An agent's stamps touch nothing that is decided before them: they can come last.
 
-**What it gave**, over 83 pages (34,311 rows) of eight real chats, both sides after a first look at the files:
+**What it gave**, whole pages as the kernel keeps them, of eleven real chats:
 
-| a chat of | Python, middle | there and back |
-|---|---|---|
-| 1,300 rows a page | 145 ms | 87 ms |
-| 620 rows | 42 ms | 28 ms |
-| 540 rows | 31 ms | 15 ms |
+| a chat of | Python, middle | there and back | on average |
+|---|---|---|---|
+| 1,300 rows a page | 60 ms | 33 ms | 127, 40 |
+| 540 to 620 rows | 20 and 38 ms | 9 and 21 ms | 28 and 36, 21 and 24 |
+| Codex, 1,200 to 1,400 rows | 40 and 61 ms | 21 and 47 ms | 96 and 62, 38 and 61 |
+| Codex, 3,600 rows, one page of 83 MB | 103 ms | 128 ms | 237, 166 |
 
-The small ones are even. The first version was no faster than Python: each record of a page was read from the file by itself. They are read at once now and decoded side by side (`Entry::records_of`). What makes a page slow the first time, up to 1.7 s, is neither side's rows: the agents' own transcripts and the captions are read once, by Python.
+The first version was no faster, and on the Codex chats two to four times slower. Each record of a page was read from the file by itself; now they are read some at a time and decoded side by side (`Entry::records_of`). The answer is written side by side as well. And Python wrote each page out once more to learn its size, which comes along now. What makes a page slow the first time, up to 1.7 s, is neither side's rows: the agents' own transcripts and the captions are read once, by Python.
 
-**Checks.** The 83 pages and some 700 random ones a run are Python's in every field, as are the notes by which a kept page is looked at again.
+**Memory.** A page of tens of MB goes through the process in short pieces. The version before read and wrote it whole: macOS keeps such blocks when they are given back, and after the 58 pages of the largest chat the process stood at 1,154 MB. Now it is 370, 207 of them before the first page.
+
+**Checks.** 1,038 pages of the eleven chats (some 540,000 rows) and about 40,000 random ones are Python's in every field, as are the notes by which a kept page is looked at again. Thirty of 33 planted mistakes were found at first; one changes nothing, two were in the new reading, which has a test of its own.
+
+**The review** (two readers) found no page of a real chat wrong, and this:
+- After a difference the pages made before it stayed in the cache and were shown. They are let go, and one under way is not kept.
+- A reader's page waited its full half second while the process read a long session anew. It waits 50 ms for its turn, and is not asked for where the process has been at something for longer.
+- A chat whose tree differs, or that is refused, cost both sides' work at every page. Its page is refused before a row is made, and not asked for again for two minutes, then four.
+- Pages could be shown with none ever compared.
+- A row without a name of its own is named by a digest of the row: here before the kernel added to it, there after. The kernel names them now. Two calls under one id, the later one a letter's, stamped an agent's card that Python leaves alone.
+- One letter in the log with a reason that is no text refused every page of every chat. It refuses those that show it.
+- A link still pending on a page was forgotten where the comparison's second build found the file there.
+
+One way the two part is left: a record that says "No response requested." and then something else, with a file's name in it, after a stop that a restart explains. Python's first look gives the second text no links, which is its own fault; no record here does that.

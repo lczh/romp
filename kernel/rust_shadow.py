@@ -32,6 +32,7 @@ SERVE_S = 0.25
 DRAW_S = 0.5                # a whole page's: past it Python makes it
 CHAT_EVERY = 10             # of the pages of older chat turns made there, one in so many is made here too; and while none is, one a minute
 CHAT_S = 60.0
+BEGIN_S = 0.05              # so long a page of them waits for its question's turn: past it the process is at something long, a session read anew
 FETCH_S = 120.0             # between two times a session is read for the timeline alone, or tried again once refused
 FETCH_AGAIN_S = 4 * 3600.0  # held for longer than that since: it begins anew
 READ_S = 10.0               # and no page is asked for so long while it is
@@ -71,6 +72,7 @@ class _Wait:
 
     def __init__(self):
         self.done, self.answer = threading.Event(), None
+        self.begun, self.gone = threading.Event(), False    # its turn has come; nobody waits for it any more
 
 
 class _Made:
@@ -166,15 +168,15 @@ class Shadow:
         self.warm = set()                                   # the sessions this process has made right once
         self.more = set()                                   # the sessions of which it was written down that the other side read more
         self.distrust = False                               # a difference was found: no more is served
-        self.chats, self.chatted, self.chat_rest = False, [0, -1e9], [-9.0, 0]      # it makes the pages of older chat turns too; those made
-        #                                                     since one was compared, and when that was; until when none is asked for, lates in a row
+        self.chats = False                                  # it makes the pages of older chat turns too
+        self.chat_afresh()
         self.draws, self.drew_s = False, 0.0                # it draws the timeline's page too; the seconds waited for those
         self.fetching, self.fetched = 0.0, {}               # until when at most it reads a session for the next page; when each was asked for, how often
         self.unkept = None                                  # the ended lane the last page was not drawn for, and its key
         self.moved, self.apart_for = False, 0               # the last page was raced; looks in a row at which the two pages were not the same
         self.failed, self.resting = 0, -9.0                 # drawings that came to nothing in a row, and until when none is asked for
         self.given = set()                                  # the sessions whose kept part may be a served one
-        self.busy = False
+        self.busy, self.busy_since = False, 0.0
         self.laned = self.rowed = self.cut = self.boarded = self.framed = self.lined = self.paged = -9.0; self.last_row = ""
         # the sessions the process holds now; the refusal of each kind last written down; whom a page was refused for
         self.holds, self.told, self.unfit = frozenset(), set(), {}   # when a timeline lane, a chat's rows, a judge's units, a whole frame were last asked about
@@ -230,7 +232,8 @@ class Shadow:
                 self.uninstall()                            # another word is another process: one that serves runs at the usual priority
             self.mode = mode if want else ""
             self.draws = want and mode == "serve" and "timeline" in more    # "serve timeline": the timeline's page too
-            self.chats, self.chatted, self.chat_rest = want and mode == "serve" and "chat" in more, [0, -1e9], [-9.0, 0]
+            self.chats = want and mode == "serve" and "chat" in more
+            self.chat_afresh()
             if want and not self.on:
                 self.install()
         self.trees.look(self.on)
@@ -795,27 +798,41 @@ class Shadow:
             self.draws, self.why = False, "a difference was found in the timeline: Python draws it until the setting is written again"
             self.log("", {"drawn": "diff"}, where)
 
+    def chat_afresh(self):
+        """The setting was written: nothing is known of the pages of older chat turns made there."""
+        self.chat_right, self.chat_over = False, False      # one was compared and the same; one was not, and none is asked for any more
+        self.chatted = [0, -1e9]                            # those made since one was compared, and when a comparison was last tried
+        self.chat_rest = [-9.0, 0]                          # until when none is asked for, and the lates in a row
+        self.chat_unfit = {}                                # session -> the same for it alone: its tree differs, or the port says no
+        self.chat_raced = 0                                 # comparisons in a row that something moved under
+
     def chat_page_due(self, sid, warm):
         """What the other side is to do for a page of older chat turns: with the setting `serve chat`, "draw" it. "check": Python makes it, and
-        then the other side too, to hold the two together; only of a page nobody waits for (`warm`)."""
+        then the other side too, to hold the two together; only of a page nobody waits for (`warm`), and before any is shown."""
         now = time.monotonic()
-        if not self.enabled() or self.mode != "serve" or self.distrust or now < self.chat_rest[0] or sid not in self.holds:
+        if not self.enabled() or self.mode != "serve" or self.distrust or self.chat_over or sid not in self.holds \
+                or now < max(self.chat_rest[0], self.chat_unfit.get(sid, (-9.0, 0))[0]) or self.busy and now - self.busy_since > BEGIN_S:
             return ""
-        if warm and (self.chatted[1] < 0 or (self.chatted[0] >= CHAT_EVERY if self.chats else now - self.chatted[1] >= CHAT_S)):
-            self.chatted = [0, now]                         # whatever comes of it
+        if warm and (not self.chat_right or self.chatted[0] >= CHAT_EVERY if self.chats else now - self.chatted[1] >= CHAT_S):
+            self.chatted[1] = now
             return "check"
-        return "draw" if self.chats else ""
+        return "draw" if self.chats and self.chat_right else ""
 
-    def unpaged(self, why, late=False):
-        """Counts why Python makes this page after all. After a late one none is asked for for five seconds, then ten, up to ten minutes."""
+    def unpaged(self, why, late=False, sid=None):
+        """Counts why Python makes this page after all. After a late one none is asked for for five seconds, then ten, up to ten minutes; of a
+        session (`sid`) whose page is refused, for two minutes, then four, up to an hour: each try costs what the page costs."""
         self.n["chat unpaged"] += 1
         self.reasons["chat unpaged: " + why] += 1
         if late:
             self.chat_rest = [time.monotonic() + min(600.0, 5.0 * 2 ** min(self.chat_rest[1], 7)), self.chat_rest[1] + 1]
+        if sid is not None:
+            tries = self.chat_unfit.get(sid, (0, 0))[1]
+            self.chat_unfit[sid] = (time.monotonic() + min(3600.0, FETCH_S * 2 ** min(tries, 5)), tries + 1)
 
     def chat_page(self, sid, path, ps, span, start, notes, narration, facts):
-        """The finished rows of a page of older turns (build_session's `page`), made there, and how long they are as text; or None. `facts`: what of them only the kernel knows.
-        What it finds on the disk or in a backend for a row it adds to them itself. This thread waits; the others run meanwhile."""
+        """The rows of a page of older turns (build_session's `page`), made there, and about how long they are as text; or None. `facts`: what of
+        them only the kernel knows. What it finds on the disk or in a backend for a row it adds itself, and each row's key after that. This
+        thread waits; the others run meanwhile."""
         try:
             msg = self.tree(sid, str(path or ""), ps)
             if isinstance(msg, str):
@@ -835,15 +852,20 @@ class Shadow:
                              "narration": {u: sorted(narration[u]) for u in uuids if u in narration}, "texts": facts.pop("texts"),
                              "finish": dict(facts, page=True, agents=[], book=True, mail=mail)})
             self.q.put_nowait((n, sid, None, json.dumps(msg, default=_plain), box))
+            if not box.begun.wait(BEGIN_S):
+                box.gone = True
+                return self.unpaged("busy")
             if not box.done.wait(DRAW_S):
                 return self.unpaged("late", late=True)
             a = box.answer or {}
             if a.get("tree") == "diff":
                 self.apart(sid, a)
-                return self.unpaged("the tree differs")
+                return self.unpaged("the tree differs", sid=sid)
             if a.get("entry") != "given":
-                return self.unpaged(generic(str(a.get("why") or a.get("entry") or "no answer")), late=not a)
+                why = str(a.get("entry") or "no answer")
+                return self.unpaged(generic(str(a.get("why") or why)), late=not a, sid=sid if why == "refused" else None)
             self.chat_rest[1] = 0
+            self.chat_unfit.pop(sid, None)
             self.made_ms["chat"] += (a.get("ms") or [0, 0])[1]
             return json.loads(a["part"]), len(a["part"])
         except queue.Full:
@@ -853,14 +875,20 @@ class Shadow:
 
     def chat_paged(self, verdict, sid="", where=""):
         """A page both made, or ("made") one that is shown as the other side made it. `diff`: Python makes them from here on, until the setting
-        is written again."""
-        self.n["chat page " + verdict] += 1
+        is written again, and those the other side made are let go. So does a page that is never the same, always by something that has moved."""
         if verdict == "made":
             self.chatted[0] += 1
+        elif verdict in ("same", "raced"):
+            self.chatted[0], self.chat_raced = 0, self.chat_raced + 1 if verdict == "raced" else 0
+            self.chat_right = self.chat_right or verdict == "same"
+            if self.chat_raced >= RACED_MOST:
+                verdict = "diff"
+        self.n["chat page " + verdict] += 1
         if verdict == "diff":
-            self.chats, self.why = False, "a difference was found in a page of older chat turns: Python makes them until the setting is written again"
-            self.chat_rest = [float("inf"), 0]
+            self.chats, self.chat_over = False, True
+            self.why = "a difference was found in a page of older chat turns: Python makes them until the setting is written again"
             self.log(sid, {"chat": "diff"}, where)
+            self.km._pages_let_go()
 
     def timeline_begin(self):
         """Whether it is time to have the timeline's whole frame made by the other side too: build_timeline then notes what it reads."""
@@ -1041,8 +1069,12 @@ class Shadow:
                 if item is None or self.q is not q:
                     break
                 seq, sid, shared, line, want = item
+                if isinstance(want, _Wait):
+                    want.begun.set()
+                    if want.gone:
+                        continue
                 if self.q is q:
-                    self.busy = True
+                    self.busy, self.busy_since = True, time.monotonic()
                 try:
                     if proc is None or proc.poll() is not None:
                         if self.q is not q:

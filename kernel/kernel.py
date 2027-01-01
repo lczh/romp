@@ -51649,22 +51649,21 @@ def build_session(sid, now, live_map=None, path_override=None, tail_cap_t=None, 
         calls = {}
         for ev in rows:
             if ev["kind"] == "tool":
-                calls[ev.get("toolUseId")] = ev
-                if ev.pop("_past", False):                           # a call past the page's end has this id too, and is the one that is stamped
-                    calls.pop(ev.get("toolUseId"))
+                if not ev.pop("_past", False):                       # a later call has this id too, and is the one that is stamped
+                    calls[ev.get("toolUseId")] = ev
             elif ev["kind"] == "postal-service" and ev.get("mid"):
                 cap = _msum().get(ev["mid"])
                 if cap or ev["direction"] == "in":
                     ev["summary"] = cap
             elif ev["kind"] in ("user", "assistant") and not ev.get("orphaned"):
                 sent = ev.pop("_texts", None)
-                if not str(ev["uuid"]).startswith("ev:"):            # one with no record of its own: _uniq_event_uuids named it
-                    _prose_paths(ev, ev["md"], ev)
+                _prose_paths(ev, ev["md"], ev)
                 if sent:
                     _landed(ev, *sent)
                 if ev.get("reminders"):
                     _task_cards(ev)
         _stamp_agents(calls, sess["path"], tm0, _sdk_spawned_at(sid), meta_path=meta_path)
+        _uniq_event_uuids(rows)
     if drawn and page is not None:
         _rows = _rust_shadow().chat_page(
             sid, sess["path"], session, (_fk, _hi, _hi_ext), ((_ri, _gi, _ei, _oi, _cgi), last_t, last_model), (orphans, recoveries, gaveups, gestures, efforts), _narr,
@@ -68969,6 +68968,14 @@ def _page_sig(sess, sid, now, floor=None, turns=None, shared=None):
     return hashlib.sha1(json.dumps(raw, sort_keys=True, default=str).encode("utf-8")).hexdigest()
 
 
+def _pages_let_go():
+    """Lets go of every kept page: some were made by the Rust side, and one of its pages differed (rust_shadow.chat_paged)."""
+    with _page_lock:
+        for kept in (_PAGE_CACHE, _PAGE_DEPS, _PAGE_WARMED, _WARM_RENDERED):      # the last: the warm may make them again
+            kept.clear()
+        _PAGE_STATS["pages"] = _PAGE_STATS["bytes"] = 0
+
+
 def _page_both_ways(sid, now, live_map, span, page):
     """Holds a page this kernel made against the same page as the Rust side and the kernel's own additions make it, every field. Where they
     differ the page is made here once more: if that one is another too, something moved meanwhile."""
@@ -69047,18 +69054,21 @@ def _chat_history_page(sid, lo, hi, now, sess=None, live_map=None, sig=None, sta
         due = _rust_shadow().chat_page_due(sid, warm)
         page = build_session(sid, now, live_map, page=(lo, hi), drawn="draw" if due == "draw" else "")
         notes = _page_dep_scope.rec
+        evs, theirs = (page or {}).get("events") or [], (page or {}).get("bytes")      # `theirs`: the Rust side made it, and said how long it is
+        # Before the comparison makes the page once more: what is pending of a link is read off a cache that build may settle
+        rec = _page_live_record(sid, evs, notes, _nrev) if sig is not None else None
+        # before the lock: a page of a megabyte would hold every other reader. The size that came along is near enough: the prompts twice, and
+        # without what was added here
+        nbytes = theirs or len(json.dumps(evs)) if sig is not None else 0
         if due == "check":
             _page_both_ways(sid, now, live_map, (lo, hi), page)
     finally:
         _chat_dep_scope.deps = None
         _page_dep_scope.rec = None
-    evs = (page or {}).get("events") or []
-    rec = _page_live_record(sid, evs, notes, _nrev) if sig is not None else None
-    # before the lock: a page of a megabyte would hold every other reader. One the Rust side made came with its size, near enough:
-    # the prompts twice, and without what was added here
-    nbytes = (page or {}).get("bytes") or len(json.dumps(evs)) if sig is not None else 0
     with _page_lock:
         _PAGE_STATS["renderMs"] += (time.monotonic() - t0) * 1000
+        if theirs and not _rust_shadow().chats:
+            sig = None                                        # a difference was found meanwhile: shown this once, and not kept
         if sig is not None:
             old = _PAGE_CACHE.pop(key, None)              # a concurrent same-key miss: the old entry's bytes leave with it
             if old is not None:
