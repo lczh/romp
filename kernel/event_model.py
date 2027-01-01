@@ -770,9 +770,10 @@ _JSONL_CACHE = {}                 # path -> (mtime, size, offset, tail_bytes, re
 #                                   dict order = LRU, hits reinsert
 #                                   offsets: array of (byte offset, byte length) pairs, one per held record (T323 stage 4)
 #                                   inode, crc_start, crc (2026-10-23): the file's st_ino at the read and, for a WHOLE entry, the
-#                                   zlib.crc32 of the bytes [0, offset) its records came from (crc_start 0; None for a tail entry
-#                                   until _prove_prefixes has read its prefix), so a same-size file under a new mtime is proved
-#                                   byte for byte without a decode; an entry without them reads it whole
+#                                   zlib.crc32 of the bytes [0, offset) its records came from (crc_start 0; a tail entry takes it
+#                                   from the checkpoint it was restored from, `crc`, and has None when that holds none), so a
+#                                   same-size file under a new mtime is proved byte for byte without a decode; an entry without
+#                                   them reads it whole
 #                                   base: how many records of the file precede records[0] (0 = the whole file is held; > 0 = a
 #                                   TAIL entry restored from a checkpoint, T323 stage 3); gen: a process-wide counter's value,
 #                                   fresh for every from-zero read and every restored entry (a mismatch, an eviction, a first
@@ -1699,7 +1700,7 @@ def set_checkpoint_dir(fn):
         _ASM_REBUILD_RAISED.clear()
         _ASM_OVERSIZE.clear()                             # nor an oversize verdict read from another directory
     with _CKPT_LOCK:
-        _CKPT_PENDING.clear(); _CKPT_SEQ.clear(); _FOLD_DIRTY.clear(); _TOUCHED_FROM.clear(); _CKPT_DOC_FOLDS.clear(); _DROP_OWED.clear()
+        _CKPT_PENDING.clear(); _CKPT_SEQ.clear(); _FOLD_DIRTY.clear(); _CKPT_DOC_FOLDS.clear(); _DROP_OWED.clear()
         _DROP_HANDOFF.clear(); _HANDOFF_FAULTS.clear()
         _RETIRED_FOLDS.clear()                            # a retirement never outlives a state rebind (round two, low 2)
         _DOC_MEMO.clear(); _DOC_MEMO_BYTES[0] = 0         # nor does a memoized document (the harnesses' fresh process is this setter)
@@ -1796,6 +1797,10 @@ def _ckpt_load(path):
         folds = doc.get("folds") or {}
         if offset < 0 or count < 0 or len(guard) > _JSONL_TAIL_GUARD or not isinstance(folds, dict):
             raise ValueError("shape")
+        if doc.get("crc") is not None:                    # [end, zlib.crc32 of the file's bytes [0, end)]; absent from one written
+            end, crc = doc["crc"]                         #  over an entry without a checksum, and from those before 2027-01-01
+            if type(end) is not int or type(crc) is not int or not offset <= end <= size:
+                raise ValueError("crc")
     except (KeyError, TypeError, ValueError, OverflowError) as e:   # OverflowError: a number json read as infinity, which raised out
         _ckpt_fallback(path, "corrupt", "shape: %s" % e); return None   #  of every process's restore before, never counted or removed
     return doc
@@ -1815,16 +1820,35 @@ def _ckpt_verdict(doc, st_size, st_mtime):
     return None
 
 
-_TOUCHED_FROM = {}            # path -> (generation, size, mtimes): the times an entry's file had before a touch its checksum accepted
+def _doc_verdict(doc, path, st_size, st_mtime, held=None):
+    """_ckpt_verdict, and where only the time moved the document's own checksum decides: Claude Code moves the mtime of an
+    up-to-date transcript, and nothing else, each time it resumes one (2027-01-01). The bytes are read raw (30 ms for 100 MB), or
+    not at all when `held`, an entry's (offset, crc), is the document's. One that stands is written again, at the new time."""
+    verdict = _ckpt_verdict(doc, st_size, st_mtime)
+    if verdict != "rewrite" or st_size != int(doc["size"]) or not doc.get("crc"):
+        return verdict
+    end, crc = doc["crc"]
+    if held != (end, crc):
+        try:
+            with open(path, "rb") as fh:
+                if _held_crc(fh, str(path), 0, end) != crc:
+                    return verdict
+        except OSError:
+            return verdict
+    with _CKPT_LOCK:
+        _FOLD_DIRTY.add(str(path))
+    return None
 
 
-def _doc_verdict(doc, path, mtime, size, gen):
-    """_ckpt_verdict for an entry of this process: a document written at a time the entry has proved to be of the same bytes is the
-    entry's own, not a rewrite's (review, 2027-01-01: the write after a touch carried nothing from it, and the folds this process
-    had not run were read whole at the next boot)."""
-    was = _TOUCHED_FROM.get(path)
-    at = float(doc.get("mtime") or 0)
-    return _ckpt_verdict(doc, size, at if was is not None and was[:2] == (gen, size) and at in was[2] else mtime)
+def _entry_sum(ent):
+    """(offset, crc) of a reader entry that holds the checksum of every byte before its offset, else None."""
+    return (ent[2], ent[10]) if ent is not None and len(ent) > 10 and ent[9] == 0 else None
+
+
+def _doc_sum(path):
+    """The checksum `path`'s checkpoint carries, (end, crc), or None. It proves nothing until it is compared with the file."""
+    doc = _ckpt_doc_shared(str(path)) if _CKPT_DIR_FN is not None else None
+    return tuple(doc["crc"]) if isinstance(doc, dict) and doc.get("crc") else None
 
 
 def _checkpoint_entry(path, st):
@@ -1836,14 +1860,15 @@ def _checkpoint_entry(path, st):
     if doc is None:
         return None
     offset, count = int(doc["offset"]), int(doc["count"])
-    verdict = _ckpt_verdict(doc, st.st_size, st.st_mtime)
+    verdict = _doc_verdict(doc, path, st.st_size, st.st_mtime)
     if verdict is not None:
         _ckpt_fallback(path, verdict, "size %d, recorded %d at offset %d" % (st.st_size, int(doc["size"]), offset)); return None
     gen = _next_gen()
     with _CKPT_LOCK:
         _CKPT_PENDING[str(path)] = {"count": count, "gen": gen, "folds": dict(doc.get("folds") or {})}
         _CKPT_SEQ[str(path)] = int(doc.get("seq") or 0)
-    return (float(doc.get("mtime") or 0), int(doc["size"]), offset, bytes.fromhex(doc.get("guard") or ""), [], count, gen)
+    return (st.st_mtime if st.st_size == int(doc["size"]) else float(doc.get("mtime") or 0), int(doc["size"]), offset,
+            bytes.fromhex(doc.get("guard") or ""), [], count, gen)
 
 
 def _ckpt_pending(path, ent):
@@ -1871,7 +1896,7 @@ def _ckpt_pending(path, ent):
             _CKPT_SEQ.setdefault(key, 0)
         return None
     offset, count, guard = int(doc["offset"]), int(doc["count"]), bytes.fromhex(doc.get("guard") or "")
-    verdict = _doc_verdict(doc, key, ent[0], ent[1], ent[6])   # the same facts the tail path checks: size, mtime, then the guard
+    verdict = _doc_verdict(doc, path, ent[1], ent[0], _entry_sum(ent))   # the same facts the tail path checks: size, mtime, then the guard
     if verdict is not None:
         _ckpt_fallback(path, verdict, "whole reader first"); return None
     ok = False
@@ -2339,7 +2364,7 @@ def checkpoint_cycle_room(n):
         return _CKPT_CYCLE["spent"] + int(n) <= _CKPT_CYCLE["cap"]
 
 
-def _carry_forward_states(key, folds, base, count, size, mtime, gen):
+def _carry_forward_states(key, folds, base, count, size, mtime, held=None):
     """The on-disk document's entries for folds this process holds no cursor for (a fold that never ran here, such as the
     transcript's wake-tail or queue-ledger folds beside the five leaf folds), carried into the next write so a write from
     this process's cursors alone does not strip states an earlier process stored (T360 review, medium 2: before the
@@ -2367,7 +2392,7 @@ def _carry_forward_states(key, folds, base, count, size, mtime, gen):
     if not isinstance(doc, dict) or doc.get("v") != _CKPT_V or doc.get("path") != os.path.realpath(key):
         return {}
     try:
-        if _doc_verdict(doc, key, mtime, size, gen):          # the entry's stat against the document, as the restore paths ask: a
+        if _doc_verdict(doc, key, size, mtime, held):         # the entry's stat against the document, as the restore paths ask: a
             return {}                                         #  same-size edit under another mtime is a rewrite, and carries nothing
         off, guard = int(doc["offset"]), bytes.fromhex(doc.get("guard") or "")
         with open(key, "rb") as fh:
@@ -2402,6 +2427,7 @@ def checkpoint_write(path, force=False):
     if ent is None:
         return False
     mtime, size, offset, tail, records, base, gen = ent[:7]
+    held = _entry_sum(ent)                                # at the entry's offset, wherever the cut below falls
     count = base + len(records)
     folds = {}
     for name, cache in list(_FOLD_REG.items()):
@@ -2435,7 +2461,7 @@ def checkpoint_write(path, force=False):
                 _CKPT_STATS["skippedFolds"] += 1
     if not folds and not force:
         return False
-    carried = _carry_forward_states(key, folds, base, count, size, mtime, gen)
+    carried = _carry_forward_states(key, folds, base, count, size, mtime, held)
     folds.update(carried)                                 # the disk document's states for folds this process never ran
     with _CKPT_LOCK:
         retired = set(_RETIRED_FOLDS.get(key, ()))        # taken AFTER the cursor snapshot and the carry: a forget that raced the
@@ -2473,6 +2499,8 @@ def checkpoint_write(path, force=False):
     doc = {"v": _CKPT_V, "path": os.path.realpath(key), "size": int(size), "mtime": float(mtime), "offset": int(offset),
            "guard": tail.hex(), "count": int(count), "lastUuid": (last.get("uuid") if isinstance(last, dict) else None),
            "seq": seq, "t": time.time(), "folds": folds}
+    if held is not None:
+        doc["crc"] = list(held)
     try:
         cp.parent.mkdir(parents=True, exist_ok=True)
         tmp = _writer_tmp(cp)
@@ -3146,9 +3174,9 @@ def _read_jsonl_entry_unlocked(path, on_fail=None, tail_ok=False, tail_from=None
     consults the file's checkpoint (T323 stage 3): the recorded offset's guard bytes are verified on disk and only
     offset..EOF is read. Without it a tail entry is upgraded to the whole file from zero (same gen: the prefix stood).
     A mismatch anywhere (the guard, a shrink) reads from zero and bumps gen; when the entry came from a checkpoint that is
-    a counted fallback. The same size under a new mtime, over the same inode and a WHOLE entry, is no mismatch by itself:
-    the guard and the checksum of the held bytes decide it (kind "touched", counted under `touched`), and the entry keeps
-    its gen; under a new inode (a replacement) or over a tail entry (a prefix nothing here proves) it reads from zero."""
+    a counted fallback. The same size under a new mtime, over the same inode and an entry with a checksum, is no mismatch by
+    itself: the guard and the checksum of every byte before the offset decide it (kind "touched", counted under `touched`), and
+    the entry keeps its gen; under a new inode (a replacement) or over an entry without one it reads from zero."""
     _tail_guard(path, "_read_jsonl_entry_unlocked")
     path = str(path)
     try:
@@ -3173,31 +3201,31 @@ def _read_jsonl_entry_unlocked(path, on_fail=None, tail_ok=False, tail_from=None
         began = (hit, _BUDGET_EVICTED.get(path))   # what this read starts from, before `hit` is reassigned below and
         #                                            before another thread's insert can evict the path mid-read
         _READ_IN_FLIGHT.add(path)                  # a budget eviction meanwhile releases no entry over it (_cache_insert_locked)
-    restored = None
+    restored = prefix = None                   # prefix: the checksum known of a restored entry's file, (end, crc of [0, end))
     if tail_from is not None and (hit is None or hit[5] > tail_from[1]):
         # the assembly checkpoint's cut: an entry from its offset, when the guard before it stands (else whole)
         t_off, t_base, t_guard = tail_from
         if st.st_size >= t_off:
+            prefix = _entry_sum(hit) if hit is not None else _doc_sum(path)
             keep_gen = hit[6] if hit is not None else _next_gen()   # an earlier start for an existing tail entry keeps its
             hit = restored = (0.0, t_off, t_off, bytes(t_guard), [], int(t_base), keep_gen)   # generation: the folds' cursors stand
     elif hit is None and tail_ok and _CKPT_DIR_FN is not None:
         hit = restored = _checkpoint_entry(path, st)
+        prefix = _doc_sum(path) if restored is not None else None
     try:
         with open(path, "rb") as fh:
             base, gen, done, kind = 0, None, False, "zero"
-            crc_start, crc = 0, [0]                       # the checksum of the bytes [0, offset) a WHOLE entry holds; a tail entry
-            #                                               carries None (its prefix was never read here, so no checksum proves it)
+            crc_start, crc = 0, [0]                       # the checksum of the bytes [0, offset) an entry holds; None over a tail
+            #                                               whose checkpoint carried none, so nothing proves its prefix
             grown = hit is not None and (st.st_size > hit[1] or (restored is not None and st.st_size == hit[1]
                                                                     and (st.st_mtime == hit[0] or tail_from is not None)))
             unchanged_tail = (hit is not None and not tail_ok and hit[5] > 0 and st.st_size == hit[1]
                               and st.st_mtime == hit[0])            # a whole reader meets an unchanged tail entry
             touched = (hit is not None and restored is None and st.st_size == hit[1] and st.st_mtime != hit[0]
-                       and len(hit) > 10 and hit[9] == 0 and hit[8] == st.st_ino)   # the same inode and size under a new mtime: the
+                       and _entry_sum(hit) is not None and hit[8] == st.st_ino)   # the same inode and size under a new mtime: the
             #                                                         guard, then the checksum of every byte before its offset decide
-            #                                                         (below). A new inode is a replacement; a TAIL entry whose prefix
-            #                                                         has not been read in this process (_prove_prefixes) has nothing
-            #                                                         to prove it, and the restore refuses the same stat for its
-            #                                                         document (_ckpt_verdict): both read whole
+            #                                                         (below). A new inode is a replacement; an entry without a
+            #                                                         checksum has nothing to prove it: both read whole
             if grown or unchanged_tail or touched:
                 _, _, offset, tail, records, base0, gen0 = hit[:7]
                 fh.seek(max(0, offset - len(tail)))
@@ -3208,8 +3236,15 @@ def _read_jsonl_entry_unlocked(path, on_fail=None, tail_ok=False, tail_from=None
                 if held_ok:                               # the file really is our cached prefix + more
                     if not whole:
                         offs = array.array("q", hit[7]) if len(hit) > 7 else array.array("q")
-                        crc_start, crc[0] = (hit[9], hit[10]) if len(hit) > 10 else (None, 0)
+                        if restored is None:
+                            prefix = _entry_sum(hit)
                         fh.seek(offset)
+                        if prefix is not None and offset < prefix[0] <= st.st_size:   # a cut before the checksum's end: to there first
+                            new, offset, nread = _scan_jsonl_stream(fh, offset, offs, limit=prefix[0] - offset)
+                            _count_read(path, nread)
+                            records = (records + new) if records else new
+                            fh.seek(offset)
+                        crc_start, crc[0] = (0, prefix[1]) if prefix is not None and prefix[0] == offset else (None, 0)
                         new, offset, nread = _scan_jsonl_stream(fh, offset, offs, limit=max(0, st.st_size - fh.tell()),   # the appended
                                                                 crc=crc if crc_start is not None else None)              #  lines, one at a time
                         _count_read(path, nread)
@@ -3227,7 +3262,7 @@ def _read_jsonl_entry_unlocked(path, on_fail=None, tail_ok=False, tail_from=None
                         records, offs, offset, nread, crc[0] = _scan_whole(fh, path, st.st_size)
                         _count_read(path, nread)
                         base, gen, done, kind = 0, gen0, True, "upgrade"
-                        if len(hit) > 10 and hit[9] == 0 and st.st_size == hit[1] and (offset, crc[0]) != (hit[2], hit[10]):
+                        if st.st_size == hit[1] and _entry_sum(hit) not in (None, (offset, crc[0])):
                             gen, kind = _next_gen(), "rewrite"   # not the bytes the folds stepped over
                 else:
                     kind = "guard" if not guard_ok else "rewrite"   # prefix changed (or, under a touch, a held byte did) → a
@@ -3292,75 +3327,10 @@ def _read_jsonl_entry_unlocked(path, on_fail=None, tail_ok=False, tail_from=None
         gone = _cache_insert_locked(path, ent, began)   # the count cap and the byte budget, LRU order (hot entries survive
     if gone:                                            #  any cold flood)
         _asm_drop_holding(gone)              # AFTER the cache lock: the assembly entries over what the budget evicted go too
-    if touched and gen == hit[6]:                       # accepted, by a fold's read or a whole reader's
+    if touched and gen == hit[6] and _CKPT_DOC_FOLDS.get(path):
         with _CKPT_LOCK:
-            was = _TOUCHED_FROM.get(path)
-            _TOUCHED_FROM[path] = (gen, st.st_size, (was[2] if was is not None and was[:2] == (gen, st.st_size) else frozenset()) | {hit[0]})
-            if _CKPT_DOC_FOLDS.get(path):
-                _FOLD_DIRTY.add(path)                   # its document names the old mtime, and the next process would refuse it: it
-    #                                                     is written again, as after any change
-    if base and crc_start is None and offset - len(tail) >= _PROVE_MIN:
-        _prove_later(path)
+            _FOLD_DIRTY.add(path)                       # its document names the old time: written again, as after any change
     return ent
-
-
-_PROVE_MIN = 1 << 22          # a prefix below this is read whole again in a moment
-_PROVING = {}                 # path -> None: the tail entries waiting for their checksum, in order; under _JSONL_CACHE_LOCK
-_PROVER = [None]              # the thread that computes them, while there are any
-
-
-def _prove_later(path):
-    """Have the checksum of a tail entry's prefix computed, off the reader's road: 30 ms for 100 MB."""
-    with _JSONL_CACHE_LOCK:
-        _PROVING[path] = None
-        if _PROVER[0] is not None:
-            return
-        t = _PROVER[0] = threading.Thread(target=_prove_prefixes, name="prove-prefixes", daemon=True)
-    try:
-        t.start()                                         # with no lock held: it waits for the interpreter, 0.1 s on a busy one
-    except RuntimeError:                                  # no thread to be had (the process is ending, or at its limit): the read
-        with _JSONL_CACHE_LOCK:                           #  that asked is answered all the same, and the next one asks again
-            _PROVER[0] = None
-
-
-def _prove_prefixes():
-    """Give each waiting tail entry the zlib.crc32 a whole entry has of its bytes (2027-01-01). Claude Code moves the mtime of an
-    up-to-date transcript, and nothing else, each time it resumes one: every billing or effort switch. With no checksum the entry
-    took that for a rewrite, and each fold walked a 99 MB file from its start again, 2.5 s in one push."""
-    while True:
-        with _JSONL_CACHE_LOCK:
-            path = next(iter(_PROVING), None)
-            if path is None:
-                _PROVER[0] = None
-                return
-            del _PROVING[path]
-        try:
-            _prove_prefix(path)
-        except OSError:
-            pass                                          # gone, or not to be read: the next read of it says so
-        except Exception:
-            sys.stderr.write("prove-prefixes: %s: %s\n" % (path, traceback.format_exc()))
-
-
-def _prove_prefix(path):
-    """The sum is kept only when the file's stat is the entry's on BOTH sides of the bytes: an edit that lands under the read
-    would otherwise be summed, and the edited file served as unchanged from then on (review, 2027-01-01). A file that moved on
-    is left alone: the read that takes the change in makes another entry, and asks again."""
-    with _JSONL_CACHE_LOCK:
-        ent = _JSONL_CACHE.get(path)
-    if ent is None or not ent[5] or ent[9] == 0:
-        return                                            # evicted, whole, or proved already
-    with open(path, "rb") as fh:
-        st = os.fstat(fh.fileno())
-        if (st.st_ino, st.st_size, st.st_mtime) != (ent[8], ent[1], ent[0]):
-            return
-        crc = _held_crc(fh, path, 0, ent[2])
-        now = os.fstat(fh.fileno())
-    if crc is None or (now.st_size, now.st_mtime_ns) != (st.st_size, st.st_mtime_ns):
-        return
-    with _JSONL_CACHE_LOCK:
-        if _JSONL_CACHE.get(path) is ent:
-            _JSONL_CACHE[path] = ent[:9] + (0, crc)
 
 
 def cached_whole_records(path):
