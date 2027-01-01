@@ -43,12 +43,12 @@ def sentences(facts):
                       r"Timeout, server %s not responding|Connection to %s closed by remote host)" % ((re.escape(facts["controlpath"][:100]),) + (host,) * 5), re.M | re.I)
 
 
-def ssh_facts(host, run=subprocess.run):
+def ssh_facts(host, run=None):
     """What ssh makes of `host`: {"host", "hostname", "controlpath"}, or a word for why it cannot be watched."""
     if not HOST_RE.match(str(host or "")):
         return "not an ssh host name"
     try:
-        r = run(["ssh", "-G", host], capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=PROBE_S)
+        r = (run or subprocess.run)(["ssh", "-G", host], capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=PROBE_S)
     except Exception as e:
         return "ssh could not be asked (%s)" % type(e).__name__
     if r.returncode != 0:
@@ -63,11 +63,11 @@ def ssh_facts(host, run=subprocess.run):
     return facts
 
 
-def probe(host, run=subprocess.run):
+def probe(host, run=None):
     """Does the shared connection of `host` stand? ("up", its process id), ("down", None), or ("unknown", why): only ssh saying that
     nothing answers on its socket is down."""
     try:
-        r = run(["ssh", "-O", "check", host], capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=PROBE_S)
+        r = (run or subprocess.run)(["ssh", "-O", "check", host], capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=PROBE_S)
     except Exception as e:
         return "unknown", type(e).__name__
     out = (r.stderr or "") + (r.stdout or "")
@@ -150,7 +150,7 @@ class LoginWatch:
     "waiting": {sid: {"t": when it was last refused, "path": in which transcript, "on": in its latest turn}},
     "tell": {sid: {"t", "n": tries}} owed the message, "told": {sid: when}}."""
 
-    def __init__(self, path, run=subprocess.run):
+    def __init__(self, path, run=None):
         self.path, self.run = path, run
         self.lock = threading.Lock()
         self.rows, self.facts, self.read, self.said, self.kept = [], {}, {}, {}, None
