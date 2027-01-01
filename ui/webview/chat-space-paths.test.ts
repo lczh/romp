@@ -18,8 +18,9 @@ test("the chat event carries kernel-verified spacePaths on user and assistant tu
   assert.match(RENDER, /kind: "user";[^\n]*spacePaths\?: string\[\]/);
   assert.match(RENDER, /kind: "assistant";[^\n]*spacePaths\?: string\[\]/);
   // both event constructions attach it, gated on non-empty (the common message adds no payload)
-  assert.ok(KERNEL.includes('sp = _space_paths(prompt, sid, a.get("uuid"))'), "user events verify their spans");
-  assert.ok(KERNEL.includes('sp = _space_paths(txt, sid, a.get("uuid"))'), "assistant events verify their spans");
+  assert.ok(KERNEL.includes('sp = _space_paths(txt, sid, a.get("uuid"))'), "spans are verified, by one helper for both");
+  assert.ok(KERNEL.includes("_prose_paths(ev, prompt, a)"), "user events verify their spans");
+  assert.ok(KERNEL.includes("_prose_paths(ev, txt, a)"), "assistant events verify their spans");
   assert.ok(KERNEL.includes('ev["spacePaths"] = sp'), "verified spans ride the event");
 });
 

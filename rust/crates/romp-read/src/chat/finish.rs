@@ -2,6 +2,7 @@
 //! the tool calls and prompts that carried it, why a stop came, where each row stands on the timeline, and a page's own end.
 //! What is only in the kernel's memory or its backend comes along as plain facts: the agents' stamps, the mail log's rows, names and
 //! colors, whether the turn is open, the fork's cut.
+use super::book::Book;
 use super::tools;
 use crate::{get, list, num, obj, put, s, text, truthy};
 use romp_events::pytime::parse_z;
@@ -32,6 +33,8 @@ pub struct Ask<'a> {
     pub page: bool,
     /// Where each turn's rows begin.
     pub starts: &'a [usize],
+    /// The mail log, where its rows do not come along with the facts.
+    pub book: Option<&'a Book>,
 }
 
 fn is(v: &Value, k: &str, w: &str) -> bool {
@@ -213,11 +216,16 @@ pub fn reads_mail(row: &Value) -> Res<bool> {
 struct Mail<'a> {
     facts: &'a Value,
     sid: &'a str,
+    book: Option<&'a Book>,
 }
 
 impl Mail<'_> {
     fn of(&self, table: &str, key: &str) -> &Value {
         get(get(self.facts, table), key)
+    }
+
+    fn letter(&self, id: &str) -> &Value {
+        self.book.map_or_else(|| self.of("index", id), |b| b.letter(id).unwrap_or(&Value::Null))
     }
 
     /// kernel._postal_out_card, of a send_message call.
@@ -249,7 +257,7 @@ impl Mail<'_> {
     fn out(&self, row: &Value, to: &str, body: &str, kind: &Value, status: Value) -> Res<Value> {
         let mut card = obj(vec![("kind", s("postal-service")), ("direction", s("out")), ("peer", s(to)), ("color", self.of("byName", to).clone()), ("body", s(body)),
                                 ("intent", s(&intent(kind, body)?)), ("status", status), ("ts", get(row, "ts").clone()), ("uuid", get(row, "uuid").clone())]);
-        let all = list(self.of("bodies", body));
+        let all = self.book.map_or_else(|| list(self.of("bodies", body)).iter().collect(), |b| b.of_words(body));
         if all.is_empty() {
             return Ok(card);
         }
@@ -346,7 +354,7 @@ impl Mail<'_> {
                 continue;
             }
             let mut recs: Vec<&Value> = Vec::new();
-            for rec in ids.iter().map(|m| self.of("index", m)).filter(|r| **r != Value::Null) {
+            for rec in ids.iter().map(|m| self.letter(m)).filter(|r| **r != Value::Null) {
                 let to = or_blank(get(rec, "toId"), "a message's recipient")?;
                 if to.is_empty() || self.sid.is_empty() || to == self.sid {
                     recs.push(rec);
@@ -404,7 +412,7 @@ pub fn finish(a: &Ask, mut rows: Vec<Value>) -> Res<Vec<Value>> {
             by_uuid.entry(u.to_string()).or_insert_with(|| turn_of(i));
         }
     }
-    let mut rows: Vec<Value> = Mail { facts: get(a.facts, "mail"), sid: a.sid }.hydrate(rows)?.into_iter().map(|(mut r, at)| {
+    let mut rows: Vec<Value> = Mail { facts: get(a.facts, "mail"), sid: a.sid, book: a.book }.hydrate(rows)?.into_iter().map(|(mut r, at)| {
         let turn = at.map(turn_of).or_else(|| text(get(&r, "uuid")).and_then(|u| by_uuid.get(u).copied()));
         put(&mut r, "_turn", turn.map_or(Value::Null, |t| Value::Int(t as i64)));
         r

@@ -30,6 +30,8 @@ ANSWER_S = 60.0
 SINCE_S = 5.0
 SERVE_S = 0.25
 DRAW_S = 0.5                # a whole page's: past it Python makes it
+CHAT_EVERY = 10             # of the pages of older chat turns made there, one in so many is made here too; and while none is, one a minute
+CHAT_S = 60.0
 FETCH_S = 120.0             # between two times a session is read for the timeline alone, or tried again once refused
 FETCH_AGAIN_S = 4 * 3600.0  # held for longer than that since: it begins anew
 READ_S = 10.0               # and no page is asked for so long while it is
@@ -164,6 +166,8 @@ class Shadow:
         self.warm = set()                                   # the sessions this process has made right once
         self.more = set()                                   # the sessions of which it was written down that the other side read more
         self.distrust = False                               # a difference was found: no more is served
+        self.chats, self.chatted, self.chat_rest = False, [0, -1e9], [-9.0, 0]      # it makes the pages of older chat turns too; those made
+        #                                                     since one was compared, and when that was; until when none is asked for, lates in a row
         self.draws, self.drew_s = False, 0.0                # it draws the timeline's page too; the seconds waited for those
         self.fetching, self.fetched = 0.0, {}               # until when at most it reads a session for the next page; when each was asked for, how often
         self.unkept = None                                  # the ended lane the last page was not drawn for, and its key
@@ -213,7 +217,7 @@ class Shadow:
             except (OSError, ValueError):
                 word = ""
             mode, *more = word.split() or [""]
-            want = mode in ("on", "serve") and more in ([], ["timeline"])
+            want = mode in ("on", "serve") and len(more) == len(set(more)) and set(more) <= {"timeline", "chat"}
             if want and not self.binary().exists():
                 self.why = "no romp-read: scripts/build-rust-ext.sh builds it"
                 want = False
@@ -225,7 +229,8 @@ class Shadow:
             if self.on and (not want or mode != self.mode):
                 self.uninstall()                            # another word is another process: one that serves runs at the usual priority
             self.mode = mode if want else ""
-            self.draws = want and mode == "serve" and bool(more)     # "serve timeline": the timeline's page too
+            self.draws = want and mode == "serve" and "timeline" in more    # "serve timeline": the timeline's page too
+            self.chats, self.chatted, self.chat_rest = want and mode == "serve" and "chat" in more, [0, -1e9], [-9.0, 0]
             if want and not self.on:
                 self.install()
         self.trees.look(self.on)
@@ -790,6 +795,73 @@ class Shadow:
             self.draws, self.why = False, "a difference was found in the timeline: Python draws it until the setting is written again"
             self.log("", {"drawn": "diff"}, where)
 
+    def chat_page_due(self, sid, warm):
+        """What the other side is to do for a page of older chat turns: with the setting `serve chat`, "draw" it. "check": Python makes it, and
+        then the other side too, to hold the two together; only of a page nobody waits for (`warm`)."""
+        now = time.monotonic()
+        if not self.enabled() or self.mode != "serve" or self.distrust or now < self.chat_rest[0] or sid not in self.holds:
+            return ""
+        if warm and (self.chatted[1] < 0 or (self.chatted[0] >= CHAT_EVERY if self.chats else now - self.chatted[1] >= CHAT_S)):
+            self.chatted = [0, now]                         # whatever comes of it
+            return "check"
+        return "draw" if self.chats else ""
+
+    def unpaged(self, why, late=False):
+        """Counts why Python makes this page after all. After a late one none is asked for for five seconds, then ten, up to ten minutes."""
+        self.n["chat unpaged"] += 1
+        self.reasons["chat unpaged: " + why] += 1
+        if late:
+            self.chat_rest = [time.monotonic() + min(600.0, 5.0 * 2 ** min(self.chat_rest[1], 7)), self.chat_rest[1] + 1]
+
+    def chat_page(self, sid, path, ps, span, start, notes, narration, facts):
+        """The finished rows of a page of older turns (build_session's `page`), made there, or None. `facts`: what of them only the kernel knows.
+        What it finds on the disk or in a backend for a row it adds to them itself. This thread waits; the others run meanwhile."""
+        try:
+            msg = self.tree(sid, str(path or ""), ps)
+            if isinstance(msg, str):
+                return self.unpaged(msg)
+            km, (lo, hi, ext), n, box = self.km, span, next(self.ids), _Wait()
+            names = getattr(km._live_scope, "names", None)
+            names = {who: parts for who, parts in (km._names_snapshot() if names is None else names).items() if parts}
+            colors = {who: {"bg": parts[2], "fg": "#ffffff"} for who, parts in names.items() if len(parts) > 2 and parts[2].startswith("#")}
+            by_name = {}
+            for who, color in colors.items():
+                by_name.setdefault(names[who][0], color)
+            mail = {"names": {who: parts[0] or None for who, parts in names.items()}, "colors": colors, "byName": by_name}
+            uuids = {u for t in ps["turns"][lo:ext] for u in km._turn_uuids(t)} if narration else ()
+            msg.update(id=n, want=None, ask=True,
+                       rows={"lo": lo, "hi": hi, "ext": ext, "cursors": list(start[0]), "last_t": start[1], "last_model": start[2],
+                             "notes": dict(zip(("orphans", "recoveries", "gaveups", "gestures", "efforts"), notes)), "afterInterrupt": False, "openSkill": False,
+                             "narration": {u: sorted(narration[u]) for u in uuids if u in narration}, "texts": facts.pop("texts"),
+                             "finish": dict(facts, page=True, agents=[], book=True, mail=mail)})
+            self.q.put_nowait((n, sid, None, json.dumps(msg, default=_plain), box))
+            if not box.done.wait(DRAW_S):
+                return self.unpaged("late", late=True)
+            a = box.answer or {}
+            if a.get("tree") == "diff":
+                self.apart(sid, a)
+                return self.unpaged("the tree differs")
+            if a.get("entry") != "given":
+                return self.unpaged(generic(str(a.get("why") or a.get("entry") or "no answer")), late=not a)
+            self.chat_rest[1] = 0
+            self.made_ms["chat"] += (a.get("ms") or [0, 0])[1]
+            return json.loads(a["part"])
+        except queue.Full:
+            return self.unpaged("no room for the question", late=True)
+        except Exception as e:                              # noqa: BLE001 - counted: Python makes the page
+            return self.unpaged("unsent: %s" % type(e).__name__)
+
+    def chat_paged(self, verdict, sid="", where=""):
+        """A page both made, or ("made") one that is shown as the other side made it. `diff`: Python makes them from here on, until the setting
+        is written again."""
+        self.n["chat page " + verdict] += 1
+        if verdict == "made":
+            self.chatted[0] += 1
+        if verdict == "diff":
+            self.chats, self.why = False, "a difference was found in a page of older chat turns: Python makes them until the setting is written again"
+            self.chat_rest = [float("inf"), 0]
+            self.log(sid, {"chat": "diff"}, where)
+
     def timeline_begin(self):
         """Whether it is time to have the timeline's whole frame made by the other side too: build_timeline then notes what it reads."""
         if not self.enabled() or self.busy or not self.q.empty():
@@ -1112,7 +1184,7 @@ class Shadow:
     def report(self):
         n, all_s, worst = self.waited
         return {"on": self.on, "mode": self.mode, "serveMs": [round(all_s / n * 1e3, 1), round(worst * 1e3, 1)] if n else None, "why": self.why, "queued": self.q.qsize(), "parseMs": round(self.ms[0], 1), "deriveMs": round(self.ms[1], 1),
-                "laneMs": round(self.made_ms["lane"], 1), "rowsMs": round(self.made_ms["rows"], 1), "unitsMs": round(self.made_ms["units"], 1), "boardMs": round(self.made_ms["board"], 1), "timelineMs": round(self.made_ms["timeline"], 1), "rowMs": round(self.made_ms["row"], 1), "pageMs": round(self.made_ms["page"], 1), "drawMs": round(self.drew_s * 1e3, 1), "tree": self.trees.report(), "heldBytes": self.held, "holds": len(self.holds), "dropped": self.dropped, "keepMb": self.keep_mb(), "counts": dict(self.n), "reasons": dict(self.reasons.most_common(12))}
+                "laneMs": round(self.made_ms["lane"], 1), "rowsMs": round(self.made_ms["rows"], 1), "chatMs": round(self.made_ms["chat"], 1), "unitsMs": round(self.made_ms["units"], 1), "boardMs": round(self.made_ms["board"], 1), "timelineMs": round(self.made_ms["timeline"], 1), "rowMs": round(self.made_ms["row"], 1), "pageMs": round(self.made_ms["page"], 1), "drawMs": round(self.drew_s * 1e3, 1), "tree": self.trees.report(), "heldBytes": self.held, "holds": len(self.holds), "dropped": self.dropped, "keepMb": self.keep_mb(), "counts": dict(self.n), "reasons": dict(self.reasons.most_common(12))}
 
 
 def differ(a, b, at):

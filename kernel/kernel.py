@@ -51125,7 +51125,7 @@ def _narr_sealed(prev, newpart):
 
 
 def build_session(sid, now, live_map=None, path_override=None, tail_cap_t=None, sidechain=False, meta_path=None, floor=None, page=None,
-                  thread_cut=None, tail_first=None):
+                  thread_cut=None, tail_first=None, drawn=""):
     """A {type:"session"} message the render.js bundle consumes: the event tree reshaped to
     ChatEvent[], plus the TOC ledger (archiver headline + turn captions) and a status chip.
 
@@ -51149,7 +51149,8 @@ def build_session(sid, now, live_map=None, path_override=None, tail_cap_t=None, 
     live overlays) and returns {type: "chatPage", id, events, lo, hi, n}: the older history a proto-2 client
     asks for by uuid; a few turns past hi are stepped too, so a tool result or Skill payload that landed there
     fills the page's own card, and their own events are dropped. Equal, page by page, to the whole build's
-    slice (tests/test_chat_pages.py).
+    slice (tests/test_chat_pages.py). `drawn`: the page's rows come from the Rust side where it can make them, "draw", else from here;
+    "only" from there, or None.
 
     thread_cut = (cut uuid, createdT floor) builds a comment THREAD's popover (_thread_events) over the thread's own
     records alone (_thread_parse, 2026-10-01): its transcript opens with the parent history the fork copied in, which the
@@ -51261,6 +51262,28 @@ def build_session(sid, now, live_map=None, path_override=None, tail_cap_t=None, 
         pp = _path_pins(sid, a.get("uuid"))
         if pp:
             ev["pathPins"] = pp     # mention-time snapshots: this message's embeds keep these bytes
+
+    def _landed(ev, t, blocks):
+        """The identity of the queued copy this record lands (T252c): the fed ledger pairs it FIFO per text, at or after the feed, so the
+        chat retires and places its pending bubble by id, never by text. None on a backend without the ledger pairing (Codex) or for a
+        record from before this kernel's life; the chat falls back to text then. Per text BLOCK: a record the CLI wrote from several
+        queued sends is one landing per block."""
+        try:
+            _qs = be.qids_for_landing(sid, ev["uuid"], blocks, t)
+        except Exception:
+            _qs = []
+        if len(blocks) > 1 and any(_qs):
+            ev["qids"] = list(_qs)
+        elif len(blocks) == 1 and _qs and _qs[0]:
+            ev["qid"] = _qs[0]
+
+    def _task_cards(ev):
+        """Joins each task-notification of a row's reminders to its command + output tail."""
+        to = _piece("taskOutputs", lambda: _task_outputs_for(ev["reminders"], sess["path"], _to_memo))
+        if isinstance(to, _Pending):     # a tail-first build: the launch may lie before the window
+            ev["pending"] = [to["pending"]]
+        elif to:
+            ev["taskOutputs"] = to
     uuid2seg, seg_anchors = {}, {}            # atom uuid → seg id; seg id → (promptId, workId) for the dot/bar split
     seg_trig, seg_work = {}, {}               # goal-node DEEP-LINK anchors: prompt = the segment's trigger
     _bs_store, _bs_fault = jd.load_goals_shared_or_fault(sid)   # seam-aware seg ids (mirror the judge's split):
@@ -51621,6 +51644,40 @@ def build_session(sid, now, live_map=None, path_override=None, tail_cap_t=None, 
                             "why": _fold_why or ""}
     # per-turn seg maps for the turns this build reshapes (the prefix's came with the entry)
     _seg_by_turn = {}                         # turn index → its (uuid2seg, seg_anchors, seg_trig, seg_work) items
+    def _dress(rows):
+        """Adds to a page's rows from the Rust side what the disk, the captions or the backend say of them, by the loop's own helpers, in its order."""
+        calls = {}
+        for ev in rows:
+            if ev["kind"] == "tool":
+                calls[ev.get("toolUseId")] = ev
+            elif ev["kind"] == "postal-service" and ev.get("mid"):
+                cap = _msum().get(ev["mid"])
+                if cap or ev["direction"] == "in":
+                    ev["summary"] = cap
+            elif ev["kind"] in ("user", "assistant") and not ev.get("orphaned"):
+                sent = ev.pop("_texts", None)
+                if not str(ev["uuid"]).startswith("ev:"):            # one with no record of its own: _uniq_event_uuids named it
+                    _prose_paths(ev, ev["md"], ev)
+                if sent:
+                    _landed(ev, *sent)
+                if ev.get("reminders"):
+                    _task_cards(ev)
+        _stamp_agents(calls, sess["path"], tm0, _sdk_spawned_at(sid), meta_path=meta_path)
+    if drawn and page is not None:
+        _rows = _rust_shadow().chat_page(
+            sid, sess["path"], session, (_fk, _hi, _hi_ext), ((_ri, _gi, _ei, _oi, _cgi), last_t, last_model), (orphans, recoveries, gaveups, gestures, efforts), _narr,
+            {"cuts": list(_tail_cuts), "seams": (_bs_store or {}).get("seams"), "streamed": sorted(session.get("_streamed") or ()), "branch": _branch_marker(sid, []),
+             "open": _turn_open(sid, [_t for _t in _turns if not _t.get("echoTurn")], tm0, str(sess.get("anchor") or "")), "texts": hasattr(be, "qids_for_landing")})
+        try:
+            if _rows is not None:
+                _dress(_rows)
+                if drawn == "draw":
+                    _rust_shadow().chat_paged("made")
+                return {"type": "chatPage", "id": sid, "events": _rows, "lo": _lo, "hi": _hi, "n": len(_turns)}
+        except Exception as e:
+            _rust_shadow().unpaged("dressing: %s" % type(e).__name__)
+        if drawn == "only":
+            return None
     # A PAGE renders from copies of its turns' atoms, whose bodies go with them: its events are what the page cache keeps, and a
     # body filled into the tree's own atom, or put in the hydrate memo, stayed for hours for a page read once (2026-12-26: the warm
     # of the cards' pages had filled the memo to its 256 MB cap overnight, and no reader had asked for one of them).
@@ -51800,22 +51857,9 @@ def build_session(sid, now, live_map=None, path_override=None, tail_cap_t=None, 
                                 ev["source"] = src
                             if preamble:
                                 ev["preamble"] = preamble
-                            # the identity of the queued copy this record lands (T252c): the fed ledger pairs
-                            # it FIFO per text, at or after the feed — so the chat retires and places its
-                            # pending bubble by id, never by text. None on a backend without the ledger pairing
-                            # (Codex) or for a record from before this kernel's life; the chat falls back to text then.
+                            # the kernel's own echo atom is skipped: its uuid IS the copy's id
                             if hasattr(be, "qids_for_landing") and not a.get("_echo_text") and not str(a.get("uuid") or "").startswith("echo:"):
-                                # per text BLOCK: a record the CLI wrote from several queued sends is one landing per
-                                # block; the kernel's own echo atom is skipped — its uuid IS the copy's id
-                                _tblocks = [b.get("text", "") for b in (blocks or []) if b.get("type") == "text" and (b.get("text") or "").strip()] or [text]
-                                try:
-                                    _qs = be.qids_for_landing(sid, a.get("uuid"), _tblocks, a.get("t"))
-                                except Exception:
-                                    _qs = []
-                                if len(_tblocks) > 1 and any(_qs):
-                                    ev["qids"] = list(_qs)
-                                elif len(_tblocks) == 1 and _qs and _qs[0]:
-                                    ev["qid"] = _qs[0]
+                                _landed(ev, a.get("t"), [b.get("text", "") for b in (blocks or []) if b.get("type") == "text" and (b.get("text") or "").strip()] or [text])
                             if a.get("absorbed"):
                                 # A mid-turn splice (event_model._absorbed): the CLI queued this send
                                 # behind the running turn and took it at a later tool boundary. The
@@ -51840,26 +51884,9 @@ def build_session(sid, now, live_map=None, path_override=None, tail_cap_t=None, 
                             btexts = [t for t in btexts if t]
                             if len(btexts) >= 2:
                                 ev["blocks"] = btexts
-                            sp = _space_paths(prompt, sid, a.get("uuid"))
-                            if sp:
-                                ev["spacePaths"] = sp   # backticked filenames WITH spaces, filesystem-verified → whole-span links
-                            pl = _path_links(prompt, sid, a.get("uuid"), _pl_memo)
-                            if pl is not None:
-                                ev["pathLinks"] = pl    # path-shaped tokens, filesystem-verified/fixed → the client's link gate
-                                pv, pw = _path_preview_verdicts(pl, sid, _pv_memo)
-                                if pl:
-                                    ev["pathPreview"] = pv   # the links a hover may preview, by kind; the markdown ones warmed (T351). The key rides EVERY event with links (empty when none previews): its presence is the verdict, and the fold refolds an event built without one (T364)
-                                if pw:
-                                    ev["pathPreviewWhy"] = pw   # …and for each link it may not, the exact refusal, the text card's words (T364)
-                            pp = _path_pins(sid, a.get("uuid"))
-                            if pp:
-                                ev["pathPins"] = pp     # mention-time snapshots: this message's embeds keep these bytes
-                            if reminders:                # join each task-notification to its command + output tail
-                                to = _piece("taskOutputs", lambda: _task_outputs_for(reminders, sess["path"], _to_memo))
-                                if isinstance(to, _Pending):     # a tail-first build: the launch may lie before the window
-                                    ev["pending"] = [to["pending"]]
-                                elif to:
-                                    ev["taskOutputs"] = to
+                            _prose_paths(ev, prompt, a)
+                            if reminders:
+                                _task_cards(ev)
                             # The CLI's own stop record ("[Request interrupted by user]" / "… for tool use]")
                             # is an EVENT, not something the user typed — flag it so the chat renders a slim
                             # interrupt marker on the rail instead of a person-blue bubble (the user 2026-07-02).
@@ -68939,6 +68966,38 @@ def _page_sig(sess, sid, now, floor=None, turns=None, shared=None):
     return hashlib.sha1(json.dumps(raw, sort_keys=True, default=str).encode("utf-8")).hexdigest()
 
 
+def _page_both_ways(sid, now, live_map, span, page):
+    """Holds a page this kernel made against the same page as the Rust side and the kernel's own additions make it, every field. Where they
+    differ the page is made here once more: if that one is another too, something moved meanwhile."""
+    said = lambda p: json.dumps(p["events"], sort_keys=True, default=str)      # noqa: E731
+    kept = _page_dep_scope.rec                             # the notes of the page that is shown
+    try:
+        _page_dep_scope.rec = {"agents": [], "outs": []}
+        other = build_session(sid, now, live_map, page=span, drawn="only")
+        if other is None or page is None:
+            return
+        verdict, where = "same", ""
+        if said(other) != said(page):
+            again = build_session(sid, now, live_map, page=span)
+            verdict, where = ("raced", "") if said(again) != said(page) else ("diff", _page_first_difference(page["events"], other["events"]))
+        _rust_shadow().chat_paged(verdict, sid, where)
+    except Exception:
+        _rust_shadow().chat_paged("unheld")                # counted: the page that is shown is made already
+    finally:
+        _page_dep_scope.rec = kept
+
+
+def _page_first_difference(mine, theirs):
+    """Where two pages part, by place and field names alone."""
+    if len(mine) != len(theirs):
+        return "chat page: %d rows here, %d there" % (len(mine), len(theirs))
+    for i, (a, b) in enumerate(zip(mine, theirs)):
+        for k in sorted({*a, *b}):
+            if json.dumps(a.get(k, "-"), sort_keys=True, default=str) != json.dumps(b.get(k, "-"), sort_keys=True, default=str):
+                return "chat page: row %d of %d, %s: %s%s" % (i, len(mine), a.get("kind"), k, " here alone" if k not in b else " there alone" if k not in a else "")
+    return "chat page: no field"
+
+
 def _chat_history_page(sid, lo, hi, now, sess=None, live_map=None, sig=None, stats=None, warm=False):
     """The rendered events of turns [lo, hi) of `sid` (build_session's page mode), through a bounded LRU keyed on the
     session's page signature (_page_sig: what a pre-floor page reads, none of the live tail; `sig` when the caller
@@ -68982,8 +69041,11 @@ def _chat_history_page(sid, lo, hi, now, sess=None, live_map=None, sig=None, sta
     _page_dep_scope.rec = {"agents": [], "outs": []}   # the readers' notes of this render (_page_dep_note)
     _nrev = nar.narration_rev(jd.STATE, sid)               # the progress-note revision the render reads at or after
     try:
-        page = build_session(sid, now, live_map, page=(lo, hi))
+        due = _rust_shadow().chat_page_due(sid, warm)
+        page = build_session(sid, now, live_map, page=(lo, hi), drawn="draw" if due == "draw" else "")
         notes = _page_dep_scope.rec
+        if due == "check":
+            _page_both_ways(sid, now, live_map, (lo, hi), page)
     finally:
         _chat_dep_scope.deps = None
         _page_dep_scope.rec = None
@@ -69628,6 +69690,11 @@ def _uuid_positions(evs, sid=None):
     return pos
 
 
+
+
+def _turn_uuids(turn):
+    """The records of a turn, without keeping an atom built for the look."""
+    return turn["uuids"] if turn.get("pre") and turn.get("uuids") else [a.get("uuid") for a in em.passing(turn["atoms"])]
 
 
 def _turn_index_of_events(evs, turns):

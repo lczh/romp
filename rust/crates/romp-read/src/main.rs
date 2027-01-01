@@ -115,6 +115,8 @@ struct LaneKept {
 struct Mail {
     store: Option<Store>,
     index: Postal,
+    /// Once a page was asked for.
+    book: Option<chat::book::Book>,
     waits: Result<Waits, String>,
     read: (u64, usize),
     version: u64,
@@ -195,7 +197,7 @@ fn rows(store: &mut Store, path: &str) -> Result<Vec<Value>, String> {
 
 impl Default for Mail {
     fn default() -> Mail {
-        Mail { store: None, index: Postal::default(), waits: Ok(Waits::default()), read: (0, 0), version: 0 }
+        Mail { store: None, book: None, index: Postal::default(), waits: Ok(Waits::default()), read: (0, 0), version: 0 }
     }
 }
 
@@ -212,17 +214,33 @@ impl Mail {
         if grew && let Some(e) = store.get(Path::new(path)) {
             let new: Vec<Value> = (self.read.1..now.1).map(|i| e.line(i).decode().map_err(|e| e.reason().to_string())).collect::<Result<_, _>>()?;
             postal_more(&mut self.index, &new).map_err(|e| e.0.to_string())?;
+            if self.book.as_mut().is_some_and(|b| b.more(&new).is_err()) {
+                self.book = None; // made again, and refused again, by the page that needs it
+            }
             if !matches!(self.waits.as_mut().map(|w| w.more(&new)), Ok(Ok(true))) {
                 self.waits = Waits::of(&all(store)?);
             }
         } else {
             let rows = all(store)?;
             self.index = postal_index(&rows).map_err(|e| e.0.to_string())?;
+            self.book = None;
             self.waits = Waits::of(&rows);
         }
         self.read = now;
         self.version += 1;
         Ok(())
+    }
+
+    /// The log as the chat's cards read it.
+    fn letters(&mut self, path: &str) -> Result<&chat::book::Book, String> {
+        if self.book.is_none() {
+            let mut book = chat::book::Book::default();
+            if let Some(store) = &mut self.store {
+                book.more(&rows(store, path)?)?;
+            }
+            self.book = Some(book);
+        }
+        Ok(self.book.as_ref().expect("just made"))
     }
 }
 
@@ -699,11 +717,20 @@ fn answer(msg: &Value, sessions: &mut HashMap<String, Session>, mail: &mut Mail,
         };
     }
     if *get(msg, "rows") != Value::Null {
+        // a page to be shown: the mail's rows are this process's own, and the finished rows alone go back
+        let shown = *get(get(get(msg, "rows"), "finish"), "book") == Value::Bool(true);
+        if shown && let Err(e) = mail.letters(text(get(msg, "postal")).unwrap_or("")) {
+            return refuse(a, format!("the mail: {e}"));
+        }
+        let book = mail.book.as_ref().filter(|_| shown);
         let whole = |atoms: &[&romp_events::tree::Atom]| own.live.whole(&own.store, &ask, &mail.index, atoms).map_err(|e| e.0.to_string());
         let mut made = chat_rows(get(msg, "rows"), seen, &whole);
         if *get(get(msg, "rows"), "finish") != Value::Null {
             made = made.and_then(|mut m| {
-                let done = finished(get(msg, "rows"), &sid, &m, &mut own.typed, &tree, seen)?;
+                let done = finished(get(msg, "rows"), &sid, &m, book, &mut own.typed, &tree, seen)?;
+                if shown {
+                    return Ok(done);
+                }
                 put(&mut m, "done", done);
                 Ok(m)
             });
@@ -712,6 +739,9 @@ fn answer(msg: &Value, sessions: &mut HashMap<String, Session>, mail: &mut Mail,
         return match made {
             Ok(v) => {
                 (a.part, a.entry) = (Some(dumps(&v)), "given");
+                if shown {
+                    a.head = Value::Bool(true); // on a line of its own, for the one who asked to read
+                }
                 a
             }
             Err(e) => refuse(a, e),
@@ -948,11 +978,12 @@ fn chat_rows(ask: &Value, seen: &Tree, whole: &dyn Fn(&[&romp_events::tree::Atom
         narration: get(ask, "narration"),
         landed: &|u| seen.landed.iter().any(|x| **x == *u),
         after: *get(get(ask, "finish"), "page") == Value::Bool(false),
+        texts: *get(ask, "texts") == Value::Bool(true),
     })
 }
 
 /// The rows as the chat shows them, for `"finish"` beside what the rows were asked with; `made` is chat_rows's.
-fn finished(ask: &Value, sid: &str, made: &Value, own: &mut typed::Typed, tree: &Rc<Tree>, seen: &Tree) -> Result<Value, String> {
+fn finished(ask: &Value, sid: &str, made: &Value, book: Option<&chat::book::Book>, own: &mut typed::Typed, tree: &Rc<Tree>, seen: &Tree) -> Result<Value, String> {
     let facts = get(ask, "finish");
     own.follow(tree)?;
     let typed = if std::ptr::eq(&**tree, seen) { own.now()? } else { own.bring(seen)? };
@@ -972,6 +1003,7 @@ fn finished(ask: &Value, sid: &str, made: &Value, own: &mut typed::Typed, tree: 
         ext: at("ext")?,
         page: *get(facts, "page") == Value::Bool(true),
         starts: &starts,
+        book,
     }, rows).map(Value::Array)
 }
 

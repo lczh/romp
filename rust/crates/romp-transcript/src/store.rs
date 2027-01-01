@@ -721,6 +721,41 @@ impl Entry {
         decode::decode(&raw[a..b]).ok()
     }
 
+    /// The records of these lines, wherever their bytes are. Lines let go that lie close together are read from the file at once, and many are
+    /// decoded side by side.
+    pub fn records_of(&self, at: &[usize]) -> Vec<Option<Value>> {
+        let gone = || at.iter().map(|i| &self.lines[*i]).filter(|l| l.off < self.gone);
+        let need: u64 = gone().map(|l| l.len as u64).sum();
+        let from = gone().map(|l| l.off).min().unwrap_or(0);
+        let span = gone().map(|l| l.off + l.len as u64).max().unwrap_or(0) - from;
+        let mut held = Vec::new();
+        if need > 0 && span <= need.saturating_mul(2) {
+            held.resize(span as usize, 0);
+            let n = read_full_at(&self.file, &mut held, from).unwrap_or(0);
+            held.truncate(n);
+        }
+        let held = &held;
+        let one = |i: &usize| {
+            let l = &self.lines[*i];
+            if held.is_empty() || l.off >= self.gone {
+                return self.record(*i);
+            }
+            let raw = held.get((l.off - from) as usize..)?.get(..l.len as usize)?;
+            if raw.last() != Some(&b'\n') {
+                return None;
+            }
+            let (a, b) = scan::py_strip(raw, None);
+            decode::decode(&raw[a..b]).ok()
+        };
+        if at.len() < 128 {
+            return at.iter().map(one).collect();
+        }
+        std::thread::scope(|s| {
+            let parts: Vec<_> = at.chunks(at.len().div_ceil(4)).map(|c| s.spawn(move || c.iter().map(one).collect::<Vec<_>>())).collect();
+            parts.into_iter().flat_map(|p| p.join().expect("decoding does not panic")).collect()
+        })
+    }
+
     /// A line whose bytes are held (`raw` panics on one let go: `text` is for those).
     pub fn line(&self, i: usize) -> Line<'_> {
         Line { e: self, ix: &self.lines[i] }

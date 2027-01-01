@@ -365,10 +365,9 @@ class BuildSessionWiring(unittest.TestCase):
     def test_both_event_kinds_carry_the_map_when_a_verdict_exists(self):
         import inspect
         src = inspect.getsource(km.build_session)
-        self.assertIn('pl = _path_links(prompt, sid, a.get("uuid"), _pl_memo)', src,
-                      "user events get the resolver's verdict")
-        self.assertIn('pl = _path_links(txt, sid, a.get("uuid"), _pl_memo)', src,
-                      "assistant events get the resolver's verdict")
+        self.assertIn('pl = _path_links(txt, sid, a.get("uuid"), _pl_memo)', src, "the resolver's verdict, by one helper for both")
+        for call in ("_prose_paths(ev, prompt, a)", "_prose_paths(ev, txt, a)"):
+            self.assertIn(call, src, "user and assistant events get the resolver's verdict")
         self.assertIn('ev["pathLinks"] = pl', src, "the map rides the event")
         self.assertIn("if pl is not None:", src,
                       "an EMPTY map still ships — its presence is what gates the client")
