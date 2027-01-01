@@ -69510,6 +69510,33 @@ def _warm_hand_over(feed, now, live_map):
         _WARM_GO.set()
 
 
+PAGE_SAMPLES, PAGE_SAMPLE_ATOMS = 300, 1500      # so many comparisons the same are enough; and no page of more records is made for one
+
+
+def _page_sample(now, live_map):
+    """One page of older turns, taken at random from a chat the Rust side holds, made by both and held together; neither is kept or shown. The
+    pages that are made anyway come in a burst after a restart and then hardly ever (24 in 1.2 hours, one of them compared, 2027-01-01): a
+    day of them proves nothing. On the warm's thread, which stands down where the pusher is late, and only while no other page was compared
+    for a minute and the setting does not show them yet."""
+    sh = _rust_shadow()
+    if sh.chats or sh.chat_right and sh.n["chat page same"] >= PAGE_SAMPLES or time.monotonic() - sh.chatted[1] < sys.modules[type(sh).__module__].CHAT_S:
+        return
+    held = [s for s in _sessions(now) if s["sid"] in sh.holds and (_RENDER_FLOOR.get(s["sid"]) or 0) > 0]
+    if not held:
+        return
+    s = random.choice(held); sid = s["sid"]
+    turns = _parse(s["path"], sid, now)["turns"]; floor = min(_RENDER_FLOOR[sid], len(turns))
+    lo = random.randrange(0, max(1, floor), PAGE_TURNS); hi = min(floor, lo + PAGE_TURNS)
+    if hi <= lo or sum(len(t.get("atoms") or ()) for t in turns[lo:hi + _PAGE_FILL_TURNS]) > PAGE_SAMPLE_ATOMS or sh.chat_page_due(sid, True) != "check":
+        return
+    _page_dep_scope.rec = {"agents": [], "outs": []}         # as around a page that is kept (_chat_history_page): its notes are nobody's
+    try:
+        _page_both_ways(sid, now, live_map, (lo, hi), build_session(sid, now, live_map, page=(lo, hi)))
+        sh.n["chat page sampled"] += 1
+    finally:
+        _page_dep_scope.rec = _chat_dep_scope.deps = None
+
+
 def _warm_pass(feed):
     """One pass on the warm's thread, over one world with every memo a cycle opens for the chat, as a connecting page's push reads it: without
     the subagents' trees sampled once, a page with forty agents' cards took 1,092 ms for 27 (the review of the thread)."""
@@ -69519,6 +69546,7 @@ def _warm_pass(feed):
     try:
         with _connect_push_scope() as live_map:
             _warm_history_pages(feed, int(time.time()), live_map)
+            _page_sample(int(time.time()), live_map)
     except Exception:
         sys.stderr.write("chat pages warm: %s\n" % traceback.format_exc().strip().splitlines()[-1])
     _PERF_STATS.stage("warmPages", time.monotonic() - t0)
