@@ -94,8 +94,9 @@ class SpacePaths(unittest.TestCase):
     def test_build_session_attaches_spacepaths_to_both_event_kinds(self):
         import inspect
         src = inspect.getsource(km.build_session)
-        self.assertIn('sp = _space_paths(prompt, sid, a.get("uuid"))', src, "user events verify their spans")
-        self.assertIn('sp = _space_paths(txt, sid, a.get("uuid"))', src, "assistant events verify their spans")
+        self.assertIn('sp = _space_paths(txt, sid, a.get("uuid"))', src, "spans are verified, by one helper for both")
+        for call in ("_prose_paths(ev, prompt, a)", "_prose_paths(ev, txt, a)"):
+            self.assertIn(call, src, "user and assistant events verify their spans")
         self.assertIn('ev["spacePaths"] = sp', src, "verified spans ride the event")
 
 

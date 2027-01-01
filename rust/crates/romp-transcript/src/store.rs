@@ -721,6 +721,47 @@ impl Entry {
         decode::decode(&raw[a..b]).ok()
     }
 
+    /// The records of these lines, wherever their bytes are. Lines let go that follow each other are read from the file some at a time, and many
+    /// are decoded side by side.
+    pub fn records_of(&self, at: &[usize]) -> Vec<Option<Value>> {
+        // one short buffer a thread, and no more: macOS keeps large blocks that are given back, and the process would stand at several times its use
+        const AHEAD: u64 = 256 << 10;
+        let some = |at: &[usize]| {
+            let (mut held, mut from) = (Vec::new(), 0);
+            at.iter().enumerate().map(|(n, i)| {
+                let l = &self.lines[*i];
+                if l.off >= self.gone {
+                    return self.record(*i);
+                }
+                let (len, within) = (l.len as u64, |held: &Vec<u8>, from: u64| l.off >= from && l.off + l.len as u64 <= from + held.len() as u64);
+                if !within(&held, from) {
+                    let near = at.get(n + 1).map(|i| self.lines[*i].off).is_some_and(|o| o >= l.off && o < l.off + AHEAD);
+                    held.resize(if near { len.max(AHEAD) } else { len } as usize, 0);
+                    let n = read_full_at(&self.file, &mut held, l.off).ok()?;
+                    held.truncate(n);
+                    from = l.off;
+                    if !within(&held, from) {
+                        return None;
+                    }
+                }
+                let raw = &held[(l.off - from) as usize..][..l.len as usize];
+                if raw.last() != Some(&b'\n') {
+                    return None;
+                }
+                let (a, b) = scan::py_strip(raw, None);
+                decode::decode(&raw[a..b]).ok()
+            }).collect::<Vec<_>>()
+        };
+        if at.len() < 128 {
+            return some(at);
+        }
+        let some = &some;
+        std::thread::scope(|s| {
+            let parts: Vec<_> = at.chunks(at.len().div_ceil(4)).map(|c| s.spawn(move || some(c))).collect();
+            parts.into_iter().flat_map(|p| p.join().expect("decoding does not panic")).collect()
+        })
+    }
+
     /// A line whose bytes are held (`raw` panics on one let go: `text` is for those).
     pub fn line(&self, i: usize) -> Line<'_> {
         Line { e: self, ix: &self.lines[i] }
@@ -810,6 +851,36 @@ impl Entry {
 
 #[cfg(test)]
 mod tests {
+    /// Lines let go and held, few and many, near and far apart, in any order and twice: each is the record `record` gives; and none where the
+    /// file lost its end or has other bytes there.
+    #[test]
+    fn records_read_at_once_are_those_read_one_by_one() {
+        use super::*;
+        let p = std::env::temp_dir().join(format!("romp-store-at-once-{}.jsonl", std::process::id()));
+        let text: String = (0..3000).map(|i| format!("{{\"n\": {i}, \"t\": \"{}\"}}\n", "x".repeat(i * 7919 % 400))).collect();
+        fs::write(&p, &text).unwrap();
+        let mut store = Store::new();
+        store.read(&p);
+        store.release(&p, 64 << 10);
+        let e = store.get(&p).unwrap();
+        assert!(e.gone > 300_000 && e.offset - e.gone > 60_000, "some are let go, some are held");
+        let held = e.lines.partition_point(|l| l.off < e.gone);
+        let n = |v: &Option<Value>| match v {
+            Some(Value::Object(o)) => match o[0].1 { Value::Int(i) => i as usize, _ => usize::MAX },
+            _ => usize::MAX,
+        };
+        for at in [vec![], vec![5], vec![0, 2999], (100..900).collect(), (held - 300..(held + 300).min(3000)).collect(), (0..3000).rev().collect(), (0..3000).step_by(40).collect(), vec![7; 200]] as [Vec<usize>; 8] {
+            let got = e.records_of(&at);
+            assert_eq!(got.iter().map(n).collect::<Vec<_>>(), at);
+            assert!(at.iter().zip(&got).all(|(i, v)| *v == e.record(*i)));
+        }
+        let size = e.lines[200].off;
+        fs::OpenOptions::new().write(true).open(&p).unwrap().set_len(size + 3).unwrap();
+        let got = e.records_of(&(0..400).collect::<Vec<_>>());
+        assert!(got[..200].iter().all(Option::is_some) && got[200..].iter().all(Option::is_none), "the file's end is gone");
+        fs::remove_file(&p).unwrap();
+    }
+
     #[test]
     fn index_entries_stay_compact() {
         assert_eq!(std::mem::size_of::<super::LineIndex>(), 64);

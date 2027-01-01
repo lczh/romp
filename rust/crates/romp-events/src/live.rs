@@ -379,17 +379,26 @@ impl Live {
         let mut e = Emit::new(g, &ask, &self.facts, None);
         e.prepass(&kept_order(g).0);
         let mut out = Vec::with_capacity(atoms.len());
-        for a in atoms {
-            let Some(u) = a.from else {
-                out.push(asis(a));
-                continue;
-            };
-            let (f, line) = self.source[u as usize];
-            let read = store.get(Path::new(&self.files[f as usize].0)).ok_or(Refused("a file left the store"))?.record(line as usize);
-            let Some(Value::Object(mut r)) = read else { return Err(Refused("a record no longer decodes")) };
-            let Some(Value::Object(mut made)) = e.emit(u, &mut r)?.0 else { return Err(Refused("a record makes another atom now")) };
-            made.retain(|(k, _)| k != "_seq");
-            out.push(Value::Object(made));
+        for some in atoms.chunks(4096) {
+            let mut lines: Vec<Vec<usize>> = vec![vec![]; self.files.len()];
+            for u in some.iter().filter_map(|a| a.from) {
+                let (f, line) = self.source[u as usize];
+                lines[f as usize].push(line as usize);
+            }
+            let mut read = Vec::with_capacity(lines.len());
+            for (f, at) in lines.iter().enumerate() {
+                read.push(if at.is_empty() { vec![] } else { store.get(Path::new(&self.files[f].0)).ok_or(Refused("a file left the store"))?.records_of(at) }.into_iter());
+            }
+            for a in some {
+                let Some(u) = a.from else {
+                    out.push(asis(a));
+                    continue;
+                };
+                let Some(Value::Object(mut r)) = read[self.source[u as usize].0 as usize].next().flatten() else { return Err(Refused("a record no longer decodes")) };
+                let Some(Value::Object(mut made)) = e.emit(u, &mut r)?.0 else { return Err(Refused("a record makes another atom now")) };
+                made.retain(|(k, _)| k != "_seq");
+                out.push(Value::Object(made));
+            }
         }
         Ok(out)
     }

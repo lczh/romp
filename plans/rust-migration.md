@@ -14,6 +14,7 @@ The month-long port was not started. The staged path at the end of this doc was,
 | The feed's whole frame | `build_feed` around the parts: fold, ages, bells, joins | compared on the live kernel | S4.7 |
 | The timeline's whole frame | `build_timeline` around the lanes: arrows, their ends, the judges' band | compared on the live kernel | M2.15 |
 | The timeline's page | `build_timeline` from what only the kernel knows | drawn with `serve timeline`, else compared | M2.19 to M2.21 |
+| A page of older chat turns | `build_session` with `page`, but for what the disk or a backend says of a row | made with `serve chat`, else compared | M2.23 |
 | The timeline's session rows | the loop of `build_timeline`: `_session_chip`, `_session_awaiting` whole, `_state_intervals` | compared | M2.18 |
 | What crosses to a browser | `_send_slot`, `_delta_parts`: the page whole, or what changed | written, nothing calls it | M2.17 |
 | Timeline lanes, chat rows, judge units | parts of `build_timeline`, `build_session`, `judge.py` | compared on the live kernel | M2.7 to M2.13 |

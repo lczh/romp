@@ -3743,7 +3743,21 @@ The snapshot's fields, all plain numbers (`ms` is milliseconds of wall time):
   hour. Every hundred seconds both make the page: `drawn same`, `drawn raced`
   where something moved between the two, or `drawn diff`, which ends the
   drawing (`why`) until the file is written again, as eight `raced` in a row
-  do. The process holds conversations up to `keepMb` (a thirty-second of the
+  do. With `serve chat` (or `serve timeline chat`) the pages of a chat's older
+  turns come from it as well, the ones a click far up a chat or a scroll asks
+  for: the process makes the rows, and the kernel adds what the disk or its
+  backend says of them, file links, previews and a notification's output among
+  it (`chat page made`; `chatMs` is the time spent on them there). None is
+  shown before one was made by both and came out the same, in every field; of
+  those made ahead of a click one in ten is compared after that: `chat page
+  same`, `raced` where something moved between the two, or `diff`, which ends
+  it (`why`) until the file is written again and lets go of every page kept,
+  as eight `raced` in a row do. Without the word one such page a minute is
+  compared and none is sent. `chat unpaged` counts the pages the kernel made
+  after all, by reason: at once where the process is at something long, after
+  half a second at most where it is late. After a late answer none is asked for
+  for five seconds, then ten, up to ten minutes, and of a chat the process
+  refuses for two minutes, then four, up to an hour. The process holds conversations up to `keepMb` (a thirty-second of the
   memory the kernel may use, 400 MB at least, or what `ROMP_READ_KEEP_MB` says),
   as it counts them in `heldBytes`, a quarter or so under what they really take:
   `holds` is how many, and `dropped` how often one was put out for want of room,

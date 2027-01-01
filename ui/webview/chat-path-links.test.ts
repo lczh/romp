@@ -23,8 +23,9 @@ const VIEW = fs.readFileSync(path.resolve(process.cwd(), "..", "ui", "webview", 
 test("the chat event carries the kernel's pathLinks verdict on user and assistant turns", () => {
   assert.match(RENDER, /kind: "user";[^\n]*pathLinks\?: Record<string, string>/);
   assert.match(RENDER, /kind: "assistant";[^\n]*pathLinks\?: Record<string, string>/);
-  assert.ok(KERNEL.includes('pl = _path_links(prompt, sid, a.get("uuid"), _pl_memo)'), "user events resolve their tokens");
-  assert.ok(KERNEL.includes('pl = _path_links(txt, sid, a.get("uuid"), _pl_memo)'), "assistant events resolve their tokens");
+  assert.ok(KERNEL.includes('pl = _path_links(txt, sid, a.get("uuid"), _pl_memo)'), "tokens are resolved, by one helper for both");
+  assert.ok(KERNEL.includes("_prose_paths(ev, prompt, a)"), "user events resolve their tokens");
+  assert.ok(KERNEL.includes("_prose_paths(ev, txt, a)"), "assistant events resolve their tokens");
   assert.ok(KERNEL.includes('ev["pathLinks"] = pl'), "the map rides the event");
   // an EMPTY map still ships — its presence (not its size) is what tells the client a verdict exists
   assert.ok(KERNEL.includes("if pl is not None:"), "None (no candidate tokens) ships nothing; {} ships");

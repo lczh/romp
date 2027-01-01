@@ -2,6 +2,7 @@
 //! the tool calls and prompts that carried it, why a stop came, where each row stands on the timeline, and a page's own end.
 //! What is only in the kernel's memory or its backend comes along as plain facts: the agents' stamps, the mail log's rows, names and
 //! colors, whether the turn is open, the fork's cut.
+use super::book::Book;
 use super::tools;
 use crate::{get, list, num, obj, put, s, text, truthy};
 use romp_events::pytime::parse_z;
@@ -32,6 +33,8 @@ pub struct Ask<'a> {
     pub page: bool,
     /// Where each turn's rows begin.
     pub starts: &'a [usize],
+    /// The mail log, where its rows do not come along with the facts.
+    pub book: Option<&'a Book>,
 }
 
 fn is(v: &Value, k: &str, w: &str) -> bool {
@@ -213,11 +216,19 @@ pub fn reads_mail(row: &Value) -> Res<bool> {
 struct Mail<'a> {
     facts: &'a Value,
     sid: &'a str,
+    book: Option<&'a Book>,
 }
 
 impl Mail<'_> {
     fn of(&self, table: &str, key: &str) -> &Value {
         get(get(self.facts, table), key)
+    }
+
+    fn letter(&self, id: &str) -> Res<Value> {
+        match self.book {
+            Some(b) => Ok(b.letter(id)?.unwrap_or(Value::Null)),
+            None => Ok(self.of("index", id).clone()),
+        }
     }
 
     /// kernel._postal_out_card, of a send_message call.
@@ -249,13 +260,13 @@ impl Mail<'_> {
     fn out(&self, row: &Value, to: &str, body: &str, kind: &Value, status: Value) -> Res<Value> {
         let mut card = obj(vec![("kind", s("postal-service")), ("direction", s("out")), ("peer", s(to)), ("color", self.of("byName", to).clone()), ("body", s(body)),
                                 ("intent", s(&intent(kind, body)?)), ("status", status), ("ts", get(row, "ts").clone()), ("uuid", get(row, "uuid").clone())]);
-        let all = list(self.of("bodies", body));
+        let all = self.book.map_or_else(|| Ok(list(self.of("bodies", body)).to_vec()), |b| b.of_words(body))?;
         if all.is_empty() {
             return Ok(card);
         }
         let at = parse_z(or_blank(get(row, "ts"), "a row's time")?).map_err(|e| e.0.to_string())?.unwrap_or(0);
         let mut recs = Vec::new(); // each with how far in time it is; without a time to go by they are all as near
-        for r in all {
+        for r in &all {
             let d = if at == 0 { 0.0 } else { (num(get(r, "t")).ok_or("a message's time is no number held here")?.as_f64() - at as f64).abs() };
             if d.is_nan() {
                 return Err("a message's time that is no time".into());
@@ -345,15 +356,16 @@ impl Mail<'_> {
                 out.push((row, Some(i)));
                 continue;
             }
-            let mut recs: Vec<&Value> = Vec::new();
-            for rec in ids.iter().map(|m| self.of("index", m)).filter(|r| **r != Value::Null) {
-                let to = or_blank(get(rec, "toId"), "a message's recipient")?;
-                if to.is_empty() || self.sid.is_empty() || to == self.sid {
+            let mut recs: Vec<Value> = Vec::new();
+            for m in &ids {
+                let rec = self.letter(m)?;
+                let to = or_blank(get(&rec, "toId"), "a message's recipient")?;
+                if rec != Value::Null && (to.is_empty() || self.sid.is_empty() || to == self.sid) {
                     recs.push(rec);
                 }
             }
             if recs.len() == ids.len() {
-                for rec in recs {
+                for rec in &recs {
                     out.push((self.arrived(&row, rec)?, None));
                 }
                 continue;
@@ -396,6 +408,18 @@ pub fn finish(a: &Ask, mut rows: Vec<Value>) -> Res<Vec<Value>> {
             o.iter().for_each(|(k, v)| put(row, k, v.clone()));
         }
     }
+    if a.book.is_some() {
+        // the kernel stamps the agents of a page that is shown: of several calls under one id the last alone, be it past the page's end, be it
+        // one the mail replaces below
+        let mut last: HashMap<Option<String>, usize> = HashMap::new();
+        let id = |r: &Value| text(get(r, "toolUseId")).map(str::to_string);
+        last.extend(rows.iter().enumerate().filter(|(_, r)| is(r, "kind", "tool")).map(|(i, r)| (id(r), i)));
+        for (i, r) in rows.iter_mut().enumerate() {
+            if is(r, "kind", "tool") && matches!(text(get(r, "name")), Some("Agent" | "Task")) && last.get(&id(r)) != Some(&i) {
+                put(r, "_past", Value::Bool(true));
+            }
+        }
+    }
     // which turn each row was made in; a row the mail replaced is found by its record
     let turn_of = |i: usize| (a.lo + a.starts.partition_point(|s| *s <= i)).saturating_sub(1).max(a.lo);
     let mut by_uuid: HashMap<String, usize> = HashMap::new();
@@ -404,7 +428,7 @@ pub fn finish(a: &Ask, mut rows: Vec<Value>) -> Res<Vec<Value>> {
             by_uuid.entry(u.to_string()).or_insert_with(|| turn_of(i));
         }
     }
-    let mut rows: Vec<Value> = Mail { facts: get(a.facts, "mail"), sid: a.sid }.hydrate(rows)?.into_iter().map(|(mut r, at)| {
+    let mut rows: Vec<Value> = Mail { facts: get(a.facts, "mail"), sid: a.sid, book: a.book }.hydrate(rows)?.into_iter().map(|(mut r, at)| {
         let turn = at.map(turn_of).or_else(|| text(get(&r, "uuid")).and_then(|u| by_uuid.get(u).copied()));
         put(&mut r, "_turn", turn.map_or(Value::Null, |t| Value::Int(t as i64)));
         r
@@ -466,7 +490,9 @@ pub fn finish(a: &Ask, mut rows: Vec<Value>) -> Res<Vec<Value>> {
             rows.insert(at + 1, obj(vec![("kind", s("branch")), ("uuid", s(&format!("branch:{cut}"))), ("fromSid", get(fork, "fromSid").clone()),
                                          ("fromName", get(fork, "fromName").clone()), ("cut", s(cut)), ("ts", ts)]));
         }
-        tools::uniq_event_uuids(&mut rows)?;
+        if a.book.is_none() {
+            tools::uniq_event_uuids(&mut rows)?; // of a page that is shown the kernel's, once it has added what it adds: a key may be a digest of the row
+        }
     }
     Ok(rows)
 }

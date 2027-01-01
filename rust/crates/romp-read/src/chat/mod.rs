@@ -1,5 +1,6 @@
 //! The chat's rows from the transcript (kernel.build_session's loop over a range of turns). What asks the disk or a backend about a
 //! finished row (path links, previews, pins, task outputs, queue ids) stays the kernel's.
+pub mod book;
 pub mod finish;
 pub mod rows;
 pub mod text;

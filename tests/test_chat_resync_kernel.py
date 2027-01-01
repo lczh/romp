@@ -423,6 +423,8 @@ BUILD_SESSION_SITES = {
     "build_subagent": "a subagent transcript viewer (path_override: no live merge, no chat tab frame)",
     "build_episode": "a closed episode's render (path_override: no live merge, no chat tab frame)",
     "_chat_history_page": "one history page of turns [lo, hi) (no live overlays, no chat tab frame)",
+    "_page_both_ways": "that same page made once more, by the Rust side and where they differ from here, to hold the two together (compared and "
+                       "dropped, sends no frame)",
     "_dispatch_ws": "the proto-1 loadOlder slice (index clients' history; sends no session frame)",
     "_tail_first_frame": "the tail-first shadow's provisional build (tail_first: every live input dark, no live merge, nothing cached; "
                          "compared and dropped, sends no frame)",

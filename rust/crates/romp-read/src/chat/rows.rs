@@ -49,6 +49,8 @@ pub struct Ask<'a> {
     pub landed: &'a dyn Fn(&str) -> bool,
     /// Whether the notes past the last atom are wanted too ("late"): a page has none.
     pub after: bool,
+    /// Whether a prompt's row says what it was sent as ("_texts": its time and its blocks): the backend finds the queue's ids by that.
+    pub texts: bool,
 }
 
 type Res<T> = Result<T, String>;
@@ -339,6 +341,13 @@ impl Rows<'_> {
             if truthy(get(a, "sentAt")) {
                 put(&mut row, "sentAt", Value::Int(int(get(a, "sentAt"))?));
             }
+        }
+        let id = word(uuid).unwrap_or("");
+        if self.a.texts && !id.is_empty() && !id.starts_with("echo:") && !truthy(get(a, "_echo_text")) {
+            let mut sent: Vec<&str> = texts().map(said).collect::<Res<_>>()?;
+            sent.retain(|t| !strip(t).is_empty());
+            let sent = if sent.is_empty() { vec![text.as_str()] } else { sent };
+            put(&mut row, "_texts", Value::Array(vec![get(a, "t").clone(), Value::Array(sent.into_iter().map(s).collect())]));
         }
         let pieces: Vec<Value> = texts().map(|b| Ok(text::echo_text_key(said(b)?))).collect::<Res<Vec<_>>>()?.into_iter().filter(|t| !t.is_empty()).map(Value::Str).collect();
         if pieces.len() >= 2 {

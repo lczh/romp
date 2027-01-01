@@ -4671,3 +4671,39 @@ The kernel's other threads run while it waits.
 **What it gave.** One session of 300 turns beside a copy of the real log: 1.1 ms for the question after a letter, 11.1 before, as when nothing moved.
 
 **Checks.** `romp-spike live` has steps now in which only letters come, or a log written anew lacks some, and asks as the reader does (`Live::kept`): 23,149 trees over five seeds, each a cold parse's. A tree deaf to letters is found 24 times in 400 cases. `Waits` row by row is `Waits` at once over 400 random logs, and the log read as it grows, is cut or written anew is the log read at once (`Mail::bring`); four mistakes planted there are found. The review put 52,000 more trees and 24,000 letters to it and found it right.
+
+## M2.23: a page of older chat turns (2027-01-01)
+
+**The question.** M2.12 finished the chat's rows from facts the kernel took off its own finished rows. What does it take to show a page Python has not made?
+
+**Which page.** A chat's live end is kept from one build to the next and costs what changed. Its older turns are made anew for each page: sixteen turns, made when a card's anchor far up the chat is made ready for a click, or when a reader scrolls there. Nothing in them moves, they have no window of a browser's own, and what is made is one list.
+
+**How.** `build_session` goes the usual way up to its loop, with everything a page starts from: the notes and how far they were read, the seams, whether the turn is open. There it asks (`Shadow.chat_page`) in place of the loop. Of the mail only the names and colors go along: `romp-read` reads the log itself (`chat/book.rs`), each letter with what came of it, and keeps it as the log grows. The captions go on afterwards, as do file links, previews, pins, task outputs, the queue's ids and the agents' stamps, by the very helpers the loop uses (`_dress`). An agent's stamps touch nothing that is decided before them: they can come last.
+
+**What it gave**, whole pages as the kernel keeps them, of eleven real chats:
+
+| a chat of | Python, middle | there and back | on average |
+|---|---|---|---|
+| 1,300 rows a page | 60 ms | 33 ms | 127, 40 |
+| 540 to 620 rows | 20 and 38 ms | 9 and 21 ms | 28 and 36, 21 and 24 |
+| Codex, 1,200 to 1,400 rows | 40 and 61 ms | 21 and 47 ms | 96 and 62, 38 and 61 |
+| Codex, 3,600 rows, one page of 83 MB | 103 ms | 128 ms | 237, 166 |
+
+The first version was no faster, and on the Codex chats two to four times slower. Each record of a page was read from the file by itself; now they are read some at a time and decoded side by side (`Entry::records_of`). The answer is written side by side as well. And Python wrote each page out once more to learn its size, which comes along now. What makes a page slow the first time, up to 1.7 s, is neither side's rows: the agents' own transcripts and the captions are read once, by Python.
+
+**Memory.** A page of tens of MB goes through the process in short pieces. The version before read and wrote it whole: macOS keeps such blocks when they are given back, and after the 58 pages of the largest chat the process stood at 1,154 MB. Now it is 370, 207 of them before the first page.
+
+**Checks.** 1,038 pages of the eleven chats (some 540,000 rows) and about 40,000 random ones are Python's in every field, as are the notes by which a kept page is looked at again. Thirty of 33 planted mistakes were found at first; one changes nothing, two were in the new reading, which has a test of its own.
+
+**The review** (two readers) found no page of a real chat wrong, and this:
+- After a difference the pages made before it stayed in the cache and were shown. They are let go, and one under way is not kept.
+- A reader's page waited its full half second while the process read a long session anew. It waits 50 ms for its turn, and is not asked for where the process has been at something for longer.
+- A chat whose tree differs, or that is refused, cost both sides' work at every page. Its page is refused before a row is made, and not asked for again for two minutes, then four.
+- Pages could be shown with none ever compared.
+- A row without a name of its own is named by a digest of the row: here before the kernel added to it, there after. The kernel names them now. Two calls under one id, the later one a letter's, stamped an agent's card that Python leaves alone.
+- One letter in the log with a reason that is no text refused every page of every chat. It refuses those that show it.
+- A link still pending on a page was forgotten where the comparison's second build found the file there.
+
+A third reader went over these answers alone: some 10,000 pages more, and storms of four threads with planted differences; no wrong page shown or kept. A page is stored before it is compared now, so that a click on it meanwhile is served, and a difference lets go of kept pages only where some were made there.
+
+One way the two part is left: a record that says "No response requested." and then something else, with a file's name in it, after a stop that a restart explains. Python's first look gives the second text no links, which is its own fault; no record here does that.

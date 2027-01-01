@@ -35,6 +35,37 @@ pub fn dumps(value: &Value) -> String {
     out
 }
 
+/// `dumps` of a list, in pieces that follow each other, a long one's written side by side. Short pieces: macOS keeps large blocks that are given
+/// back, and a process that writes some tens of MB now and then would stand at several times its use.
+pub fn dumps_list(items: &[Value]) -> Vec<String> {
+    const PIECE: usize = 64 << 10;
+    let write = |some: &[Value], first: bool| {
+        let (mut out, mut piece) = (Vec::new(), String::new());
+        for (i, item) in some.iter().enumerate() {
+            if i > 0 || !first {
+                piece.push_str(", ");
+            }
+            write_value(&mut piece, item);
+            if piece.len() >= PIECE {
+                out.push(std::mem::take(&mut piece));
+            }
+        }
+        out.push(piece);
+        out
+    };
+    let mut out = vec!["[".to_string()];
+    if items.len() < 64 {
+        out.extend(write(items, true));
+    } else {
+        std::thread::scope(|s| {
+            let parts: Vec<_> = items.chunks(items.len().div_ceil(4)).enumerate().map(|(i, c)| s.spawn(move || write(c, i == 0))).collect();
+            parts.into_iter().for_each(|p| out.extend(p.join().expect("writing does not panic")));
+        });
+    }
+    out.push("]".to_string());
+    out
+}
+
 /// Append `json.dumps(value)` to `out`.
 pub fn write_value(out: &mut String, value: &Value) {
     match value {
@@ -162,6 +193,14 @@ mod tests {
 
     fn obj(members: Vec<(&str, Value)>) -> Value {
         Value::Object(members.into_iter().map(|(k, v)| (k.to_string(), v)).collect())
+    }
+
+    #[test]
+    fn a_list_written_side_by_side_is_the_list() {
+        for n in [0, 1, 2, 63, 64, 65, 67, 1001, 9000] {
+            let items: Vec<Value> = (0..n).map(|i| obj(vec![("n", Value::Int(i)), ("s", Value::Str("\u{e9} ".repeat(i as usize % 7)))])).collect();
+            assert_eq!(dumps_list(&items).concat(), dumps(&Value::Array(items.clone())), "{n}");
+        }
     }
 
     #[test]
