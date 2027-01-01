@@ -52074,7 +52074,8 @@ def build_session(sid, now, live_map=None, path_override=None, tail_cap_t=None, 
     # Tail events only in fold mode — the sealed prefix's cards are gated by _chat_agents_moved and held
     # open by _chat_agent_open_at below.
     _rs_rows = None                           # the Rust side's copy of these rows, to be finished as this list is and compared (rust_shadow.py)
-    if not path_override and tail_first is None and thread_cut is None and not sidechain:
+    if not path_override and tail_first is None and thread_cut is None and not sidechain \
+            and not (page is not None and _rust_shadow().mode == "serve"):      # a page is compared whole then (_page_both_ways): this question would be in its way
         _rs_rows = _rust_shadow().rows(sid, sess["path"], session, events, _pref_len, _tstart, _n_page, (_fk, _hi, _hi_ext), _rs_start,
                                        ((_ri, _gi, _ei, _oi, _cgi), last_t, last_model), (orphans, recoveries, gaveups, gestures, efforts), _narr)
     _agent_states = _stamp_agents(by_tool, sess["path"], tm0, _sdk_spawned_at(sid), meta_path=meta_path)
@@ -68980,9 +68981,7 @@ def _page_both_ways(sid, now, live_map, span, page):
     """Holds a page this kernel made against the same page as the Rust side and the kernel's own additions make it, every field. Where they
     differ the page is made here once more: if that one is another too, something moved meanwhile."""
     said = lambda p: json.dumps(p["events"], sort_keys=True, default=str)      # noqa: E731
-    kept = _page_dep_scope.rec                             # the notes of the page that is shown
     try:
-        _page_dep_scope.rec = {"agents": [], "outs": []}
         other = build_session(sid, now, live_map, page=span, drawn="only")
         if other is None or page is None:
             return
@@ -68992,9 +68991,7 @@ def _page_both_ways(sid, now, live_map, span, page):
             verdict, where = ("raced", "") if said(again) != said(page) else ("diff", _page_first_difference(page["events"], other["events"]))
         _rust_shadow().chat_paged(verdict, sid, where)
     except Exception:
-        _rust_shadow().chat_paged("unheld")                # counted: the page that is shown is made already
-    finally:
-        _page_dep_scope.rec = kept
+        _rust_shadow().chat_paged("unheld")                # counted: the page that is shown is made already, and what is noted of it taken
 
 
 def _page_first_difference(mine, theirs):

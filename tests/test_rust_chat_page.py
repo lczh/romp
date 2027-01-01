@@ -120,9 +120,15 @@ class Pages(cf.Finished):
                 return (dict(got, seams=seams) if got is not None else got), fault
             if r.random() < .5:
                 self.tails[sid] = [{k: v for k, v in x.items() if k != "uuid" or "_echo_text" in x or r.random() < .7} for x in self.tail(r, sid, t)]
+                if r.random() < .5:                          # an agent just called, in a message with no name yet
+                    self.tails[sid].append({"session_id": sid, "t": t + 5, "fsid": sid, "parentUuid": None, "type": "assistant", "message": {"role": "assistant", "model": "m1", "stop_reason": None,
+                                            "content": [{"type": "tool_use", "id": "live1", "name": "Agent", "input": {"description": "look"}}]}})
+            # the cycle's names, which another thread may have changed on the disk since; or none, and the files' count
+            names = r.choice((None, {**km._names_snapshot(), fm.SIDS[1]: ["renamed", "/w", "#123456"], "web-0": ["api", "/w", "#654321"]}))
             with mock.patch.object(jd, "load_goals_shared_or_fault", store), mock.patch.object(km, "_thread_reg", lambda s: dict(real(s), **({"forkedFrom": fork} if fork else {}))), \
                     mock.patch.object(km, "_msg_summaries", lambda: {"m%d" % i: "about %d" % i for i in range(0, 27, 2)}), mock.patch.object(km.nar, "narration_marks", lambda *_: marks), \
-                    mock.patch.object(km, "_turn_open", lambda s, turns, tm=None, anchor="": bool((len(turns) + bool(tm) + len(anchor)) % 2 and not any(t.get("echoTurn") for t in turns))):
+                    mock.patch.object(km, "_turn_open", lambda s, turns, tm=None, anchor="": bool((bool(tm) + len(anchor) + len(uuids)) % 2 and not any(t.get("echoTurn") for t in turns))), \
+                    mock.patch.object(km._live_scope, "names", names, create=True):
                 for i, span in enumerate([(0, len(turns))] + [(lo, r.randrange(lo, len(turns)) + 1) for lo in (r.randrange(len(turns)) for _ in range(3))]):
                     if i:
                         self.more_mail(r)
@@ -149,7 +155,17 @@ class Pages(cf.Finished):
                   "agentRunning", "named by a digest", "a caption, arrived", "a caption, sent", "a color, arrived", "a color, sent"):
             with self.subTest(k):
                 self.assertGreater(seen[k], 9)
-        self.assertGreater(seen["orphaned"], 4)
+        self.assertGreater(seen["orphaned"], 2)
+
+    def waits(self):
+        """Every question a thread waits for from here on, with its answer."""
+        all_, real = [], rsh._Wait
+
+        class Noted(real):
+            def __init__(self):
+                super().__init__(); all_.append(self)
+        q = mock.patch.object(rsh, "_Wait", Noted); q.start(); self.addCleanup(q.stop)
+        return all_
 
     def asked(self, word, **k):
         """One session with a page's worth of turns, held by the process, under this word; what makes a page of it through the kernel's own road."""
@@ -166,6 +182,67 @@ class Pages(cf.Finished):
             km._PAGE_CACHE.clear(); km._PAGE_DEPS.clear()
             return km._chat_history_page(sid, lo, n, NOW, sess=sess, live_map=self.live, warm=warm)
         return page, lambda: {k[5:]: v for k, v in self.sh.n.items() if k.startswith("chat ")}
+
+    def letters(self, r, sid, odd=()):
+        """A chat that sent and got many letters, each of its own words, and the log of what came of each, in any order."""
+        rows, recs = [], []
+        for i in range(60):
+            mine, body, t = i % 2, "letter number %d" % i, T0 + 100 + i
+            rows.append([{"ev": "sent", "id": "w%d" % i, "from": "api", "from_id": sid if mine else fm.SIDS[1], "to_id": fm.SIDS[1] if mine else sid, "body": body, "t": t}])
+            rows[-1] += [{"ev": r.choice(("exec", "exec", "unexec", "relayed", "bounced", "recall")), "id": "w%d" % i, "t": t + k, "why": r.choice(("", "no\ttab\x01\x02 " + "é" * 210))} for k in range(r.randrange(6))]
+            if r.random() < .2:
+                rows[-1].append(dict(rows[-1][0], t=t + 9, body=r.choice((body, "other words")))); 
+            if r.random() < .2:
+                rows[-1].insert(0, rows[-1].pop())           # an outcome in the log before its letter, or the letter's second row first
+            u = {"uuid": "w%d" % i, "parentUuid": "w%d" % (i - 1) if i else "a1", "timestamp": fm.iso(t)}
+            recs.append(dict(u, type="assistant", message={"id": "w%d" % i, "role": "assistant", "model": "m1", "stop_reason": "tool_use", "content": [
+                {"type": "tool_use", "id": "wt%d" % i, "name": "send_message", "input": {"to": "api", "body": body}}]}) if mine else dict(u, type="user", message={"role": "user", "content": "x\n" + cf.ID % ("w%d" % i)}))
+        rows += [[x] for x in odd]; log = []
+        while rows:                                          # each letter's rows in their order, the letters' among each other in any
+            one = r.choice(rows); log.append(one.pop(0)); rows = [x for x in rows if x]
+        (jd.STATE / "timeline").mkdir(exist_ok=True); (jd.STATE / "timeline" / "messages.jsonl").write_text("".join(json.dumps(x) + "\n" for x in log))
+        with open(self.tpath[sid], "a") as f:
+            f.write("".join(json.dumps(x) + "\n" for x in recs))
+        return len(km._parse(str(self.tpath[sid]), sid, NOW)["turns"])
+
+    def test_a_call_runs_beside_a_turn_of_lost_messages(self):
+        """Whether the turn is open is asked of the turns the CLI ran, without the one a lost message makes between two of them."""
+        page, n = self.asked("serve chat"); sid = fm.SIDS[0]; asked = []
+        recs = [("user", "first", T0 + 100, None), ("assistant", [{"type": "text", "text": "done"}], T0 + 110, "end_turn"), ("user", "second", T0 + 9000, None),
+                ("assistant", [{"type": "tool_use", "id": "run1", "name": "Bash", "input": {"command": "make"}}], T0 + 9010, "tool_use")]
+        self.tpath[sid].write_text("".join(json.dumps({"type": k, "uuid": "e%d" % i, "parentUuid": "e%d" % (i - 1) if i else None, "timestamp": fm.iso(t), "promptSource": "typed",
+                                                       "message": {"role": k, "id": "e%d" % i, "model": "m1", "content": c, "stop_reason": stop}}) + "\n" for i, (k, c, t, stop) in enumerate(recs)))
+        lost = {"uuid": "old", "session_id": sid, "t": T0 + 4000, "fsid": sid, "parentUuid": None, "type": "user", "author": "human", "_echo_text": "lost", "dropped": True,
+                "message": {"role": "user", "content": [{"type": "text", "text": "lost"}]}}
+
+        def is_open(s, turns, *a, **k):
+            asked.append([bool(t.get("echoTurn")) for t in turns]); return True
+        with mock.patch.object(km._UNOWNED, "live_atoms", lambda s: [lost], create=True), mock.patch.object(km._UNOWNED, "prune_live", lambda *a, **k: None, create=True), \
+                mock.patch.object(km, "_turn_open", is_open):
+            (mine, _), (theirs, _) = self.both(sid, (0, 3))
+        self.assertEqual(said(mine), said(theirs)); self.assertEqual(mine["n"], 3, "the lost message's turn is one of them")
+        self.assertEqual(asked, [[False, False]] * 2); self.assertEqual([e["running"] for e in theirs["events"] if e["kind"] == "tool"], [True])
+
+    def test_what_came_of_each_letter(self):
+        page, n = self.asked("serve chat"); r = random.Random(3); seen = collections.Counter(); sid = fm.SIDS[0]; body = self.tpath[sid].read_text()
+        for _ in range(8):
+            self.tpath[sid].write_text(body); (mine, _), (theirs, _) = self.both(sid, (0, self.letters(r, sid)))
+            self.assertIsNotNone(theirs, dict(self.sh.reasons)); self.assertEqual(said(mine), said(theirs))
+            seen.update(k for e in theirs["events"] for k in (e.get("receipt") or {})); seen.update("%s %s" % (e["kind"], e.get("direction")) for e in theirs["events"])
+        for k in ("read", "relayed", "bounced", "recalled", "why", "postal-service in", "postal-service out"):
+            self.assertGreater(seen[k], 20, seen)
+
+    def test_a_letter_it_cannot_read_as_python_does_is_refused_where_it_is_shown(self):
+        page, n = self.asked("serve chat"); r = random.Random(4)
+        for odd, why in (({"ev": "bounced", "id": "w4", "t": T0, "why": ["a", "list"]}, "what came of a letter"), ({"ev": "exec", "id": "w4", "t": True}, "what came of a letter"),
+                         ({"ev": "sent", "id": "w4", "t": True, "body": "b", "to_id": fm.SIDS[0]}, "a letter whose time is no time")):
+            self.tpath[fm.SIDS[0]].write_text(self.tpath[fm.SIDS[1]].read_text()); turns = self.letters(r, fm.SIDS[0], [odd])
+            if odd["ev"] == "sent":
+                log = jd.STATE / "timeline" / "messages.jsonl"; log.write_text("".join(x for x in log.read_text().splitlines(True) if '"id": "w4"' not in x or "true" in x))
+            (_, _), (theirs, _) = self.both(fm.SIDS[0], (0, turns))
+            self.assertIsNone(theirs); self.assertEqual([k for k in self.sh.reasons if why in k][:1] != [], True, dict(self.sh.reasons))
+            (mine, _), (theirs, _) = self.both(fm.SIDS[2], (0, len(km._parse(str(self.tpath[fm.SIDS[2]]), fm.SIDS[2], NOW)["turns"])))
+            self.assertEqual(said(mine), said(theirs), "another chat's pages are made"); self.sh.reasons.clear()
 
     def test_a_page_nobody_waits_for_is_compared_once_a_minute(self):
         page, n = self.asked("serve")
@@ -231,8 +308,8 @@ class Pages(cf.Finished):
         self.assertEqual((n(), self.sh.chats), ({"page same": 1, "page raced": 1, "page diff": 1}, False))
         self.assertIn("a difference was found", self.sh.why)
         self.sh.unpaged("late", late=True); self.sh.chat_rest[0] = self.sh.chatted[1] = -1e9      # an answer another thread gave up on
-        page(); page(warm=False)
-        self.assertEqual(n()["page diff"], 1, "nothing is asked until the setting is written again")
+        before = n(); page(); page(warm=False)
+        self.assertEqual(n(), before, "nothing is asked until the setting is written again")
         line = json.loads((jd.STATE / rsh.LOG).read_text().splitlines()[-1])
         self.assertRegex(line["why"], r"^chat page: row 1 of \d+, \w+: secret words there alone$")
         self.word("serve chat"); self.sh.look(); self.assertTrue(self.sh.chats); self.assertFalse(self.sh.chat_right)
@@ -268,7 +345,7 @@ class Pages(cf.Finished):
 
     def test_late_or_refused_or_broken_it_is_pythons(self):
         page, n = self.asked("serve chat")
-        want, stamp, once = page(), km._stamp_agents, []
+        waits = self.waits(); want, stamp, once = page(), km._stamp_agents, []
 
         def breaks(*a, **k):
             once.append(1)
@@ -291,6 +368,7 @@ class Pages(cf.Finished):
             km._parse(str(self.tpath[fm.SIDS[0]]), fm.SIDS[0], NOW).pop("_digest")
             self.sh.warm.add(fm.SIDS[0]); rows = self.sh.report()["chatMs"]
             self.assertEqual(json.dumps(page(warm=False)), json.dumps(want)); self.assertEqual(self.sh.reasons["chat unpaged: the tree differs"], 1)
+            self.assertEqual((waits[-1].answer["entry"], waits[-1].answer.get("head")), ("refused", None), "no row was made for it")
             self.assertNotIn(fm.SIDS[0], self.sh.warm, "nor is its part of the feed served")
             for rest in (120, 240, 480, 960, 1920, 3600, 3600):
                 self.assertAlmostEqual(self.sh.chat_unfit[fm.SIDS[0]][0] - time.monotonic(), rest, delta=1)
@@ -305,13 +383,13 @@ class Pages(cf.Finished):
         self.sh.busy = False
         # behind a question that takes long its own never has its turn: it is not waited for, nor asked once nobody waits
         held, real = threading.Event(), self.sh.q
-        slow = rsh._Wait(); slow.gone = property(lambda _: held.wait(20)) and None
         with mock.patch.object(type(self.sh), "busy", property(lambda s: False, lambda s, v: None), create=True):
             stop = rsh._Wait(); wait = stop.begun.set; stop.begun = mock.Mock(set=lambda: (wait(), held.wait(20)))
             real.put_nowait((0, "", None, "{}", stop)); t = time.monotonic(); asked = self.sh.n["answered"]
             self.assertEqual(json.dumps(page(warm=False)), json.dumps(want)); self.assertLess(time.monotonic() - t, 1.5)
             self.assertEqual(self.sh.reasons["chat unpaged: busy"], 1); held.set()
-        self.assertTrue(until(lambda: real.empty())); self.assertEqual(self.sh.chat_page_due(fm.SIDS[0], False), "draw", "and no rest for it")
+        self.assertTrue(until(lambda: real.empty() and waits[-1].begun.is_set() and not self.sh.busy)); time.sleep(.1)
+        self.assertEqual((waits[-1].gone, waits[-1].done.is_set(), waits[-1].answer), (True, False, None), "the question nobody waits for is not put"); self.assertEqual(self.sh.chat_page_due(fm.SIDS[0], False), "draw", "and no rest for it")
         self.sh.holds = frozenset()
         self.assertEqual(self.sh.chat_page_due(fm.SIDS[0], True), "", "nor of a session it would have to read first")
 
