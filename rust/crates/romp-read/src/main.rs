@@ -53,13 +53,16 @@ use std::collections::HashMap;
 use std::io::{BufRead, Write};
 use std::path::{Path, PathBuf};
 use std::rc::{Rc, Weak};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 /// Sessions past this many bytes in all are not held: the one asked longest ago is dropped, and parsed again when it comes back. The
 /// kernel says how many, by the machine's memory (rust_shadow.keep_mb), in `KEEP_MB`: where all that are asked for in turn do not fit,
 /// each one read puts out the next, for as long as they are asked (2027-01-01: eleven conversations of 620 MB, every page late).
 const KEEP_BYTES: usize = 400 << 20;
 const KEEP_MB: &str = "ROMP_READ_KEEP_MB";
+
+/// Nor is one that no question and no page has named for a day, with room or without: it has ended, most likely.
+const KEEP_FOR: Duration = Duration::from_secs(24 * 3600);
 
 /// What a session is held for, in bytes: a record of its transcript, an atom beside that, and an atom's own record twice, packed and in
 /// the views' types. Within 13 percent of what each of eleven transcripts was measured to take alone, and 2 of them all: a Codex one,
@@ -88,6 +91,13 @@ struct Session {
     /// The tree the kernel has the rows of.
     given: Option<light::Given>,
     used: u64,
+    /// When it was last asked about, by a page too, which leaves `used` as it was.
+    named: Instant,
+}
+
+/// Let go of what nobody has asked about for a day.
+fn forget(sessions: &mut HashMap<String, Session>, now: Instant) {
+    sessions.retain(|_, x| now.saturating_duration_since(x.named) < KEEP_FOR);
 }
 
 /// A lane stands while all it is made of does: the tree and the live messages over it, the cards, the captions, the archive, and how it
@@ -583,8 +593,8 @@ fn answer(msg: &Value, sessions: &mut HashMap<String, Session>, mail: &mut Mail,
     if let Err(e) = mail.bring(text(get(msg, "postal")).unwrap_or("")) {
         return refuse(a, format!("the postal log: {e}"));
     }
-    let own = sessions.entry(sid.clone()).or_insert_with(|| Session { lane: None, tasks: Tasks::default(), launches: Launches::default(), typed: Default::default(), store: Store::thrifty(8 << 20, KEEP_TAIL), live: Live::slim(), states: None, digest: None, given: None, used: 0 });
-    own.used = tick;
+    let own = sessions.entry(sid.clone()).or_insert_with(|| Session { lane: None, tasks: Tasks::default(), launches: Launches::default(), typed: Default::default(), store: Store::thrifty(8 << 20, KEEP_TAIL), live: Live::slim(), states: None, digest: None, given: None, used: 0, named: Instant::now() });
+    (own.used, own.named) = (tick, Instant::now());
     if *get(msg, "tree") == Value::Bool(true) && own.live.leaf().is_some_and(|l| l != leaf) {
         return refuse(a, "another transcript than the one held for this session".into()); // it would drop the one its parts are made of
     }
@@ -1117,7 +1127,7 @@ fn main() {
     let mut shared = Shared::none(String::new());
     let mut logs = frame::Logs::default();
     let mut drawn: Option<draw::Drawn> = None;
-    let keep = std::env::var(KEEP_MB).ok().and_then(|v| v.parse::<usize>().ok()).map_or(KEEP_BYTES, |mb| mb << 20);
+    let keep = std::env::var(KEEP_MB).ok().and_then(|v| v.parse::<usize>().ok()).map_or(KEEP_BYTES, |mb| mb.saturating_mul(1 << 20));
     let (stdin, mut out) = (std::io::stdin().lock(), std::io::stdout().lock());
     let mut dropped = 0;
     for (tick, line) in stdin.lines().enumerate() {
@@ -1213,6 +1223,7 @@ fn main() {
             x.store.entries().map(|(_, e)| e.bytes_held() + e.records() * RECORD).sum::<usize>() + atoms * ATOM + packed * PACKED
         };
         let held = |m: &HashMap<String, Session>| m.values().map(size).sum::<usize>();
+        forget(&mut sessions, Instant::now());
         while sessions.len() > 1 && held(&sessions) > keep {
             let oldest = sessions.iter().min_by_key(|(_, x)| x.used).map(|(k, _)| k.clone()).expect("not empty");
             sessions.remove(&oldest);
@@ -1251,6 +1262,26 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A conversation nobody has asked about for a day is let go, with room or without; one asked about since stays.
+    #[test]
+    fn what_nobody_names_for_a_day_is_let_go() {
+        let leaf = std::env::temp_dir().join(format!("romp-read-named-{}.jsonl", std::process::id()));
+        std::fs::write(&leaf, "{\"type\": \"user\", \"uuid\": \"u1\", \"parentUuid\": null, \"timestamp\": \"2026-01-01T00:00:00Z\", \"message\": {\"role\": \"user\", \"content\": \"hi\"}}\n").unwrap();
+        let at = s(leaf.to_str().unwrap());
+        let (mut sessions, mut mail, mut files, mut shared) = (HashMap::new(), Mail::default(), Files::default(), Shared::none(String::new()));
+        for sid in ["a", "b"] {
+            let ask = obj(vec![("sid", s(sid)), ("leaf", at.clone()), ("files", Value::Array(vec![at.clone()])), ("now", Value::Int(1)), ("seen", Value::Array(vec![]))]);
+            answer(&ask, &mut sessions, &mut mail, &mut files, &mut shared, 1);
+        }
+        let later = Instant::now() + KEEP_FOR - Duration::from_secs(60);
+        forget(&mut sessions, later);
+        assert_eq!(sessions.len(), 2);
+        sessions.get_mut("b").unwrap().named = later;
+        forget(&mut sessions, later + Duration::from_secs(120));
+        assert_eq!(sessions.keys().collect::<Vec<_>>(), ["b"]);
+        std::fs::remove_file(&leaf).unwrap();
+    }
 
     /// The postal log read as it grows, is cut, written anew, emptied or gone, is what it is read at once; and it says so when it moved.
     #[test]

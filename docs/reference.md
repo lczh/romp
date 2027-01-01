@@ -3744,10 +3744,11 @@ The snapshot's fields, all plain numbers (`ms` is milliseconds of wall time):
   where something moved between the two, or `drawn diff`, which ends the
   drawing (`why`) until the file is written again, as eight `raced` in a row
   do. The process holds conversations up to `keepMb` (a thirty-second of the
-  machine's memory, 400 MB at least; `ROMP_READ_KEEP_MB` says otherwise), as it
-  counts them in `heldBytes`: `holds` is how many, and `dropped` how often one
-  was put out for want of room, to be read again when next asked for. A number
-  that keeps growing means they do not fit. `counts` holds
+  memory the kernel may use, 400 MB at least, or what `ROMP_READ_KEEP_MB` says),
+  as it counts them in `heldBytes`, a quarter or so under what they really take:
+  `holds` is how many, and `dropped` how often one was put out for want of room,
+  to be read again when next asked for. A number that keeps growing means they
+  do not fit. One that nothing has asked about for a day is let go in any case. `counts` holds
   `derived` (parts the kernel derived), `answered`, and `same`/`diff` for the
   `tree` (the parsed transcript), the `inputs` (the goal stores, captions,
   names and flags, which it reads from their files too), the `entry` (the
