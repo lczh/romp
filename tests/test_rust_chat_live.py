@@ -193,7 +193,8 @@ class Live(pg.Pages):
         t.join(5); self.assertEqual((order, sid in km._chat_fold, sid in km._built_chat, sid in km._CHAT_INFLIGHT), (["stored", "named"], False, False, False))
 
     def test_what_a_late_or_cured_one_leaves(self):
-        sid, look = self.chat(); sh = self.sh; look()
+        sid, look = self.chat(); sh = self.sh; look(); sh.live_at, sh.live_seen = -1e9, {}
+        self.assertGreater(len(km._live_rows_now(sid, NOW, self.live)), 20); self.assertIsNone(sh.live_note, "its rows are the thread's own: the turn is another chat's"); self.assertTrue(sh.live_due(sid, 9))
         with mock.patch.object(rsh, "DRAW_S", 0.0), mock.patch.object(sh, "chat_unfit", {}):
             self.assertEqual(look(), {"live unmade": 1}); self.assertLess(sh.chat_rest[0], 0, "no page rests for it"); self.assertEqual((sid in sh.live_unfit, sh.chat_unfit), (True, {}))
         self.assertTrue(until(lambda: sh.q.empty() and not sh.busy)); sh.live_unfit = {}
