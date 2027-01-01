@@ -29,6 +29,7 @@ import os
 import tempfile
 import time
 import unittest
+from unittest import mock
 from pathlib import Path
 from romp_load import load_source
 
@@ -1015,6 +1016,26 @@ class UsagePayloadMixed(unittest.TestCase):
         self.assertTrue(u["fiveHour"], "the login's bars stay the headline")
         self.assertEqual(u["spend"]["month"]["usd"], 0.5, "keyed-only, never the total")
         self.assertNotIn("apiTail", u, "no key fragment travels — the rail's label is the constant 'API'")
+
+    def test_the_keys_spend_is_summed_once_until_the_ledger_the_budgets_or_the_hour_move(self):
+        # each jobs pass and each build asked, and each summed the ledger twice (2027-01-01)
+        km._auth_key_present = lambda: True
+        self._spend(keyed_turns=2)
+        real, n = km._spend_windows, []
+        with mock.patch.object(km, "_spend_windows", lambda **k: n.append(1) or real(**k)):
+            first = km._usage()
+            first["spend"]["month"]["usd"] = 99; first["spendSeries"]["usd"].append(99); first["spend"]["more"] = 1
+            second = km._usage()
+            self.assertEqual((len(n), second["spend"]["month"]["usd"], "more" in second["spend"], 99 in second["spendSeries"]["usd"]), (1, 0.5, False, False),
+                             "what one caller does with its answer is not the next one's")
+            self._spend(keyed_turns=5)
+            self.assertEqual((km._usage()["spend"]["month"]["turns"], len(n)), (5, 2), "the ledger moved")
+            (Path(self.d) / "spend-budgets.json").write_text(json.dumps({"month": 40}))
+            km._usage(); self.assertEqual(len(n), 3, "the budgets")
+            with mock.patch.object(km.time, "time", lambda t=time.time(): t + 3600):
+                km._usage(); self.assertEqual(len(n), 4, "the hour: the rolling windows begin at another bucket")
+            (Path(self.d) / "spend.json").unlink()
+            self.assertNotIn("spend", km._usage(), "no ledger, no spend")
 
     def test_no_key_turns_or_no_key_means_no_spend_beside_the_bars(self):
         km._auth_key_present = lambda: True

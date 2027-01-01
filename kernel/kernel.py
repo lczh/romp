@@ -58897,15 +58897,37 @@ def _attach_key_spend(out):
     """The API key's spend beside a signed-in machine's account (_usage's windows arm and its no-windows arm): the
     keyed split's windows, series and own-freshness stamp, attached only when the box has a key and key turns exist."""
     if _auth_key_present():
-        ksp = _spend_windows(keyed_only=True)
+        for k, v in _key_spend().items():                 # copies: what is kept is nobody's to change
+            out[k] = {w: dict(x) if isinstance(x, dict) else list(x) if isinstance(x, list) else x for w, x in v.items()} if isinstance(v, dict) else v
+
+
+_KEY_SPEND_MEMO = [None, {}]      # (what it was made of, the keys _attach_key_spend adds)
+
+
+def _key_spend():
+    """What the keyed split adds to the usage reading, {} without key turns. Kept while the ledger, the budgets and the local hour
+    stand: every jobs pass asks whether a limit is reached and every build draws the cell, and each summed the whole ledger twice
+    (7 ms of a 30 ms pass, 0.9 percent of a core with nothing going on, from the day the key was first billed; 2027-01-01)."""
+    key = [time.strftime("%Y-%m-%dT%H%z", time.localtime(time.time()))]
+    for name in ("spend.json", "spend-budgets.json"):
+        try:
+            st = (jd.STATE / name).stat()
+            key.append((str(jd.STATE), st.st_mtime_ns, st.st_size, st.st_ino))
+        except OSError:
+            key.append(None)
+    was, got = _KEY_SPEND_MEMO
+    if was != key:
+        got, ksp = {}, _spend_windows(keyed_only=True)
         if any((ksp.get(k) or {}).get("turns") for k in ("day", "week", "month")):
-            out["spend"] = ksp
+            got["spend"] = ksp
             ss = _spend_series(keyed_only=True)   # the keyed split, like the windows it graphs
             if ss:
-                out["spendSeries"] = ss
+                got["spendSeries"] = ss
             sa = _spend_recorded_at()
             if sa:
-                out["spendAt"] = sa               # same own-freshness stamp as the key-only arm
+                got["spendAt"] = sa               # same own-freshness stamp as the key-only arm
+        _KEY_SPEND_MEMO[:] = [key, got]
+    return got
 
 
 def _monthly_allowance(o, now=None):
