@@ -776,38 +776,48 @@ class CostWeighting(unittest.TestCase):
         km._PRICE_UNKNOWN_SAID.discard("claude-opus-9")
         err = io.StringIO()
         with mock.patch.object(sys, "stderr", err):
-            self.assertIs(km._price_for("claude-opus-9", prices), prices["claude-opus-5-5"])
-            self.assertIs(km._price_for("claude-opus-9", prices), prices["claude-opus-5-5"])
+            self.assertIs(km._price_for("claude-opus-9", prices), prices["claude-opus-5-6"])
+            self.assertIs(km._price_for("claude-opus-9", prices), prices["claude-opus-5-6"])
             self.assertIs(km._price_for("claude-opus-5-5-20991231", prices), prices["claude-opus-5-5"])
             self.assertIsNone(km._price_for("<synthetic>", prices))
         said = err.getvalue().splitlines()
         self.assertEqual(len(said), 1, said)
         self.assertIn("'claude-opus-9' is not in Claude Code's price table", said[0])
-        self.assertIn("priced as claude-opus-5-5", said[0])
+        self.assertIn("priced as claude-opus-5-6", said[0])
 
     def test_an_unknown_version_of_a_known_model_is_a_family_guess_said_once_never_a_neighbours_row(self):
         """Review of #170: the table's id match took any known id plus a dash, so a Sonnet version the table lacked priced
         silently as claude-sonnet-5 and a Fable version the table lacked as Fable 5 (four times Fable 5.1's cache-read
         rate). Only a date may follow a known id; an unknown version is a family guess, said. (The example was
-        claude-sonnet-5-5 until it got its own row, 2026-11-12; the version after it stands in.)"""
+        claude-sonnet-5-5 until it got its own row, 2026-11-12, and 5-6 until 2027-01-01; the version after it stands in.)"""
         import io
         cp = sys.modules["romp_cli_prices"]
-        for mid in ("claude-sonnet-5-6", "claude-fable-5-3", "claude-opus-5-6"):
+        for mid in ("claude-sonnet-5-7", "claude-fable-5-3", "claude-opus-5-7"):
             self.assertIsNone(cp.model_id(mid), mid)
         self.assertEqual(cp.model_id("claude-opus-5-5-20261001"), "claude-opus-5-5", "a dated id is the model")
         self.assertEqual(cp.model_id("claude-opus-5-5[1m]"), "claude-opus-5-5")
         self.assertEqual(cp.model_id("claude-sonnet-5-5"), "claude-sonnet-5-5", "its own row, not claude-sonnet-5's")
         prices = km._model_prices()
-        km._PRICE_UNKNOWN_SAID.difference_update({"claude-sonnet-5-6", "claude-fable-5-3"})
+        km._PRICE_UNKNOWN_SAID.difference_update({"claude-sonnet-5-7", "claude-fable-5-3"})
         err = io.StringIO()
         with mock.patch.object(sys, "stderr", err):
-            self.assertIs(km._price_for("claude-sonnet-5-6", prices), prices["claude-sonnet-5-5"], "the newest Sonnet, guessed")
-            self.assertIs(km._price_for("claude-sonnet-5-6", prices), prices["claude-sonnet-5-5"])
+            self.assertIs(km._price_for("claude-sonnet-5-7", prices), prices["claude-sonnet-5-6"], "the newest Sonnet, guessed")
+            self.assertIs(km._price_for("claude-sonnet-5-7", prices), prices["claude-sonnet-5-6"])
             self.assertIs(km._price_for("claude-fable-5-3", prices), prices["claude-fable-5-2"], "the newest Fable, not Fable 5")
         said = err.getvalue().splitlines()
         self.assertEqual(len(said), 2, said)
-        self.assertIn("'claude-sonnet-5-6' is not in Claude Code's price table", said[0])
+        self.assertIn("'claude-sonnet-5-7' is not in Claude Code's price table", said[0])
         self.assertIn("'claude-fable-5-3' is not in Claude Code's price table", said[1])
+
+    def test_opus_and_sonnet_5_6_are_priced_as_their_5_5_fast_opus_too(self):
+        """Anthropic's pricing page, 2027-01-01: Opus 5.6 $4/$20, writes $5 and $8, cache read $0.20, fast $8/$40; Sonnet 5.6 $2/$10,
+        writes $2.50 and $4, cache read $0.10, no fast mode."""
+        cp = sys.modules["romp_cli_prices"]
+        use = {"input_tokens": 1e6, "output_tokens": 1e6, "cache_read_input_tokens": 1e6}
+        for mid, usd, fast in (("claude-opus-5-6", 24.2, 48.4), ("claude-sonnet-5-6", 12.1, 12.1)):
+            self.assertEqual(cp.model_id(mid), mid)
+            self.assertAlmostEqual(cp.call_cost(mid, use), usd)
+            self.assertAlmostEqual(cp.call_cost(mid, dict(use, speed="fast")), fast)
 
     def test_sonnet_and_haiku_5_5_have_their_own_rows_and_haiku_its_long_prompt_tier(self):
         """Claude Code 2.1.322 resolves `sonnet` to claude-sonnet-5-5 and `haiku` to claude-haiku-5-5, and the table had
@@ -907,7 +917,7 @@ class CostWeighting(unittest.TestCase):
         self.assertEqual(len(rows), 3, rows)
         self.assertIn("'claude-fable-5-3' is not in Claude Code's price table", rows[0])
         self.assertIn("priced as claude-fable-5-2 ($8/$40 per MTok in/out, fast $16/$80)", rows[0])
-        self.assertIn("priced as claude-sonnet-5-5 ($2/$10 per MTok in/out, no fast rates, so a fast call is priced at the "
+        self.assertIn("priced as claude-sonnet-5-6 ($2/$10 per MTok in/out, no fast rates, so a fast call is priced at the "
                       "standard rates)", rows[1])
         self.assertIn("'claude-house-ghost'", rows[2])
         self.assertIn("dearest row", rows[2])

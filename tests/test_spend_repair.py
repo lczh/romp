@@ -955,7 +955,7 @@ class RestoredCostState(unittest.TestCase):
         """Review of #170: a known id plus any dash matched, so claude-sonnet-5-5 was priced as claude-sonnet-5. Only a
         date may follow a known id; anything else has no price here, and the rule's match never runs on a guess.
         (claude-sonnet-5-5 has its own row since 2026-11-12; the version after it stands in.)"""
-        self.assertIsNone(rp.call_cost("claude-sonnet-5-6", {"input_tokens": 1e6}))
+        self.assertIsNone(rp.call_cost("claude-sonnet-5-7", {"input_tokens": 1e6}))
         self.assertAlmostEqual(rp.call_cost("claude-sonnet-5-5", {"cache_read_input_tokens": 1e6}), 0.1,
                                msg="its own row's cache read, not Sonnet 5's $0.20")
         self.assertIsNone(rp.call_cost("claude-fable-5-3", {"cache_read_input_tokens": 1e6}))

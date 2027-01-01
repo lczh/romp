@@ -3743,7 +3743,12 @@ The snapshot's fields, all plain numbers (`ms` is milliseconds of wall time):
   hour. Every hundred seconds both make the page: `drawn same`, `drawn raced`
   where something moved between the two, or `drawn diff`, which ends the
   drawing (`why`) until the file is written again, as eight `raced` in a row
-  do. `counts` holds
+  do. The process holds conversations up to `keepMb` (a thirty-second of the
+  memory the kernel may use, 400 MB at least, or what `ROMP_READ_KEEP_MB` says),
+  as it counts them in `heldBytes`, a quarter or so under what they really take:
+  `holds` is how many, and `dropped` how often one was put out for want of room,
+  to be read again when next asked for. A number that keeps growing means they
+  do not fit. One that nothing has asked about for a day is let go in any case. `counts` holds
   `derived` (parts the kernel derived), `answered`, and `same`/`diff` for the
   `tree` (the parsed transcript), the `inputs` (the goal stores, captions,
   names and flags, which it reads from their files too), the `entry` (the
@@ -7095,7 +7100,7 @@ rate reads beside the dollars the CLI records. A model the table lacks is
 priced as the newest model of its family, or the dearest row when no family
 matches, and named once per kernel life in the kernel log and the error center,
 with the row and rates it was priced at; only a date may follow a known id
-(`claude-sonnet-5-6` is not `claude-sonnet-5-5`). The table is kept by hand, so
+(`claude-sonnet-5-7` is not `claude-sonnet-5-6`). The table is kept by hand, so
 each result's per-model dollars from Claude Code are checked against what its
 rates can give that model's tokens at any speed, cache duration and prompt
 length, the model
