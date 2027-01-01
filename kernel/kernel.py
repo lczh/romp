@@ -79609,6 +79609,16 @@ def _turn_end_key(sid, reg=None):
     return (vt or 0) if val in ("waiting", "idle") else 0
 
 
+def _backend_turn_end(sid):
+    """The newest turn end of a session with no SDK registry entry, as its backend keeps it and in that entry's words
+    (CodexBackend.turn_end: who wrote into the turn among them), {} from a backend that keeps none."""
+    ask = getattr(Sessions.backend_for(sid), "turn_end", None)
+    try:
+        return ask(sid) or {} if ask is not None else {}
+    except Exception:
+        return {}
+
+
 def _turn_opener(reg):
     """Who opened the turn `lastStopAt` closed, off the registry entry the Stop hook stamps it on
     beside the settle: "human" (the composer's words, a queued message, a typed follow-up) or
@@ -79616,8 +79626,8 @@ def _turn_opener(reg):
     scheduled prompt; or romp's own nudge, follow-up, notice or relayed mail), decided when the turn
     opened (SdkSession._open_turn_as). Only "human" may buzz (2026-10-11): an SDK registry entry with
     anything else ("unknown", stamped when no open was seen, the field absent, a value the hook never
-    writes) reads "unknown". A session with NO SDK registry entry is a Codex session, whose every turn
-    is a send through romp (Codex never opens a turn itself), and reads "human"."""
+    writes) reads "unknown". A Codex session has no SDK registry entry: its backend says the same of its newest turn end
+    (_backend_turn_end). A session with neither has only turns sent through romp, and reads "human"."""
     if not isinstance(reg, dict) or not reg:
         return "human"
     v = reg.get("lastTurnOpener")
@@ -79798,7 +79808,7 @@ def _turn_notify_tick(now, live_map):
             sid = str(s.get("sid") or "")
             if not sid:
                 continue
-            reg = _thread_reg(sid)                           # one read: the settle and its opener are one Stop-hook write
+            reg = _thread_reg(sid) or _backend_turn_end(sid)   # one read: the settle and its opener are one Stop-hook write
             key = _turn_end_key(sid, reg)
             prev = _TURN_PREV.get(sid)
             _TURN_PREV[sid] = key
@@ -79808,7 +79818,7 @@ def _turn_notify_tick(now, live_map):
                 # first sight this life: a turn end the previous life never saw happened while no kernel was watching. Known
                 # by the memo while this life catches up on its restart, and at any time by the stamp of a Stop hook its host
                 # held (a session re-attached late); the memo keeps a turn end the previous life already filed from being
-                # filed again. Was it the human's? (a Codex session, with no SDK registry, has only turns sent through romp:
+                # filed again. Was it the human's? (a session with no entry of either backend has only turns sent through romp:
                 # its newest end counts)
                 known = disk.get(sid) if disk is not None else None
                 held = bool(reg) and reg.get("lastStopUnwatched") == key

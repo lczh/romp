@@ -808,6 +808,21 @@ class TurnOpenerGate(unittest.TestCase):
         for none in ({}, None):                                        # no SDK registry: a Codex session, every turn a send
             self.assertEqual(km._turn_opener(none), "human", none)
 
+    def test_a_codex_sessions_own_turns_buzz_and_a_letters_do_not(self):
+        # it has no SDK registry entry and no states log: its backend keeps the end (CodexBackend.turn_end); without it none buzzed
+        end, be = {}, type("Codex", (), {"turn_end": lambda self, sid: dict(end) if sid == SID_WEB else {}})()
+        with mock.patch.object(km.Sessions, "backend_for", lambda sid: be):
+            def at(t, opener):
+                end.update(lastStopAt=t, lastTurnOpener=opener, lastHumanStopAt=t if opener == "human" else end.get("lastHumanStopAt", 0))
+                return [e["sid"] for e in self._tick()[0]]
+            self.assertEqual(self._tick()[0], [], "no turn yet")
+            self.assertEqual(at(2000, "human"), [SID_WEB], "the first one is news too: nothing stood before it")
+            self.assertEqual(self._tick()[0], [], "once")
+            self.assertEqual(at(2001, "injected"), [], "a letter from another session opened it")
+            self.assertEqual(at(2002, "human"), [SID_WEB])
+            with mock.patch.object(be.__class__, "turn_end", side_effect=RuntimeError):
+                self.assertEqual(self._tick()[0], [], "a backend that cannot say costs this session's word, not the pass")
+
     def test_the_opener_and_the_settle_come_off_one_registry_read_and_the_gate_precedes_the_claim(self):
         # the pair is ONE Stop-hook write; reading the file twice could pair an older settle with a
         # newer turn's opener (a lost buzz on the race)

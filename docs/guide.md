@@ -515,6 +515,11 @@ Screen**) and open it from there: iOS only lets an installed app receive
 notifications. Tapping a notification brings Romp forward on the session it was
 about.
 
+A finished turn is announced when it was yours: you opened it, or wrote
+something while it ran. One that only another session's mail or a reminder of
+Romp's opened stays silent, and so does one you stopped. This holds for Claude
+and Codex sessions alike.
+
 ## Security and trust
 
 Romp drives agents that run tools and shell commands as you, so reaching its API
