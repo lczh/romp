@@ -334,14 +334,19 @@ The same pass closes a question you answered **in the session it is about**
 one question for you ("May tests run the second step?" on the manager's card,
 "May I run the second step?" on the worker's); you answer where the work is,
 and nothing in the manager's own conversation ever says so. So an open question
-that names another session is also held against what you typed there since it
-was asked, each message beside the end of what that session had just said to
-you, and a small call decides whether one of them answers this very question:
-a bare "yes" or "push" answers what it followed and nothing else, and any doubt
-holds. Only your own typed words count, never mail or romp's lines. It runs in
-that direction alone: the session that needs the answer is the one that got it.
-`blockCheckPeerT` remembers the newest message looked at, so a question is
-looked at once per new message there.
+that names another session is also held against what you typed there, one small
+call for all of a session's questions. Only your own words count, never mail,
+romp's lines or a script's tagged message, and only those sent after the
+question was written (the last thing said in the turn that asked, not the turn's
+start). Each is shown after what that session had said to you by then, so a bare
+"yes" or "push" answers what it followed and nothing else. The model has to name
+the message that answers, and one from before the question or from a session it
+does not name is refused by the code. Any doubt holds. It runs in that direction
+alone: the session that needs the answer is the one that got it. The lift is
+dated just after the block, in the asking session's own time, so that session's
+next question stands; its next status check tells it what you answered and
+where. `blockCheckPeerT` remembers the newest message looked at, so a question
+is looked at once per new message there.
 
 **distiller.** When a top card completes and settles: `BACKGROUND:`
 (re-orientation for a reader who lost the thread) plus `TAKEAWAY:` (the one

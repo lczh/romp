@@ -99,7 +99,23 @@ _RELAY_TURN = {"t": 1, "end": 2, "atoms": [_atom("user", "start on the exporter"
                                          _atom("assistant", "which client should it target?", tools=2)]}
 
 
+def _answered_there():
+    """The same goals, the first one's question answered in the session it names (judge.py _answered_elsewhere)."""
+    nodes = _nodes()
+    nodes[TOP]["log"] = [{"kind": "block", "src": "closer", "why": "May tests run the second step?", "ev_t": 5},
+                         {"kind": "unblock", "src": "unblocker", "why": "answered in tests: the user said yes to the second step", "ev_t": 6}]
+    return nodes
+
+
 class InjectedBodiesSpeakAsTheUser(unittest.TestCase):
+    def test_a_status_check_says_what_was_answered_in_another_session(self):
+        text = km._nudge_bundle_body([TOP, TOP2], _answered_there(), set())
+        self.assertIn('You asked me: "May tests run the second step?" I answered that in the tests session: the user said yes to the second step.', text)
+        self.assertEqual(km._answered_there_text([TOP2], _answered_there()), "")
+        nodes = _answered_there()
+        nodes[TOP]["log"].append({"kind": "block", "src": "closer", "why": "And the third?", "ev_t": 9})
+        self.assertEqual(km._answered_there_text([TOP], nodes), "", "a newer question stands on its own")
+
     def setUp(self):
         self.td = tempfile.TemporaryDirectory()
         self.saved_goaldir, self.saved_state = jd.GOALDIR, jd.STATE
@@ -127,6 +143,7 @@ class InjectedBodiesSpeakAsTheUser(unittest.TestCase):
             # rendered exactly as the recipient session will see it
             "continue button": km._followup_body(TOP, None, km.CONTINUE_TEXT),
             "multi-goal bundle": km._nudge_bundle_body([TOP, TOP2], nodes, set()),
+            "a question answered in another session": km._nudge_bundle_body([TOP, TOP2], _answered_there(), set()),
             "multi-goal bundle (fork)": km._nudge_bundle_body([TOP, TOP2], nodes, {TOP}),
             # the Merge handoff (the user 2026-08-23): a comment thread's discussion folded back into
             # the parent session — the reader has never heard of romp; it must read as the person's

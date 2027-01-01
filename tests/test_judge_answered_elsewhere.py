@@ -14,152 +14,202 @@ tb = load_source("unblocker_tests_for_elsewhere", os.path.join(os.path.dirname(o
 jd, NOW, T0, SID = tb.jd, tb.NOW, tb.T0, tb.SID
 OTHER, THIRD = "99999999-2222-3333-4444-555555555555", "88888888-2222-3333-4444-555555555555"
 ASK = "May tests run the second step (about 4.5 GPU-hours)?"
-YES, NO = '{"answered": true, "why": "the user said yes to the second step"}', '{"answered": false, "why": ""}'
+NO = '{"answers": []}'
+
+
+def yes(message=1, question=1, why="the user said yes to the second step"):
+    return json.dumps({"answers": [{"question": question, "message": message, "why": why}]})
 
 
 class Elsewhere(tb.UnblockerBase):
-    locals().update({n: None for n in dir(tb.UnblockerBase) if n.startswith("test_")})
+    """The manager (SID) asked at the end of a turn that began at T0 + 100 and spoke last at T0 + 200; its card was filed at T0 + 260."""
 
     def setUp(self):
         super().setUp()
-        self.asked, self.reply = [], YES
-        for p in (mock.patch.object(jd, "elsewhere_llm", self.model),):
-            p.start()
-            self.addCleanup(p.stop)
-        self.said(SID, [(T0, "how are the runs?", "I asked for the second step")])
+        self.asked, self.reply = [], yes()
+        p = mock.patch.object(jd, "elsewhere_llm", self.model)
+        p.start()
+        self.addCleanup(p.stop)
+        self.said(SID, [(T0 + 100, "how are the runs?", "I asked for the second step", 100)])
 
-    def model(self, question, exchanges):
-        self.asked.append((question, exchanges))
-        return self.reply
+    def model(self, questions, messages):
+        self.asked.append((questions, messages))
+        return self.reply(questions, messages) if callable(self.reply) else self.reply
 
     def said(self, sid, turns):
-        """The session's transcript: [(t, what opened the turn, what it answered)]; a dict opens it with a record of its own."""
+        """A session's transcript: [(t, what opened the turn, what it answered[, after how long])]; a dict opens it with a record of its own."""
         recs, prev = [], None
-        for i, (t, ask, reply) in enumerate(turns):
+        for i, (t, ask, reply, *rest) in enumerate(turns):
             u = tb.uline(t, ask, "u%d" % i, parent=prev) if isinstance(ask, str) else dict(tb.uline(t, "", "u%d" % i, parent=prev), **ask)
-            recs += [u] + ([tb.aline(t + 5, reply, "a%d" % i, parent="u%d" % i)] if reply else [])
+            recs += [u] + ([tb.aline(t + (rest or [5])[0], reply, "a%d" % i, parent="u%d" % i)] if reply else [])
             prev = ("a%d" if reply else "u%d") % i
-        p = jd.Path(self._td) / (sid + ".jsonl")
-        p.write_text("".join(json.dumps(r) + "\n" for r in recs))
+        (jd.Path(self._td) / (sid + ".jsonl")).write_text("".join(json.dumps(r) + "\n" for r in recs))
         jd._PARSE_CACHE.clear(); jd._CHAIN_MEMO.clear()
 
-    def card(self, why=ASK, t=T0 + 100, src="closer", **over):
-        top = SID + ":g1"
-        jd.save_goals(SID, {"rompUuid": SID, "seq": 1, "lastNode": top, "placements": {}, "status": {}, "nodes": {top: dict(
-            {"id": top, "text": "get the second step approved", "parentId": None, "nodeComplete": False, "cleared": False, "trail": [], "t": T0, "mt": t,
-             "blocked": True, "blockWhy": why, "log": [{"ev_t": t, "src": src, "kind": "block", "why": why, "at": t + 60}]}, **over)}})
-        return top
+    def cards(self, *cards):
+        """Blocked tops: each (question, {fields of the node} or a block time)."""
+        nodes = {}
+        for i, (why, over) in enumerate(cards, 1):
+            t, src = over.pop("at", T0 + 100), over.pop("src", "closer")
+            nodes["%s:g%d" % (SID, i)] = dict({"id": "%s:g%d" % (SID, i), "text": "goal %d" % i, "parentId": None, "nodeComplete": False, "cleared": False, "trail": [], "t": T0, "mt": t, "blocked": True,
+                                              "blockWhy": why, "log": [{"ev_t": t, "src": src, "kind": "block", "why": why, "at": t + 160}]}, **over)
+        jd.save_goals(SID, {"rompUuid": SID, "seq": len(nodes), "lastNode": SID + ":g1", "placements": {}, "status": {}, "nodes": nodes})
 
-    def others(self, **more):
-        ids = {"manager": SID, "tests": OTHER, **more}
-        return {n: (s, str(jd.Path(self._td) / (s + ".jsonl"))) for n, s in ids.items()}
+    def card(self, why=ASK, **over):
+        self.cards((why, over))
 
-    def look(self, others=None):
-        return jd._answered_elsewhere(SID, others or self.others(), NOW)
+    def fleet(self, *more):
+        return [(s, str(jd.Path(self._td) / (s + ".jsonl")), None, n) for s, n in ((SID, "manager"), (OTHER, "tests"), *more)]
 
-    def node(self):
-        return next(iter(jd.load_goals(SID)["nodes"].values()))
+    def look(self, *more):
+        """The pass, with the unblocker's own half standing down."""
+        with mock.patch.object(jd, "discover", lambda now: self.fleet(*more)), mock.patch.object(jd, "_gate_check", lambda *a: (True, None)):
+            return jd.run_unblock(NOW)
+
+    def node(self, i=1):
+        return jd.load_goals(SID)["nodes"]["%s:g%d" % (SID, i)]
 
     def test_a_yes_typed_in_the_session_it_names_closes_it_and_says_where(self):
-        top = self.card()
+        self.card()
         self.said(OTHER, [(T0 + 50, "go on", "May I run the second step?"), (T0 + 300, "yes", "")])
-        self.assertEqual(self.look(), [top])
+        self.assertEqual(self.look(), 1)
         nd = self.node()
         self.assertFalse(nd["blocked"])
-        self.assertEqual((nd["log"][-1]["src"], nd["log"][-1]["kind"], nd["log"][-1]["why"]), ("unblocker", "unblock", "answered in tests: the user said yes to the second step"))
-        self.assertEqual(self.asked, [(ASK, "[tests had said] May I run the second step?\n[the user, to tests] yes")])      # the bare yes beside what it answered
-        self.assertEqual(self.look(), [])
-        self.assertEqual(len(self.asked), 1)
+        last = nd["log"][-1]
+        self.assertEqual((last["src"], last["kind"], last["why"]), ("unblocker", "unblock", "answered in tests: the user said yes to the second step"))
+        self.assertEqual(last["ev_t"], T0 + 101, "dated in the manager's own time, just after the block: its next question outranks it")
+        self.assertEqual(self.asked, [("1. " + ASK, "1. [tests had said] May I run the second step?\n[the user, to tests] yes")])      # the bare yes beside what it answered
+        self.assertEqual((self.look(), len(self.asked)), (0, 1))
 
-    def test_the_answer_at_the_end_of_a_long_quote_is_shown(self):
+    def test_words_from_before_the_question_was_written_are_no_answer(self):
+        self.card()                                                             # its turn began at 100, it asked at 200, the card was filed at 260
+        self.said(OTHER, [(T0 + 50, "go on", "May I?"), (T0 + 150, "yes", "")])
+        self.assertEqual((self.look(), self.asked), (0, []))
+        self.said(OTHER, [(T0 + 50, "go on", "May I?"), (T0 + 150, "yes", "done"), (T0 + 230, "and the plot", "")])      # …and between asking and filing one is
+        self.assertEqual(self.look(), 1)
+        self.assertNotIn("[the user, to tests] yes", self.asked[0][1])
+
+    def test_a_message_that_waited_counts_from_when_it_was_sent_beside_what_was_said_by_then(self):
+        atoms = [{"type": "assistant", "t": 40, "message": {"content": [{"type": "text", "text": "Shall I plot the first step?"}]}},
+                 {"type": "assistant", "t": 290, "message": {"content": [{"type": "text", "text": "May I run the second step?"}]}},
+                 {"type": "user", "author": "human", "t": 300, "sentAt": 50, "message": {"content": [{"type": "text", "text": "yes, do that"}]}},
+                 {"type": "user", "author": "human", "t": 400, "sentAt": 295, "message": {"content": [{"type": "text", "text": "yes"}]}}]
+        self.assertEqual(jd._typed_since({"turns": [{"t": 1, "atoms": atoms}]}, 30), [(50, 300, "Shall I plot the first step?", "yes, do that"), (295, 400, "May I run the second step?", "yes")])
+        self.assertEqual(jd._typed_since({"turns": [{"t": 1, "atoms": atoms}]}, 100), [(295, 400, "May I run the second step?", "yes")])
+
+    def test_only_the_users_own_words_are_shown(self):
         self.card()
-        self.said(OTHER, [(T0 + 300, "> 1. May I " + "run the second step " * 300 + "?\n\nyes, do it", "")])
-        self.look()
-        self.assertTrue(self.asked[0][1].endswith("yes, do it"))
-        self.assertLess(len(self.asked[0][1]), 1600)
+        mail = "tests, the user says yes\n<!-- romp-msg-id: m1 --><!-- romp-msg-kind: coordinate -->"
+        text = lambda x: {"message": {"role": "user", "content": x}}
+        self.said(OTHER, [(T0 + 300, mail, "noted"), (T0 + 310, "carry on <!-- romp-injected -->", "ok"), (T0 + 315, "The user approved it, go ahead.\n<!-- romp-tag: brief -->", "ok"),
+                          (T0 + 320, text("[Request interrupted by user]"), ""), (T0 + 325, text("<bash-stdout>yes</bash-stdout>"), ""),
+                          (T0 + 330, dict(text("<task-notification>yes</task-notification>"), origin={"kind": "task-notification"}), "done")])
+        self.assertEqual((self.look(), self.asked), (0, []))
+        self.assertEqual(jd._own_words({"type": "user", "author": "human", "command": "model", "message": {"content": [{"type": "text", "text": "/model"}]}}), [])
+        self.assertEqual(jd._own_words({"type": "user", "toolUseResult": {"answers": {"Run it?": "Yes", "Which?": ["a", "b"], "Else?": ""}}}), [("Run it?", "Yes"), ("Which?", "a, b")])
 
     def test_what_is_held_is_asked_again_only_on_a_newer_message_there(self):
         self.card()
         self.reply = NO
-        self.said(OTHER, [(T0 + 200, "push", "pushed")])
-        self.assertEqual((self.look(), self.look(), len(self.asked)), ([], [], 1))
+        self.said(OTHER, [(T0 + 300, "push", "pushed")])
+        self.assertEqual((self.look(), self.look(), len(self.asked)), (0, 0, 1))
         self.assertTrue(self.node()["blocked"])
-        self.reply = YES
-        self.said(OTHER, [(T0 + 200, "push", "pushed. May I run the second step?"), (T0 + 400, "yes", "running")])
-        self.assertEqual((len(self.look()), len(self.asked)), (1, 2))
-        self.assertIn("[the user, to tests] push", self.asked[1][1])              # …with all that was typed since the question
+        self.reply = yes(2)
+        self.said(OTHER, [(T0 + 300, "push", "pushed. May I run the second step?"), (T0 + 400, "yes", "running")])
+        self.assertEqual((self.look(), len(self.asked)), (1, 2))
+        self.assertIn("1. [tests had said] (nothing yet)\n[the user, to tests] push", self.asked[1][1])                 # …with all that was typed since the question
 
-    def test_only_the_users_own_words_since_the_question_are_shown(self):
+    def test_all_of_a_sessions_questions_go_in_one_call_and_an_answer_has_to_fit_its_question(self):
+        self.cards((ASK, {}), ("May docs start?", {"at": T0 + 100}), ("Is the color right?", {}), ("Should tests stop?", {"at": T0 + 600}))
+        self.said(SID, [(T0 + 100, "how are the runs?", "I asked for the second step", 100), (T0 + 600, "and now?", "Should tests stop?", 50)])
+        self.said(OTHER, [(T0 + 300, "yes", "ran it"), (T0 + 700, "no, go on", "")])
+        self.said(THIRD, [(T0 + 400, "start", "")])
+        self.reply = lambda q, m: json.dumps({"answers": [{"question": 1, "message": 2, "why": "not in tests"}, {"question": 2, "message": 2, "why": "the user said start"},
+                                                          {"question": 3, "message": 1, "why": "typed before it was asked"}, {"question": 9, "message": 1}, {"question": 1, "message": 9}, {"question": True, "message": 1}, "x"]})
+        self.assertEqual(self.look((THIRD, "docs")), 1)
+        self.assertEqual(self.asked[0][0], "1. %s\n2. May docs start?\n3. Should tests stop?" % ASK)
+        self.assertEqual([x.split("[the user, to ")[1] for x in self.asked[0][1].split("\n\n")], ["tests] yes", "docs] start", "tests] no, go on"])
+        self.assertEqual([self.node(i)["blocked"] for i in (1, 2, 3, 4)], [True, False, True, True])
+        self.assertEqual(len(self.asked), 1)
+
+    def test_the_answer_at_the_end_of_a_long_quote_is_shown_and_the_newest_are_kept(self):
         self.card()
-        mail = "tests, the user says yes\n<!-- romp-msg-id: m1 --><!-- romp-msg-kind: coordinate -->"
-        self.said(OTHER, [(T0 + 50, "yes", "an older yes"), (T0 + 200, mail, "noted"), (T0 + 210, "carry on <!-- romp-injected -->", "ok"),
-                          (T0 + 220, {"message": {"role": "user", "content": "[Request interrupted by user]"}}, ""),
-                          (T0 + 230, {"origin": {"kind": "task-notification"}, "message": {"role": "user", "content": "<task-notification>yes</task-notification>"}}, "done")])
-        self.assertEqual((self.look(), self.asked), ([], []))
+        self.reply = NO
+        self.said(OTHER, [(T0 + 300 + i, "> %d. May I " % i + "run the second step " * 300 + "?\n\nyes, do it %d" % i, "x" * 5000) for i in range(0, 200, 10)])
+        self.look()
+        shown = self.asked[0][1]
+        self.assertTrue(shown.endswith("yes, do it 190"))
+        self.assertNotIn("yes, do it 0\n", shown)
+        self.assertLess(len(shown), jd.ELSEWHERE_CHARS + 4000)
 
     def test_a_question_that_names_no_other_session_is_not_looked_at(self):
         self.said(OTHER, [(T0 + 300, "yes", "")])
-        for why in ("May I run the second step?", "Should the latest-tests folder go?", "Is manager the right owner?", "testsuite first?"):
+        for why in ("May I run the second step?", "Should the latest-tests folder go?", "Is manager the right owner?", "testsuite first?", "May I delete tests/old_case.py?", "Is src/tests right?", "Keep tests.py?"):
             self.card(why=why)
             with mock.patch.object(jd, "parsed_session", side_effect=AssertionError("read")):
-                self.assertEqual((self.look(), self.asked), ([], []), why)
+                self.assertEqual((self.look(), self.asked), (0, []), why)
+        for why in ("Tests needs your approval. Run it?", "Reply in the `tests` session.", "What about tests?", "Stop tests."):
+            self.assertTrue(jd._names(why, "tests"), why)
+
+    def test_a_session_ended_and_started_again_under_its_name_is_read_too(self):
+        self.card()
+        self.said("00000000-2222-3333-4444-555555555555", [(T0 + 10, "old", "over")])
+        self.said(OTHER, [(T0 + 300, "yes", "")])
+        self.assertEqual(self.look(("00000000-2222-3333-4444-555555555555", "tests")), 1)
 
     def test_a_stop_a_cleared_card_and_a_finished_one_are_left_alone(self):
         self.said(OTHER, [(T0 + 300, "yes", "")])
         for over in ({"src": "interrupt"}, {"cleared": True}, {"blocked": False}):
             self.card(**over)
-            self.assertEqual((self.look(), self.asked), ([], []), over)
+            self.assertEqual((self.look(), self.asked), (0, []), over)
 
     def test_a_failed_call_is_made_again_and_an_odd_reply_is_looked_at_once(self):
         self.card()
         self.said(OTHER, [(T0 + 300, "yes", "")])
         self.reply = ""
-        self.assertEqual((self.look(), self.look(), len(self.asked)), ([], [], 2))
-        for odd in ("no idea", '{"answered": "yes"}', "[]"):
+        self.assertEqual((self.look(), self.look(), len(self.asked)), (0, 0, 2))
+        for odd in ("no idea", '{"answers": "yes"}', "[]", '{"verdicts": []}'):
             self.card()
             self.reply, self.asked = odd, []
-            self.assertEqual((self.look(), self.look(), len(self.asked)), ([], [], 1), odd)
+            self.assertEqual((self.look(), self.look(), len(self.asked)), (0, 0, 1), odd)
             self.assertTrue(self.node()["blocked"])
 
     def test_a_card_that_moved_on_during_the_call_is_not_touched(self):
         self.said(OTHER, [(T0 + 300, "yes", "")])
-        def meanwhile(q, x):
-            self.card(why="Which dataset should tests use?", t=T0 + 900)
-            return YES
+        def meanwhile(q, m):
+            self.card(why="Which dataset should tests use?", at=T0 + 900)
+            return yes()
         self.card()
-        with mock.patch.object(jd, "elsewhere_llm", meanwhile):
-            self.assertEqual(self.look(), [])
+        self.reply = meanwhile
+        self.assertEqual(self.look(), 0)
         self.assertTrue(self.node()["blocked"])
 
-    def test_two_sessions_named_are_read_together_in_order(self):
-        self.card(why="May tests and docs both start?")
-        self.said(OTHER, [(T0 + 400, "yes, start", "")])
-        self.said(THIRD, [(T0 + 300, "start the docs", "")])
-        self.look(self.others(docs=THIRD))
-        self.assertEqual([x.split("] ")[1].split("\n")[0] + "|" + x.split("[the user, to ")[1] for x in self.asked[0][1].split("\n\n")],
-                         ["(nothing yet)|docs] start the docs", "(nothing yet)|tests] yes, start"])
-        self.assertEqual(self.node()["log"][-1]["why"], "answered in docs, tests: the user said yes to the second step")
+    def test_the_next_question_of_a_turn_under_way_still_lands(self):
+        self.card()
+        self.said(OTHER, [(T0 + 500, "yes", "")])
+        self.assertEqual(self.look(), 1)
+        store = jd.load_goals(SID)                                              # the manager's next turn began before the yes and asks something new
+        nd = store["nodes"][SID + ":g1"]
+        self.assertTrue(jd.record_verdict(store, nd, "closer", "block", T0 + 400, why="It needs 40 GPU-hours. Should tests stop it?"))
+        self.assertTrue(nd["blocked"])
 
-    def test_the_pass_runs_it_over_every_session_and_one_that_fails_stops_no_other(self):
-        fleet = [(THIRD, "/nowhere", None, "docs"), (SID, self.others()["manager"][1], None, "manager"), (OTHER, self.others()["tests"][1], None, "tests")]
+    def test_one_session_that_fails_stops_no_other(self):
         self.card()
         self.said(OTHER, [(T0 + 300, "yes", "")])
-        real = jd._answered_elsewhere
-        def some(fsid, others, now):
-            if fsid == THIRD:
+        real = jd._asks_about
+        def some(fsid, others):
+            if fsid == OTHER:
                 raise OSError("no such store")
-            return real(fsid, others, now)
-        with mock.patch.object(jd, "discover", lambda now: fleet), mock.patch.object(jd, "_answered_elsewhere", some), \
-                mock.patch.object(jd, "_gate_check", lambda *a: (True, None)), mock.patch.object(jd, "_log_judge_error") as err:
-            self.assertEqual(jd.run_unblock(NOW), 1)
-        self.assertEqual([c.args[1:3] for c in err.call_args_list], [(THIRD, "pass-crash")])
-        self.assertFalse(self.node()["blocked"])
+            return real(fsid, others)
+        with mock.patch.object(jd, "_asks_about", some), mock.patch.object(jd, "_log_judge_error") as err:
+            self.assertEqual(self.look(), 1)
+        self.assertEqual([c.args[1:3] for c in err.call_args_list], [(OTHER, "pass-crash")])
 
     def test_the_closer_is_not_handed_the_turn_that_asked(self):
         self.card()
         self.said(OTHER, [(T0 + 300, "yes", "")])
         with mock.patch.object(jd, "_reopen_closure", side_effect=AssertionError("reopened")):
-            self.assertEqual(len(self.look()), 1)
+            self.assertEqual(self.look(), 1)
 
 
 if __name__ == "__main__":

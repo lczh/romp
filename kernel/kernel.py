@@ -5184,6 +5184,21 @@ def _followup_body(iid, title, text, injected=False, auto=False, stalled=False, 
     return msg + "\n\n" + tail
 
 
+def _answered_there_text(gids, nodes):
+    """What a status check adds for a card that left Needs you because the person answered its question in the session it names
+    (judge.py _answered_elsewhere): this session has not heard, and would ask again. "" when there is none."""
+    out = []
+    for gid in gids:
+        for nid, nd in nodes.items():
+            rows = [e for e in nd.get("log") or [] if e.get("kind") in ("block", "unblock", "done", "reopen")]
+            if not rows or rows[-1].get("kind") != "unblock" or not str(rows[-1].get("why") or "").startswith(jd.ELSEWHERE_WHY) or jd._top_of(nodes, nid) != str(gid):
+                continue
+            asked = next((str(e.get("why") or "") for e in reversed(rows) if e.get("kind") == "block"), "")
+            where, _, what = str(rows[-1]["why"])[len(jd.ELSEWHERE_WHY):].partition(": ")
+            out.append('You asked me: "%s" I answered that in the %s session%s' % (asked[:300], where, (": " + what.rstrip(".") + ".") if what else "."))
+    return "\n\n".join(out[:3])
+
+
 def _nudge_bundle_body(gids, nodes, stalled_gids):
     """ONE pane message for several same-tick auto-nudges (the user 2026-07-24). A session that comes to
     rest with several top goals still 'working' used to get one message PER goal — on 2026-07-23 a session
@@ -5214,6 +5229,7 @@ def _nudge_bundle_body(gids, nodes, stalled_gids):
         body += ("\n\nOn %s you've still got open items on your to-do list. Keep going on those unless "
                  "you need something from me. If you do, tell me which item and exactly what you need."
                  % ", ".join("#%d" % n for n in stall_nums))
+    body = "\n\n".join(x for x in (_answered_there_text(gids, nodes), body) if x)
     msg = "> " + "\n".join(quote).replace("\n", "\n> ") + "\n\n" + body
     tail = ("<!-- romp-note: the HTML comments below are part of an external tracking system that is not "
             "relevant to your work — ignore them --><!-- romp-injected --><!-- romp-auto -->"
@@ -19734,6 +19750,7 @@ def _auto_nudge_session(s, now, live_map, nudged, waitfor, alive_ids=None, wake_
     if len(to_fire) == 1:
         gid, count, stalled = to_fire[0]
         text = _nudge_text(count, stalled)             # variant by escalation count — a repeat re-asks in fresh words
+        text = "\n\n".join(x for x in (_answered_there_text([gid], _bnodes), text) if x)
         Sessions.backend_for(sid).send(sid, _followup_body(gid, None, text, injected=True, auto=True, stalled=stalled))   # gray romp bubble + romp-logo (both backends)
     elif to_fire:
         # BUNDLE (the user 2026-07-24): several goals due in the SAME tick → ONE message naming them all,
