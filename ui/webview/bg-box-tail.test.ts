@@ -33,5 +33,5 @@ test("the box's rows read that set: a tracked task offers Stop only while it run
 test("the kernel's deltas carry the set when it moved, on both wires", () => {
   const n = (KERNEL.match(/if _chat_bgt_rides\(c, sid, m\):[^\n]*\n\s*tail\["bgTasks"\] = m\.get\("bgTasks"\)/g) || []).length;
   assert.equal(n, 2, "the uuid wire's delta and the index wire's");
-  assert.match(KERNEL, /"bgt": _chat_bgt_digest\(m\)\}/, "the view record keeps the set the page holds");
+  assert.match(KERNEL, /"bgt": _chat_bgt_digest\(m\),/, "the view record keeps the set the page holds");
 });

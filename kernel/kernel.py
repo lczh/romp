@@ -25177,7 +25177,11 @@ def _auth_both():
     one this box cannot bill: _auth_avail) and rides the status payload for older clients only. Cheap
     per-push: _claude_account and helper_source's settings reads are both mtime-cached, and the key is an
     attribute read."""
-    return _auth_key_present() and bool(_claude_account()) and jd._cred.helper_source() != "managed"
+    try:
+        managed = jd._cred.helper_source() == "managed"
+    except jd._cred.CredentialError:
+        managed = False                       # the settings cannot be read just now: as in _auth_avail, and no tab's build fails for it
+    return _auth_key_present() and bool(_claude_account()) and not managed
 
 
 def _auth_avail():
@@ -50444,6 +50448,7 @@ def _goal_tree_walk(sid, gstore, seg_trig=None, seg_work=None, anchors=True):
     g_agent_open = _agent_open_set(gnodes, gkids)   # authoritative-open subtree → never 'done' (mirrors build_feed / the judge)
     focus = gstore.get("lastNode") if gstore is not None else None
     tree = []
+    cold = {}                                             # the nodes these turns do not place, with what the table says of each (_ledger_placed)
 
     def _cleared(cid):
         cn = gnodes.get(cid)
@@ -50533,6 +50538,8 @@ def _goal_tree_walk(sid, gstore, seg_trig=None, seg_work=None, anchors=True):
         # BY UUID — the SAME anchors build_feed gives its cards — so the ledger and the feed for one node
         # land identically, replacing the ledger's old nearest-time landing. promptAnchorUuid → the minting
         # user message (text zone); anchorUuid → the newest trail segment (mark + time zones).
+        if anchors and seg_work.get(_seg_key((nd.get("trail") or [None])[-1])) is None:
+            cold[nid] = _node_anchor_last.get(nid)        # before it is read: one that lands between counts as news
         _pa, _wa = _node_anchor_uuids(nd, seg_trig, seg_work, sid=sid) if anchors else (None, None)   # no anchors without the parse: a provisional row's nodes carry none
         tree.append({"id": nid, "text": nd["text"], "depth": depth,
                      "done": explicit or derived, "derived": derived, "cleared": clr,
@@ -50558,6 +50565,8 @@ def _goal_tree_walk(sid, gstore, seg_trig=None, seg_work=None, anchors=True):
     _live_roots = [{"text": nd["text"], "t": nd.get("mt", nd.get("t", 0))}
                    for nid, nd in gnodes.items()
                    if nd.get("parentId") is None and (nd.get("text") or "").strip()]
+    if anchors:
+        _node_anchor_cold[sid] = cold
     return tree, _live_roots
 
 
@@ -52348,11 +52357,11 @@ def build_session(sid, now, live_map=None, path_override=None, tail_cap_t=None, 
     fold = _fold_tasks(session, sid)                  # the transcript's own task record: feeds the store
     todo = _read_task_store(_fsid, fold)              # content join for team-named interactive stores
     if todo is None:                                  # authoritative store unreadable — never silently fold
-        if fold and any(t["status"] not in ("completed", "cancelled") for t in fold):
+        if fold and any(t["status"] not in _TASK_DONE_STATUSES for t in fold):
             events.append({"kind": "todo", "tasks": [],
                            "error": "Can't read Claude's task store (~/.claude/tasks) for this session, "
                                     "so the to-do list can't be shown accurately."})
-    elif any(t["status"] not in ("completed", "cancelled") for t in todo):
+    elif any(t["status"] not in _TASK_DONE_STATUSES for t in todo):
         events.append({"kind": "todo", "tasks": todo})
     # The queued indicator (computed above, before the live merge) appends LAST — at the bottom by the
     # composer, like the old TS kernel — so it's visible instead of vanishing (the user 2026-06-15;
@@ -62409,6 +62418,26 @@ _node_anchor_rev = {}    # sid → how many times _node_anchor_last CHANGED for 
 #                          ledger memo's key for the table (build_session). Bumped AFTER the entry is written,
 #                          so a reader that took the rev before its walk and stored it misses on the next build
 #                          whenever a resolve landed during the walk, and can never serve the pre-resolve tree.
+_node_anchor_cold = {}   # sid → {node id: what the chat's last walk found in the table for it}, of the nodes its own turns did not place
+_ledger_placed_memo = {}   # sid → (the tree, what moved, the tree with it)
+
+
+def _ledger_placed(sid, ledger):
+    """A chat's ledger for the Outline, with the places the feed has found since that chat was built. A chat is built before the feed, and
+    from its render floor on: its walk places the goals of its recent turns alone and takes the older ones from the table
+    (_node_anchor_last), which the feed fills from the whole transcript a moment later. After a restart the rows of a quiet session had no
+    place, until it was built for another reason, and a click on one went by time (2027-01-01: 649 of 729 rows, 565 of them placed on the
+    feed). They are filled in here, as the list is sent. The chat is not built for it: a build more for each tab, and a tab nobody watches
+    would have been put to rest for it, with no places at all."""
+    cold = _node_anchor_cold.get(sid)
+    moved = {i: now for i, was in list(cold.items()) if (now := _node_anchor_last.get(i)) != was and now} if cold else None
+    if not moved or not ledger:
+        return ledger
+    tree, hit = ledger.get("tree") or [], _ledger_placed_memo.get(sid)
+    if hit is None or hit[0] is not tree or hit[1] != moved:
+        placed = [dict(r, promptAnchorUuid=r.get("promptAnchorUuid") or v[0], anchorUuid=v[1]) if (v := moved.get(r["id"])) else r for r in tree]
+        hit = _ledger_placed_memo[sid] = (tree, moved, placed)
+    return dict(ledger, tree=hit[2])
 
 
 def _node_anchor_uuids(nd, seg_trig, seg_work, sid=None):
@@ -62457,6 +62486,10 @@ def _node_anchor_uuids(nd, seg_trig, seg_work, sid=None):
     work = seg_work.get(_seg_key(anchor_seg))
     nid = nd.get("id")
     if work is not None:
+        held = _node_anchor_last.get(nid) if nid else None
+        if sid is not None and prompt is None and held and held[1] == work and not jd.junk_quote(nd.get("quote")):
+            prompt = held[0]      # a chat's own turns, and the goal began below its floor: written as None here and with its message by the
+            #                       feed, each made the other derive again. Not where the feed asks (no sid): the Rust side answers that too
         if nid and _node_anchor_last.get(nid) != (prompt, work):
             _node_anchor_last[nid] = (prompt, work)      # the entry first, then the revision (see _node_anchor_rev)
             if sid is not None:
@@ -65953,9 +65986,24 @@ def _chat_view_key(m, end):
     """The view a client holds of session `m` once a frame cut from it lands: `end` (the key the list's last event carries on
     the uuid wire, the list's length on the index wire), the status, the notify / hideFromFeed / postalServiceOff flags, the
     build's watermark and the background box's task set (_chat_bgt_digest), every field an empty-suffix tail carries besides
-    its anchor, the bell's raw override (notifyRaw) among them. A string, compared whole."""
+    its anchor, the bell's raw override (notifyRaw) among them, and where the session works (_chat_place). A string, compared whole."""
     return json.dumps([end, m.get("status"), m.get("notify"), m.get("hideFromFeed"), m.get("postalServiceOff"), m.get("wm"),
-                       _chat_bgt_digest(m), m.get("notifyRaw")], sort_keys=True, default=str)
+                       _chat_bgt_digest(m), m.get("notifyRaw"), _chat_place(m)], sort_keys=True, default=str)
+
+
+_CHAT_PLACE = ("cwd", "gitBranch", "workTree", "githubRepo", "branches", "mailOffWhy")
+
+
+def _chat_place(m):
+    """Where a session works, as the page's status bar, tab tooltip and pull-request links read it: its directory, branch, work tree and
+    repository, the forks that left it, and why its mail is off. Until 2027-01-01 only a full frame carried these, which a page gets when it
+    connects and hardly again: a page open for days kept the branch and the work tree of the day it was opened."""
+    return {k: m.get(k) for k in _CHAT_PLACE}
+
+
+def _chat_place_rides(c, sid, m):
+    """Whether a delta to client `c` must carry them: what the page holds (the view record's) is another, or nothing records it."""
+    return json.dumps(_chat_place(m), sort_keys=True, default=str) != ((c.get("echatView") or {}).get(sid) or {}).get("place")
 
 
 _BGT_MEMO = {}   # id(a build's bgTasks) -> (that object, its digest): one digest per build, however many clients and sends read it
@@ -66007,7 +66055,8 @@ def _chat_view_note(c, sid, m, evs, end, anchor=None):
         if i is not None:
             after = tuple((_event_key(e), _chat_ev_digest(e)) for e in evs[i + 1:])
     c.setdefault("echatView", {})[sid] = {"view": _chat_view_key(m, end), "anchor": anchor, "after": after,
-                                          "bgt": _chat_bgt_digest(m)}   # the background box's set the page now holds (_chat_bgt_rides)
+                                          "bgt": _chat_bgt_digest(m),   # the background box's set the page now holds (_chat_bgt_rides)
+                                          "place": json.dumps(_chat_place(m), sort_keys=True, default=str)}   # and where the session works (_chat_place_rides)
 
 
 def _chat_skip_held(c, sid, evs, start):
@@ -70080,6 +70129,8 @@ def _send_chat_proto2(c, m, ms, change_from, led_changed, st, pc):
                         tail["ledger"] = m.get("ledger")
                     if _chat_bgt_rides(c, sid, m):    # the background box's set moved: the rows follow it (_chat_bgt_digest)
                         tail["bgTasks"] = m.get("bgTasks")
+                    if _chat_place_rides(c, sid, m):  # the session works elsewhere now: the status bar follows it
+                        tail.update(_chat_place(m))
                     _send_client(c, ("chat", sid), tail, kind="delta")
                 st[sid] = {"first": pc["first"], "last": _last_anchor(evs)}
                 _chat_view_note(c, sid, m, evs, _event_key(evs[-1]), anchor=st[sid]["last"])
@@ -70365,6 +70416,8 @@ def _send_chat_locked(c, m, ms, change_from, led_changed):
                 tail["ledger"] = m.get("ledger")
             if _chat_bgt_rides(c, sid, m):            # the background box's set moved: the rows follow it (_chat_bgt_digest)
                 tail["bgTasks"] = m.get("bgTasks")
+            if _chat_place_rides(c, sid, m):          # the session works elsewhere now: the status bar follows it
+                tail.update(_chat_place(m))
             _send_client(c, ("chat", sid), tail, kind="delta")   # the chat's delta form, for /perf's sends split
         _chat_view_note(c, sid, m, evs, total)
         st[sid] = (pc[0], pc[1])                       # same tail base, now caught up through `total`
@@ -74537,7 +74590,7 @@ def _push(targets, connect=False, live_map=None, only=None):
                 # and timeline merge every alive session, tab or not)
                 for sid in list(_ledger_memo):
                     if sid not in keep:
-                        _ledger_memo.pop(sid, None)
+                        _ledger_memo.pop(sid, None); _node_anchor_cold.pop(sid, None); _ledger_placed_memo.pop(sid, None)
                         _chat_memo_bump(_ledger_memo_stats, "evict")
                 for sid in list(_task_fold_memo):
                     if sid not in keep:
@@ -74602,7 +74655,7 @@ def _push(targets, connect=False, live_map=None, only=None):
                                     # attach the archived-completed TOP tasks so the Fleet's "Show completed"
                                     # can surface a finished+archived session (the user 2026-06-27); cached, so
                                     # ~free. The client renders them only when the toggle is on.
-                                    "ledger": ({**m["ledger"], "archivedTops": _fleet_archived_tops(m["id"])}
+                                    "ledger": ({**_ledger_placed(m["id"], m["ledger"]), "archivedTops": _fleet_archived_tops(m["id"])}
                                                if isinstance(m.get("ledger"), dict)
                                                else m.get("ledger"))} for m in chat_sessions]
                 _bo = {s["sid"]: i for i, s in enumerate(build_order)}
