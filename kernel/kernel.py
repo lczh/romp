@@ -69054,7 +69054,8 @@ def _chat_history_page(sid, lo, hi, now, sess=None, live_map=None, sig=None, sta
         _page_dep_scope.rec = None
     evs = (page or {}).get("events") or []
     rec = _page_live_record(sid, evs, notes, _nrev) if sig is not None else None
-    # before the lock: a page of a megabyte would hold every other reader. One the Rust side made came with its size, all but what was added here
+    # before the lock: a page of a megabyte would hold every other reader. One the Rust side made came with its size, near enough:
+    # the prompts twice, and without what was added here
     nbytes = (page or {}).get("bytes") or len(json.dumps(evs)) if sig is not None else 0
     with _page_lock:
         _PAGE_STATS["renderMs"] += (time.monotonic() - t0) * 1000

@@ -170,7 +170,7 @@ class Pages(cf.Finished):
             self.assertEqual(json.dumps(page(), sort_keys=True), json.dumps(first, sort_keys=True))
         self.assertEqual(n(), {"page same": 2, "page made": 11})
         size = next(iter(km._PAGE_CACHE.values()))[1]
-        self.assertTrue(.5 < size / len(json.dumps(first)) <= 1, "its size is known without writing it out again")
+        self.assertTrue(.5 < size / len(json.dumps(first)) < 1.5, "its size is known, near enough, without writing it out again")
         for _ in range(15):
             page(warm=False)
         self.assertEqual(n(), {"page same": 2, "page made": 26}, "a reader's is not held up by a comparison")
