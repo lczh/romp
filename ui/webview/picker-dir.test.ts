@@ -50,7 +50,7 @@ test("renderPicker no longer refills a recent-dirs list — the completer owns s
 
 test("a session carries cwd, shown on the statusline just left of the mode/model/effort controls", () => {
   assert.match(RENDER, /interface Session \{[^}]*cwd\?: string/);
-  assert.match(RENDER, /cwd: msg\.cwd \?\? \(prev \? prev\.cwd : ""\)/);
+  assert.match(RENDER, /cwd: \("cwd" in msg\) \? \(msg\.cwd \|\| ""\) : \(prev \? prev\.cwd : ""\)/);
   // a status-dir element (basename; full path on hover + click-to-open via asFolderLink), appended BEFORE
   // #spinner-meta (the controls cluster)
   // the folder is the status line's FOLDER WIDGET since T409 (status-widgets.ts); the renderer composes the right slot
