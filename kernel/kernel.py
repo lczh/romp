@@ -19250,6 +19250,8 @@ def _auto_nudge_session(s, now, live_map, nudged, waitfor, alive_ids=None, wake_
     # ("nudge got called after compact" — the user 2026-07-06).
     if st in _NEEDS_INPUT_STATES or st == "compacting" or _compacting_now(sid):
         return "needs-input"
+    if _login_waits(sid):                            # stopped until the user logs in to a host again: a nudge would only be refused there too
+        return "needs-login"
     if _api_error(s["path"]):                        # stopped on an API error → not orphaned
         return "api-error"
     try:
@@ -32941,6 +32943,7 @@ def _watch_notice(kind, row, detail=""):
     return body + "\n\n<!-- romp-injected --><!-- romp-system --><!-- romp-tag: watch -->"
 
 
+LOGIN_PASS_S = 15
 _login_watch = [None]          # the one LoginWatch, over the state root it was made for
 _login_watch_lock = threading.Lock()
 
@@ -32958,16 +32961,31 @@ def _logins():
 
 
 def _login_waits(sid):
-    """The host whose login this session waits for the user to renew, or None."""
-    return _logins().waits(str(sid))
+    """The host whose login this session is stopped for, or None: a tab's word, which no fault here may take down."""
+    try:
+        return _logins().waits(str(sid))
+    except Exception:
+        return None
+
+
+def _login_live():
+    """The live sessions and the running comment threads: a thread is stopped by the same login."""
+    return [*_live_map(), *Sessions.thread_live()]
 
 
 def _login_listing():
-    return [dict(r, waiting=[_name_of(s) or s[:8] for s in r["waiting"]]) for r in _logins().listing()]
+    live = set(_login_live())
+    return [dict(r, waiting=[_name_of(s) or s[:8] for s in r["waiting"] if s in live]) for r in _logins().listing()]
 
 
 def _login_sessions():
-    return {sid: p for sid in _live_map() if (p := _path_of(sid))}
+    rows = {r["sid"]: r["path"] for r in _sessions(int(time.time()))}
+    return {sid: (str(p), _spend_fork_floor(_thread_reg(sid) or {})) for sid in _login_live() if (p := rows.get(sid) or _path_of(sid))}
+
+
+def _login_bell(host=""):
+    """Does a login's end ring? Where anything would: under the master bell, or any live session's own."""
+    return _notify_all_on() or any(_notify_session_effective(sid) for sid in _live_map())
 
 
 def _login_tell(sid, text):
@@ -32976,12 +32994,12 @@ def _login_tell(sid, text):
 
 
 def _login_alert(host):
-    """A login ended: one notice on this desktop and on the phones, under the bell every notice obeys."""
-    if not _notify_all_on():
+    """A login ended: one notice on this desktop and on this machine's phones (its tag names the host: two that end together are two)."""
+    if not _login_bell():
         return
     title, body = _notify_title("log in to %s" % host, needs_you=True), "The connection ended. Once you log in again, romp tells every session that was stopped by it."
     _system_notify(title, body)
-    _push_notify(title, body, "", kind="login")
+    _push_notify(title, body, "", kind="login:" + host)
 
 
 def _login_changed():
@@ -32994,6 +33012,16 @@ def _login_tick(now):
     w = _logins()
     if w.rows:
         w.tick(now, _login_sessions, _login_tell, _login_alert, _login_changed)
+
+
+def _login_loop():
+    """The logins' own thread: a check that hangs (a stopped ssh answers nothing for five seconds) may not hold up the tunnels."""
+    while True:
+        try:
+            _login_tick(time.time())
+        except Exception:
+            sys.stderr.write("login watch: %s\n" % traceback.format_exc())
+        time.sleep(LOGIN_PASS_S)
 
 
 def _fmt_span_s(s):
@@ -35895,7 +35923,6 @@ def _tunnel_supervisor():
                 _push_origin_trust_rows()
             _pr_watch_tick(now)          # PR-landing watches (rate-gated per row; loud on gh failure)
             _watch_tick(now)             # generic predicate watches (T121 part 2) — same pump discipline
-            _login_tick(now)             # the logins only the user can renew (`romp watch-login`)
             _conserve_tick(now)          # conserve-memory sweep (T148): close idle tab-less processes
             # Everything above is the supervisor's own state (status, fails, next_try, kernel_sha, detail).
             # None of it used to reach disk — only the act routes saved — so the file could sit frozen on a
@@ -94043,7 +94070,7 @@ class Handler(BaseHTTPRequestHandler):
                     ok = row is not None
                 if ok:
                     _login_changed()
-                return self._send(200, json.dumps({"ok": True, "logins": _login_listing()} if ok else {"ok": False, "error": err}), "application/json")
+                return self._send(200, json.dumps({"ok": True, "logins": _login_listing(), "bell": _login_bell()} if ok else {"ok": False, "error": err}), "application/json")
             if u.path == "/pane":
                 # Define or remove a DATA-DEFINED PANE (plans/panes-as-data.md, phase one): door two of define_pane, in /board's
                 # shape. Body: the definition itself, or {"remove": <id>}. 400 for a malformed body; 200 {"ok": false, "error"}
@@ -97473,6 +97500,7 @@ def main():
     _consume_update_report()                                   # last self-update's outcome → the Log, once
     threading.Thread(target=_update_check_loop, daemon=True).start()   # newer release? boot + every 6h (mode-gated inside)
     threading.Thread(target=_ensure_postal_bus, daemon=True).start()   # a sessionless machine still needs its bus
+    threading.Thread(target=_login_loop, daemon=True).start()          # the logins only the user can renew (`romp watch-login`)
     threading.Thread(target=_tunnel_supervisor, daemon=True).start()   # keep ssh tunnels alive + poll host↔sid map
     srv = _LoopbackServer((BIND, PORT), Handler)      # no reverse lookup at the bind (the class's docstring)
     _persist_serve_port(srv.server_address[1])     # the port record the Obsidian panel posts to, written

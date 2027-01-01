@@ -6,8 +6,9 @@ read "Ready", and after logging in the user had to write "reconnected" into each
 
 `romp watch-login <host>` names such a host. Every pass asks ssh on this machine whether the shared connection stands
 (`ssh -O check`: a local socket, no traffic, never a login or a second-factor prompt). When it ends the user hears it once; the
-sessions whose own tool output shows the host refusing them since are WAITING (`waits`, the tab's word); when it is back each of
-them gets one message. Who waits is read from what ssh printed, never guessed from what a session says.
+sessions whose own commands ssh has refused since are WAITING; when it is back each of them gets one message. Who waits is read from
+ssh's own sentences in a command's output, never guessed from what a session says, and the tab says so (`waits`) only while the
+refusal lies in the session's latest turn: one that has gone on to other work is still told, but does not stand there as stopped.
 
 The state is STATE/login-watch.json, so a restart neither repeats the alert nor forgets who waits. Everything the kernel owns (the
 sessions, the mail, the alert, the redraw) is handed in; this file holds no kernel state and is tested alone."""
@@ -24,9 +25,22 @@ HOST_RE = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9._@-]{0,127}$")   # an ssh alias; 
 HOSTS_MAX = 8
 PROBE_S = 5                       # one check's bound: a wedged connection answers nothing, and that is not "ended"
 READ_MAX = 4 << 20                # of one transcript in one pass: a longer stretch is read from its newest end
-TELL_S = 3600                     # how long a message that is not accepted is tried again
-REFUSED = re.compile(r"Permission denied \(|Control socket connect\(|Connection (?:closed|reset|refused|timed out)|Operation timed out|"
-                     r"Could not resolve hostname|No route to host|Network is unreachable|Host is down|not responding", re.I)
+TELL_TRIES = 240                  # a message that is not taken is tried on every pass this many times (an hour)
+LATE_S = 900                      # how long after a return a command refused before it may still answer: longer than a command may run
+FLOOR_S = 60                      # how far the file's floor may trail (LoginWatch._save)
+LOOKBACK_S = 12 * 3600            # a login named when it has ended already: how far back a refusal still counts
+CALLS_MAX = 200                   # commands that name the host and whose output has not been read yet, of one session
+USER_RE, NOISE_RE = re.compile(rb'"type": ?"user"'), re.compile(r"\s*(?:<task-notification|<system-reminder|<local-command|\[Request interrupted)")
+# an ssh that names no host, or only its address: counted in the output of a command that names it
+BARE_RE = re.compile(r"^\s*(?:Connection (?:closed|reset) by |Connection to \S+ port \d+ timed out|Received disconnect from |kex_exchange_identification: )", re.M)
+
+
+def sentences(facts):
+    """What ssh prints, at the start of a line, when it cannot reach this host: each with the host where ssh writes it. Written out, because
+    a looser rule (the host and "Permission denied" on one line) took a log, a note about ssh and another host's fault for it."""
+    host = "(?:%s)" % "|".join(re.escape(n) for n in sorted({facts["hostname"], facts["host"]}))
+    return re.compile(r"^\s*(?:Control socket connect\(%s|\S+@%s: Permission denied \(|ssh: connect to host %s port |ssh: Could not resolve hostname %s: |"
+                      r"Timeout, server %s not responding|Connection to %s closed by remote host)" % ((re.escape(facts["controlpath"][:100]),) + (host,) * 5), re.M | re.I)
 
 
 def ssh_facts(host, run=subprocess.run):
@@ -43,7 +57,10 @@ def ssh_facts(host, run=subprocess.run):
     path = got.get("controlpath") or "none"
     if path == "none":
         return "its connection is not shared: its entry in ~/.ssh/config needs ControlMaster and ControlPath"
-    return {"host": host, "hostname": got.get("hostname") or host, "controlpath": path}
+    facts = {"host": host, "hostname": got.get("hostname") or host, "controlpath": path}        # ssh prints no more than 100 of a socket's path
+    facts["says"], facts["named"] = sentences(facts), re.compile(r"(?<![\w.-])(?:%s)(?![\w.-])" % "|".join(re.escape(n) for n in sorted({facts["hostname"], host})), re.I)
+    facts["marks"] = [n.encode() for n in (facts["hostname"], host, path[:100])]
+    return facts
 
 
 def probe(host, run=subprocess.run):
@@ -62,36 +79,8 @@ def probe(host, run=subprocess.run):
     return "unknown", out.strip().split("\n")[-1][:160] or "exit %s" % r.returncode
 
 
-def refused(text, facts):
-    """Does a tool's output show ssh failing to reach this host? One line has to hold both the host (as ssh names it, as the user
-    does, or its socket) and one of ssh's own words for it."""
-    names = (facts["hostname"], facts["host"], facts["controlpath"][:100])     # ssh prints no more of a socket's path
-    return any(REFUSED.search(line) and any(n in line for n in names) for line in text.split("\n"))
-
-
-def _strings(v):
-    if isinstance(v, str):
-        yield v
-    elif isinstance(v, list):
-        for x in v:
-            yield from _strings(x)
-    elif isinstance(v, dict):
-        for k in ("text", "content", "output", "stdout", "stderr", "aggregated_output"):
-            if k in v:
-                yield from _strings(v[k])
-
-
-def outputs(rec):
-    """The tool output a transcript's record carries, of either kind of session: a Claude tool_result block, a Codex *_output item."""
-    if rec.get("type") == "user":
-        c = (rec.get("message") or {}).get("content")
-        for b in c if isinstance(c, list) else ():
-            if isinstance(b, dict) and b.get("type") == "tool_result":
-                yield from _strings(b.get("content"))
-    elif rec.get("type") == "response_item":
-        p = rec.get("payload")
-        if isinstance(p, dict) and str(p.get("type") or "").endswith("_output"):
-            yield from _strings(p.get("output"))
+def _text(v):
+    return v if isinstance(v, str) else "\n".join(b.get("text") or "" for b in v if isinstance(b, dict)) if isinstance(v, list) else ""
 
 
 def _stamp(rec):
@@ -101,34 +90,47 @@ def _stamp(rec):
         return None
 
 
-def failed_at(path, at, since, facts):
-    """(The newest time since `since` a tool of this transcript was refused by the host, or None; where to read on from.) `at` is where
-    the last read ended, None for a first one. Only whole lines are read; the last one may still be being written."""
+def read_on(path, at, since, facts, calls):
+    """What a session's transcript has gained from byte `at` (None: a first read): (the newest time since `since` a command of it was
+    refused by the host, the newest time a turn of it began, where to read on from), a time None for none. `calls` holds, from read to
+    read, the commands that named the host and have not answered. Only whole lines are read: the last may still be being written."""
     size = os.path.getsize(path)
-    start = at if at is not None and at <= size else max(0, size - READ_MAX)
-    whole = start == at or start == 0
+    start = at if at is not None and at <= size else 0
+    whole = True
     if size - start > READ_MAX:
-        start, whole = size - READ_MAX, False
+        start, whole = size - READ_MAX, False                # it begins inside a line
     with open(path, "rb") as f:
         f.seek(start)
         raw = f.read(size - start)
     end = raw.rfind(b"\n") + 1
-    lines = raw[:end].split(b"\n")
-    if not whole:
-        lines = lines[1:]                                   # it began inside a line
-    marks = [m.encode() for m in (facts["hostname"], facts["host"], facts["controlpath"][:100])]
-    last = None
-    for line in lines:
-        if not any(m in line for m in marks):
+    last = turn = None
+    for line in raw[:end].split(b"\n")[0 if whole else 1:]:
+        named = any(m in line for m in facts["marks"])
+        if not named and not USER_RE.search(line):
             continue
         try:
             rec = json.loads(line)
         except ValueError:
             continue
-        t = _stamp(rec) if isinstance(rec, dict) else None
-        if t is not None and t >= since and any(refused(x, facts) for x in outputs(rec)):
-            last = max(last or 0, t)
-    return last, start + end
+        t = _stamp(rec) if isinstance(rec, dict) and isinstance(rec.get("message"), dict) else None
+        if t is None or t <= since:
+            continue
+        body = rec["message"].get("content")
+        blocks = [b for b in body if isinstance(b, dict)] if isinstance(body, list) else []
+        if rec.get("type") == "assistant":
+            calls.update({b.get("id"): None for b in blocks if b.get("type") == "tool_use" and facts["named"].search(str((b.get("input") or {}).get("command") or ""))})
+            while len(calls) > CALLS_MAX:
+                del calls[next(iter(calls))]
+        elif rec.get("type") == "user":
+            results = [b for b in blocks if b.get("type") == "tool_result"]
+            for b in results:
+                text, asked = _text(b.get("content")), b.get("tool_use_id") in calls
+                calls.pop(b.get("tool_use_id"), None)
+                if facts["says"].search(text) or (asked and BARE_RE.search(text)):
+                    last = max(last or 0, t)
+            if not results and not any(rec.get(k) for k in ("isMeta", "isCompactSummary", "isSidechain")) and not NOISE_RE.match(_text(body)) and _text(body).strip():
+                turn = max(turn or 0, t)
+    return last, turn, start + end
 
 
 def ago(s):
@@ -138,20 +140,20 @@ def ago(s):
 
 def back_text(host, since):
     """What a waiting session is told."""
-    return ("[romp] The login to %s is back: the user has logged in again. Your command there failed %s ago because the login had ended; "
-            "carry on with what needed it. romp sends this to every session it saw fail, so nobody has to ask about it." % (host, ago(since)))
+    return ("[romp] The login to %s is back: the user has logged in again. A command of this session was refused there %s ago, because the login "
+            "had ended. If that work still stands, go on with it; if it was dropped or done another way, nothing is needed." % (host, ago(since)))
 
 
 class LoginWatch:
-    """The hosts watched, one row each: {"host", "up" (None before the first answer), "since" (of that answer), "lastUp", "pid",
-    "waiting": {sid: when it last failed}, "tell": {sid: when it failed, owed a message}, "backAt"}."""
-
-    KEYS = ("host", "up", "since", "lastUp", "pid", "waiting", "tell", "backAt")
+    """The hosts watched, one row each: {"host", "up" (None before the first answer), "since" (of that answer), "pid" (of the connection),
+    "floor": refusals up to this moment are dealt with, "backAt": when it last came back,
+    "waiting": {sid: {"t": when it was last refused, "path": in which transcript, "on": in its latest turn}},
+    "tell": {sid: {"t", "n": tries}} owed the message, "told": {sid: when}}."""
 
     def __init__(self, path, run=subprocess.run):
         self.path, self.run = path, run
         self.lock = threading.Lock()
-        self.rows, self.facts, self.read, self.said = [], {}, {}, {}
+        self.rows, self.facts, self.read, self.said, self.kept = [], {}, {}, {}, None
         try:
             rows = json.loads(path.read_text())
         except FileNotFoundError:
@@ -159,18 +161,28 @@ class LoginWatch:
         except (OSError, ValueError) as e:
             sys.stderr.write("romp-kernel: login-watch.json could not be read (%s): no login is watched until `romp watch-login <host>` names one\n" % e)
             rows = []
-        for r in rows if isinstance(rows, list) else ():
+        num = lambda v: v if isinstance(v, (int, float)) and not isinstance(v, bool) else None
+        own = lambda r, k: r.get(k).items() if isinstance(r.get(k), dict) else ()
+        for r in rows if isinstance(rows, list) else ():        # only what this file writes is taken: a tab's word may not fail on it
             if isinstance(r, dict) and HOST_RE.match(str(r.get("host") or "")):
-                self.rows.append({k: r.get(k) for k in self.KEYS} | {k: dict(r.get(k) or {}) for k in ("waiting", "tell")})
+                self.rows.append(dict({k: num(r.get(k)) for k in ("since", "pid", "floor", "backAt")}, host=str(r["host"]), up=r.get("up") if isinstance(r.get("up"), bool) else None,
+                                      waiting={s: {"t": e["t"], "path": e.get("path"), "on": bool(e.get("on"))} for s, e in own(r, "waiting") if isinstance(e, dict) and num(e.get("t")) is not None},
+                                      tell={s: {"t": e["t"], "n": num(e.get("n")) or 0} for s, e in own(r, "tell") if isinstance(e, dict) and num(e.get("t")) is not None},
+                                      told={s: t for s, t in own(r, "told") if num(t) is not None}))
 
     def _save(self):
-        """The lock is held."""
+        """The lock is held. Written when something changed, and else once a minute for the floor: a restart reads on from it."""
+        seen = json.dumps([{k: v for k, v in r.items() if k != "floor"} for r in self.rows]), max([r["floor"] or 0 for r in self.rows] + [0])
+        if self.kept and self.kept[0] == seen[0] and 0 <= seen[1] - self.kept[1] < FLOOR_S:
+            return
+        self.kept = seen
         try:
             tmp = self.path.with_name(self.path.name + ".tmp.%d" % os.getpid())
             tmp.write_text(json.dumps(self.rows))
             os.replace(tmp, self.path)
         except OSError as e:
-            sys.stderr.write("romp-kernel: login-watch.json could not be written (%s)\n" % e)
+            self.kept = None
+            self._say("the file", "login-watch.json could not be written (%s)" % e)
 
     def add(self, host):
         """Watch `host`: (its row, None), or (None, why not)."""
@@ -181,9 +193,12 @@ class LoginWatch:
         with self.lock:
             row = next((r for r in self.rows if r["host"] == host), None)
             if row is None:
+                twin = next((h for h, f in self.facts.items() if f["controlpath"] == facts["controlpath"] and any(r["host"] == h for r in self.rows)), None)
+                if twin:
+                    return None, "%s: it is the same connection as %s, which is watched already" % (host, twin)
                 if len(self.rows) >= HOSTS_MAX:
                     return None, "%d logins are watched already: take one off first" % HOSTS_MAX
-                row = dict.fromkeys(self.KEYS) | {"host": host, "waiting": {}, "tell": {}}
+                row = dict.fromkeys(("up", "since", "pid", "floor", "backAt"), None) | {"host": host, "waiting": {}, "tell": {}, "told": {}}
                 self.rows.append(row)
                 self._save()
             self.facts[host] = facts
@@ -201,98 +216,125 @@ class LoginWatch:
         with self.lock:
             return [{"host": r["host"], "up": r["up"], "since": r["since"], "waiting": sorted(r["waiting"])} for r in self.rows]
 
+    @staticmethod
+    def _shown(row):
+        return {s for s, e in row["waiting"].items() if e["on"]} if row["up"] is False else set()
+
     def waits(self, sid):
-        """The host whose login this session is waiting for, or None: a read of memory, for the tab's word."""
-        for r in self.rows:
-            if r["up"] is False and sid in r["waiting"]:
-                return r["host"]
-        return None
+        """The host whose login this session is stopped for, or None: a read of memory, for the tab's word."""
+        return next((r["host"] for r in self.rows if r["up"] is False and sid in r["waiting"] and r["waiting"][sid]["on"]), None)
 
     def tick(self, now, sessions, tell, alert, changed):
-        """One pass. `sessions()` is {sid: transcript path} of the live sessions, `tell(sid, text)` True once the message is taken,
-        `alert(host)` the one notice that a login ended, `changed()` redraws. Each is called with no lock held."""
+        """One pass. `sessions()` is {sid: (transcript path, when it was forked, 0 for never)} of the live ones, `tell(sid, text)` True once
+        the message is taken, `alert(host)` the one notice that a login ended, `changed()` redraws. Each is called with no lock held."""
         for host in [r["host"] for r in self.rows]:
             try:
-                self._host(host, now, sessions, tell, alert, changed)
+                why = self._host(host, now, sessions, tell, alert, changed)
             except Exception as e:
-                self._say(host, "its pass failed (%s: %s)" % (type(e).__name__, e))
+                why = "its pass failed (%s: %s)" % (type(e).__name__, e)
+            self._say(host, why)
 
-    def _say(self, host, why):
+    def _say(self, what, why):
         """One line in the log per fault, not one per pass."""
-        if self.said.get(host) != why:
-            self.said[host] = why
+        if self.said.get(what) != why:
+            self.said[what] = why
             if why:
-                sys.stderr.write("romp-kernel: login watch of %s: %s\n" % (host, why))
+                sys.stderr.write("romp-kernel: login watch, %s: %s\n" % (what, why))
 
     def _host(self, host, now, sessions, tell, alert, changed):
+        """One host's pass: a word for what kept it from being done, or None."""
         facts = self.facts.get(host)
         if facts is None:
             facts = ssh_facts(host, self.run)
             if isinstance(facts, str):
-                return self._say(host, facts)
+                return facts
             self.facts[host] = facts
         word, pid = probe(host, self.run)
         if word == "unknown":
-            return self._say(host, "its connection could not be checked (%s)" % pid)
-        self._say(host, None)
+            return "its connection could not be checked (%s)" % pid
         with self.lock:
             row = next((r for r in self.rows if r["host"] == host), None)
             if row is None:
-                return
-            was, drew = row["up"], set(row["waiting"]) if row["up"] is False else set()
-            since = row["lastUp"] or row["since"] or now           # one never seen standing: from the first look at it
-            renewed = word == "up" and was is True and row["pid"] not in (None, pid)   # it ended and came back between two passes
-            fell = word == "down" and was is True
-        if word == "down" or was is False or renewed:
-            self._look(row, facts, since, sessions())
+                return None
+            was, drew, up = row["up"], self._shown(row), word == "up"
+            renewed = up and was is True and row["pid"] not in (None, pid)     # it ended and came back between two passes
+            back = up and (was is False or renewed)
+            late = up and not back and row["backAt"] is not None and now - row["backAt"] <= LATE_S   # a command refused before it was back may still answer
+            floor = row["floor"] if row["floor"] is not None else now - LOOKBACK_S      # named when it had ended already: who was stopped before that counts
+        if not up or back or late:
+            why = self._look(row, facts, floor, sessions())
+        else:
+            why = None
         with self.lock:
-            if word == "up":
-                if was is False or renewed:
-                    row["tell"].update(row["waiting"])
-                    row["backAt"] = now
+            if back:
+                row["backAt"] = now
+            if up:
+                for s, e in row["waiting"].items():
+                    if back or row["told"].get(s, -1) < row["backAt"]:          # …one told at this return knows
+                        row["tell"].setdefault(s, {"t": e["t"], "n": 0})
                 row["waiting"] = {}
-                row["lastUp"], row["pid"] = now, pid
+                if not (back or late):
+                    row["floor"], row["told"] = max([now] + list(row["told"].values())), {}
             else:
-                row["waiting"] = {**row["tell"], **row["waiting"]}        # it ended again before they could be told
-                row["tell"], row["pid"] = {}, None
-            row["up"] = word == "up"
-            if row["up"] != was:
+                for s, e in row["tell"].items():                                # it ended again before they could be told
+                    row["waiting"].setdefault(s, {"t": e["t"], "path": None, "on": True})
+                row["tell"] = {}
+            row["up"], row["pid"] = up, pid
+            if up != was:
                 row["since"] = now
-            owed = dict(row["tell"])
-            shown = set() if row["up"] else set(row["waiting"])
-            if row["up"] != was or drew != shown or owed or renewed:
-                self._save()
-        if row["up"]:
+            owed, shown = {s: dict(e) for s, e in row["tell"].items()}, self._shown(row)
+            self._save()
+        if up and not (back or late):
             self.read = {k: v for k, v in self.read.items() if k[0] != host}
-        if row["up"] != was or drew != shown:
+        if up != was or drew != shown:
             changed()
-        if fell:
-            alert(host)
-        for sid, t in owed.items():
-            told = tell(sid, back_text(host, now - t))
-            if told or now - (row["backAt"] or now) > TELL_S:
-                if not told:
-                    sys.stderr.write("romp-kernel: login watch of %s: %s could not be told that it is back\n" % (host, sid[:8]))
-                with self.lock:
+        if was is True and not up:
+            try:
+                alert(host)
+            except Exception as e:
+                why = "its notice could not be given (%s: %s)" % (type(e).__name__, e)
+        for sid, e in owed.items():
+            try:
+                taken = tell(sid, back_text(host, now - e["t"]))
+            except Exception as x:
+                taken, why = False, "a session could not be told (%s: %s)" % (type(x).__name__, x)
+            with self.lock:
+                if taken or e["n"] + 1 >= TELL_TRIES:
                     row["tell"].pop(sid, None)
-                    self._save()
+                    row["told"][sid] = max(now, e["t"])
+                elif sid in row["tell"]:
+                    row["tell"][sid]["n"] = e["n"] + 1
+                self._save()
+            if not taken and e["n"] + 1 >= TELL_TRIES:
+                sys.stderr.write("romp-kernel: login watch, %s: %s never took the word that it is back\n" % (host, sid[:8]))
+        return why
 
     def _look(self, row, facts, since, paths):
-        """Who has been refused since the login was last seen standing: what each live transcript has gained."""
-        found = {}
-        for sid, path in paths.items():
+        """Who has been refused since `since`: what each live transcript has gained. A session missing from `paths` keeps its wait: a list
+        can lack a live one for a pass."""
+        why = None
+        for sid, (path, forked) in paths.items():
             key = (row["host"], sid)
-            at, of = self.read.get(key) or (None, None)
+            at, of, calls = self.read.get(key) or (None, None, {})
+            if of != path:
+                at, calls = None, {}
+                with self.lock:
+                    if (row["waiting"].get(sid) or {}).get("path") not in (None, path):
+                        del row["waiting"][sid]             # cleared since: the conversation that was refused is over (one that only moved is found again)
             try:
                 if at is None and os.path.getmtime(path) < since:
                     continue
-                t, end = failed_at(path, at if of == path else None, since, facts)
+                t, turn, end = read_on(path, at, max(since, forked), facts, calls)     # a fork's copied history was refused in its parent
             except OSError:
                 continue                                    # not written yet, or gone: looked at again on the next pass
-            self.read[key] = (end, path)
-            if t is not None:
-                found[sid] = t
-        with self.lock:
-            row["waiting"].update(found)
-            for sid in [s for s in row["waiting"] if paths and s not in paths]:
-                del row["waiting"][sid]                     # its session was closed
+            except Exception as e:                          # a record nothing here expects: this stretch is passed over, the others are read
+                why = "a transcript could not be read (%s: %s)" % (type(e).__name__, e)
+                t, turn, end = None, None, os.path.getsize(path)
+            self.read[key] = (end, path, calls)
+            with self.lock:
+                was = row["waiting"].get(sid)
+                if t is not None and t > row["told"].get(sid, 0):
+                    row["waiting"][sid] = {"t": t, "path": path, "on": not (turn and turn > t)}
+                elif was and turn and turn > was["t"]:
+                    row["waiting"][sid] = {**was, "path": path, "on": False}
+        return why

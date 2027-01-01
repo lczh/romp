@@ -91,7 +91,7 @@ export function sectionPip(states: ReadonlyArray<TabStateLike | null | undefined
 /** The pip's phrase for ONE session (and the bare phrase when no name is known). */
 export const SECTION_PIP_TITLE: Record<SectionPip, string> = {
   blocked: "a session in this group is stopped on you",
-  ask: "a session in this group has a card that needs you",
+  ask: "a session in this group needs you",
   working: "a session in this group is working",
   retrying: "a session in this group hit an API error and is retrying on its own",
 };
@@ -100,7 +100,7 @@ export const SECTION_PIP_TITLE: Record<SectionPip, string> = {
  *  session, then two. */
 export const SECTION_PIP_TITLE_MANY: Record<SectionPip, (n: number) => string> = {
   blocked: (n) => `${n} sessions in this group are stopped on you`,
-  ask: (n) => `${n} sessions in this group have a card that needs you`,
+  ask: (n) => `${n} sessions in this group need you`,
   working: (n) => `${n} sessions in this group are working`,
   retrying: (n) => `${n} sessions in this group hit an API error and are retrying on their own`,
 };

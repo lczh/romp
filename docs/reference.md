@@ -409,10 +409,11 @@ A session can also be stopped by a login only you can renew: a cluster that asks
 session reaches through the one ssh connection you opened (`ControlMaster` in `~/.ssh/config`). `romp watch-login <host>`
 watches that connection. Every 15 seconds romp asks ssh on this machine whether it stands (`ssh -O check`, which sends nothing
 to the host and never starts a login). When it ends you get one notice, under the bell like every other. A session whose own
-commands the host has refused since then reads **Waiting for your login**, and its tab wears the Needs you ring. When you have
-logged in again romp tells each of those sessions, once, so there is no need to write to them. Only what ssh itself printed in
-a session's tool output counts: a session that only talks about the host does not wait, and one whose script hides ssh's error
-is not seen. The hosts and who waits are in the state directory's `login-watch.json`.
+commands the host has refused since then reads **Waiting for your login**, and its tab wears the Needs you ring, until it takes
+up something else. When you have logged in again romp tells each of those sessions, once, so there is no need to write to them.
+Only ssh's own words in a command's output count: a session that only talks about the host does not wait, and one whose script
+hides ssh's error, or that left the host to a subagent, is not seen. The notice goes to this machine and the phones subscribed on
+it. The hosts and who waits are in the state directory's `login-watch.json`.
 
 ### Fast mode, from the chat statusline
 

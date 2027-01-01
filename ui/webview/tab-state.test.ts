@@ -140,11 +140,11 @@ test("executed: sectionPip: a hidden member's card that needs you is magenta, be
   assert.equal(sectionPip([{ state: "retrying" }], off("ring-retrying")), null, "the only lit ring switched off: null");
   assert.equal(sectionPip([{ state: "working", needsYou: true }], off("ring-waiting-on-you")), "working", "magenta off: the working dot is the state's, not a ring's, and stays");
   assert.equal(sectionPip([{ state: "working" }], off("ring-needs-you", "ring-waiting-on-you", "ring-retrying")), "working");
-  assert.match(SECTION_PIP_TITLE.ask, /a card that needs you/);
-  assert.equal(SECTION_PIP_TITLE_MANY.ask(2), "2 sessions in this group have a card that needs you");
+  assert.match(SECTION_PIP_TITLE.ask, /needs you/);
+  assert.equal(SECTION_PIP_TITLE_MANY.ask(2), "2 sessions in this group need you");
   assert.doesNotMatch(SECTION_PIP_TITLE_MANY.ask(2), /\ba session\b| is | has /, "the counted phrase is plural throughout");
-  assert.equal(sectionPipTitle("ask", ["api"]), "a session in this group has a card that needs you: api");
-  assert.equal(sectionPipTitle("ask", ["api", "web"]), "2 sessions in this group have a card that needs you: api, web");
+  assert.equal(sectionPipTitle("ask", ["api"]), "a session in this group needs you: api");
+  assert.equal(sectionPipTitle("ask", ["api", "web"]), "2 sessions in this group need you: api, web");
 });
 
 test("executed: the pip's tooltip names the members by the ring their tab wears under the switches — a working session with an ask is named under both kinds", () => {

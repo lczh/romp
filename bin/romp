@@ -1281,7 +1281,10 @@ for r in rows:
     _resp="$(_romp_post "romp watch-login" 20 /watch-login "$_payload")" || exit 1
     if [[ "$_resp" == *'"ok": true'* || "$_resp" == *'"ok":true'* ]]; then
         if [[ -n "$_wl_off" ]]; then echo "romp watch-login: $_wl_host is no longer watched"
-        else echo "romp watch-login: watching $_wl_host. One notice when its login ends; the sessions it stops are told when you are back"; fi
+        else
+            echo "romp watch-login: watching $_wl_host. One notice when its login ends; the sessions it stops are told when you are back"
+            [[ "$_resp" == *'"bell": false'* ]] && echo "romp watch-login: heads-up, every bell is off, so the notice will not ring: turn one on in the dashboard" >&2
+        fi
         exit 0
     fi
     _err="$(python3 -c 'import json,sys; print(json.loads(sys.argv[1]).get("error") or sys.argv[1])' "$_resp" 2>/dev/null || printf '%s' "$_resp")"
