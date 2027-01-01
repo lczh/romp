@@ -58917,7 +58917,8 @@ def _key_spend():
             key.append(None)
     was, got = _KEY_SPEND_MEMO
     if was != key:
-        got, ksp = {}, _spend_windows(keyed_only=True)
+        got = {}
+        ksp = _spend_windows(keyed_only=True)
         if any((ksp.get(k) or {}).get("turns") for k in ("day", "week", "month")):
             got["spend"] = ksp
             ss = _spend_series(keyed_only=True)   # the keyed split, like the windows it graphs
