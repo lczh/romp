@@ -430,6 +430,8 @@ function auditShownColumns(list: AskItem[]) {
     const prev = shownCol.get(a.itemId);
     if (prev === undefined) appeared.push(a.itemId);
     if (prev !== undefined && prev !== a.column) {
+      // finished before the reader's eyes, by evidence of more than a week ago (a judge that ruled late): drawn, not put away unseen
+      if (a.column === "completed" && isOlder(a, nowSec())) olderShown.add(a.itemId);
       vscodeApi?.postMessage({ type: "clientDiag", surface: "feed", what: "colflip",
         data: { id: a.itemId, from: prev, to: a.column, ev: lastFeedEvent,
                 buildId: lastPayloadBuildId, predicted: pendingFollowMove.has(a.itemId) } });
@@ -948,6 +950,7 @@ const collapsedThreads = new Set<string>();
 // drawn in its place while the rest stay behind the line.
 let olderOpen = false;
 const olderShown = new Set<string>();
+let olderNow = 0;                     // the clock they are told by: held while the reader is scrolled, so none leaves from above what they read
 // names of sessions idle-but-AWAITING background work (the user 2026-07-13): the same dot in await-green —
 // matching the chat chip's Awaiting color — so a held session reads differently from a working one.
 let awaitingSet = new Set<string>();
@@ -3481,6 +3484,7 @@ function updateSessHead(h: HTMLElement, e: Entry & { kind: "sess" }): void {
   const ncards = sessionCards(e.sid).length;
   sclr.style.display = ncards ? "" : "none";
   sclr.setAttribute("aria-label", "clear every card for " + e.name);
+  sclr.title = "clear every card for this session: " + ncards + (ncards === 1 ? " card" : " cards") + ", those folded away included";
   const svc = (h as any)._svc as HTMLElement, svcList = (h as any)._svcList as HTMLElement;
   const procs = e.live ? bgServicesMap[e.name] || [] : [];
   const open = procs.length > 0 && openBgSvc.has(e.sid);
@@ -3523,6 +3527,7 @@ function makeUndoClearBtn(): HTMLElement {
     if (batch && batch.length) {
       undoPopped.set(seq, batch);                         // the click's restore, kept by the undo's sequence until the kernel accounts for it: an account that restored nothing takes it back
       for (const k of Array.from(undoPopped.keys())) { if (undoPopped.size <= UNDO_POPPED_CAP) break; undoPopped.delete(k); }
+      if (batch.length === 1) olderShown.add(batch[0].itemId);   // one card brought back is seen to come back, an old one too
       for (const it of batch) {
         pendingCleared.delete(it.itemId);
         pendingRestored.set(it.itemId, it);                                  // stay sticky until the kernel push carries it
@@ -4403,6 +4408,9 @@ function makeOlderLine(): HTMLElement {
     olderOpen = !olderOpen; olderShown.clear();
     skipFlipOnce = true;
     render();
+    if (!olderOpen || !feedPrefs().newestFirst) return;      // newest first, they come in below every recent card: go to the first of them
+    const ids = new Set(asks.filter((a) => isOlder(a, olderNow)).map((a) => "a:" + a.itemId));
+    Array.from(document.querySelectorAll<HTMLElement>("#col-completed-list [data-key]")).find((c) => ids.has(c.dataset.key || ""))?.scrollIntoView({ block: "center" });
   };
   return b;
 }
@@ -5261,10 +5269,12 @@ function renderBody(list: HTMLElement) {
   // newest member. The focused section above keeps its own full copy.
   let olderAll = 0, olderHidden = 0;
   if (board === FEED_BOARD) {
-    const now = nowSec(), kept: Entry[] = [];
+    if (!olderNow || prevScroll <= 0) olderNow = nowSec();
+    const kept: Entry[] = [];
     for (const e of buckets.completed) {
       const cards = e.kind === "ask" ? [e.ask] : e.kind === "group" ? e.group.members : [];
-      if (!cards.length || !cards.every((a) => isOlder(a, now))) { kept.push(e); continue; }
+      const pinned = pinnedAskId !== null && pinnedAskId === (e.kind === "ask" ? e.ask.itemId : e.kind === "group" ? "g:" + e.group.turnId : "");   // its path is lit on the timeline
+      if (pinned || !cards.length || !cards.every((a) => isOlder(a, olderNow))) { kept.push(e); continue; }
       olderAll += cards.length;
       if (olderOpen || cards.some((a) => olderShown.has(a.itemId))) kept.push(e); else olderHidden += cards.length;
     }
@@ -6038,6 +6048,7 @@ listenForFrames(perfFrameHandler("feed", (m) => vscodeApi?.postMessage(m), (e: M
     if (paintDirty) { feedIntersecting = true; releasePaint(); }
     const key = "a:" + String(m.itemId || "");
     unfoldThreadsFor(new Set([key]));
+    if (paintDirty) { feedIntersecting = true; releasePaint(); }   // …and the paint this unfolding owes, in a pane shown this moment
     // Match the key STRUCTURALLY, never an interpolated attribute selector: a crafted push-card value
     // with a quote or bracket would throw a SyntaxError inside querySelector and abort this handler,
     // dropping the openSession fallback too (review find on #940, 2026-09-07).

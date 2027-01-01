@@ -2512,6 +2512,7 @@ test("finished cards of more than a week ago stand behind one line: not built, s
   const note = done("o4", 50, { notice: { key: "k", rev: 1, producer: "web", body: "posted", actions: [], expiresAt: null } });
   const waits = cardOf("o5", TESTS, "tests", "#33cc66", "An old question", "needs_input", { t: K0 - 60 * DAY });
   const all = [g1, ...old, ...near, note, waits];
+  list.scrollTop = 0;
   await board(all);
   const built = (ids: string[]) => ids.filter((i) => card(i) || body.querySelector(`[data-key="g:turn-${i}"]`));
   assert.deepEqual(built(["o1", "o2", "o3", "pair", "n1", "n2", "n3", "o4", "o5"]), ["n1", "n2", "n3", "o4", "o5"], "only the old finished ones are missing");
@@ -2542,6 +2543,47 @@ test("finished cards of more than a week ago stand behind one line: not built, s
   assert.equal(colOf("o1"), "col-asks-list"); assert.equal(line().textContent, "▸ 3 older finished cards");
   await dispatch(frame([g1, g2, g3]));
   assert.equal(line().style.display, "none", "with none, no line");
+});
+
+test("what puts an old card away or brings it out: a late ruling, a pin, the reader's place, an Undo, a pane shown this moment", async () => {
+  const DAY = 86400, K = () => K0 + Math.floor(Date.now() / 1000) - T0, line = () => body.byId("feed-older") as any;
+  const board = (asks: any[]) => dispatch(frame(asks, { now: K(), nowAt: Date.now() }));
+  const of = (id: string, days: number, column = "completed") => cardOf(id, API, "api", "#cc6633", "Card " + id, column, { t: K() - days * DAY });
+  mock.timers.enable({ apis: ["Date", "setTimeout"], now: Date.now() });
+  list.scrollTop = 0;
+  // ruled done only now, on evidence ten days old: seen to arrive in Completed
+  await board([g1, of("p1", 10, "working"), of("p2", 10)]);
+  await board([g1, of("p1", 10), of("p2", 10)]);
+  assert.equal(colOf("p1"), "col-completed-list"); assert.equal(card("p2"), null);
+  assert.equal(line().textContent, "▸ 1 older finished card");
+  // the reader is down the board: a card that comes of age stays until they are back at the top
+  await board([g1, of("p3", 6.9999), of("p4", 1)]);
+  list.scrollTop = 150;
+  mock.timers.tick(60_000);
+  await board([g1, { ...card("p3")._it }, card("p4")._it]);
+  assert.ok(card("p3"), "nothing leaves from above what is being read");
+  list.scrollTop = 0;
+  await board([g1, { ...card("p3")._it }, card("p4")._it]);
+  assert.equal(card("p3"), null);
+  // cleared from the open line, which is folded again: one Undo shows it come back
+  const p5 = of("p5", 30), p6 = of("p6", 31);
+  await board([g1, p5, p6]);
+  line().onclick(ev);
+  card("p5")._clr.onclick(ev);
+  line().onclick(ev);
+  mock.timers.tick(300);
+  (body.byId("feed-undoclear") as any).onclick(ev);
+  assert.ok(card("p5"), "the one brought back"); assert.equal(card("p6"), null);
+  // the pane is hidden with nothing owed, and a tap in the bell's log shows it and jumps in one breath: the card is there to land on
+  await board([g1, of("p7", 40)]);
+  observers.forEach((o) => o.cb([{ isIntersecting: false }]));
+  const before = posted.length;
+  await dispatch({ romp: "revealCard", itemId: "p7", sid: API, gesture: true });
+  assert.ok(card("p7")?.classList.contains("reveal-pulse"), "drawn and pulsed");
+  assert.deepEqual(posted.slice(before).filter((m) => m.type === "openSession"), [], "…not the session in its place");
+  observers.forEach((o) => o.cb([{ isIntersecting: true }]));
+  await dispatch(frame([g1, g2, g3]));
+  mock.timers.reset();
 });
 
 test("400 finished cards cost the page what its recent ones do", async () => {
