@@ -7099,7 +7099,7 @@ rate reads beside the dollars the CLI records. A model the table lacks is
 priced as the newest model of its family, or the dearest row when no family
 matches, and named once per kernel life in the kernel log and the error center,
 with the row and rates it was priced at; only a date may follow a known id
-(`claude-sonnet-5-6` is not `claude-sonnet-5-5`). The table is kept by hand, so
+(`claude-sonnet-5-7` is not `claude-sonnet-5-6`). The table is kept by hand, so
 each result's per-model dollars from Claude Code are checked against what its
 rates can give that model's tokens at any speed, cache duration and prompt
 length, the model

@@ -9,7 +9,8 @@ guard read standard Opus 5.5 at about 1.6 times its price and fast Opus 5.5 at a
 
 The source is Claude Code's baked-in model catalog (its `pricing_tiers` and each model's `pricing` tier, 2.1.282; the
 Fable and Mythos 5.2, Sonnet 5.5 and Haiku 5.5 rows from 2.1.322, which match Anthropic's published pricing page; 2.1.322
-resolves the `sonnet` and `haiku` aliases to the last two) and, for fast mode, the
+resolves the `sonnet` and `haiku` aliases to the last two; the Opus and Sonnet 5.6 rows from that page alone, 2027-01-01, each
+its 5.5's, since the catalog of 2.1.354 is compiled) and, for fast mode, the
 per-model fast rates in its cost code, which are not in the catalog. Read off the binary by hand,
 not at run time: the catalog is a minified script literal inside a 230 MB executable and the fast rates are code
 constants whose names change every build, so nothing romp could parse there is a contract. The table checks against
@@ -34,16 +35,16 @@ CLI_PRICES = {
     "claude-haiku-5-5": (0.1, 0.5, 0.125, 0.2, 0.01),
     "claude-3-5-sonnet": _T_3_15, "claude-3-7-sonnet": _T_3_15, "claude-sonnet-4-0": _T_3_15,
     "claude-sonnet-4-5": _T_3_15, "claude-sonnet-4-6": _T_3_15, "claude-sonnet-5": (2, 10, 2.5, 4, 0.2),
-    "claude-sonnet-5-5": (2, 10, 2.5, 4, 0.1),
+    "claude-sonnet-5-5": (2, 10, 2.5, 4, 0.1), "claude-sonnet-5-6": (2, 10, 2.5, 4, 0.1),
     "claude-opus-4-0": (15, 75, 18.75, 30, 1.5), "claude-opus-4-1": (15, 75, 18.75, 30, 1.5),
     "claude-opus-4-5": _T_5_25, "claude-opus-4-6": _T_5_25, "claude-opus-4-7": _T_5_25, "claude-opus-4-8": _T_5_25,
-    "claude-opus-5": _T_5_25, "claude-opus-5-5": (4, 20, 5, 8, 0.2),
+    "claude-opus-5": _T_5_25, "claude-opus-5-5": (4, 20, 5, 8, 0.2), "claude-opus-5-6": (4, 20, 5, 8, 0.2),
     "claude-fable-5": _T_10_50, "claude-fable-5-1": (10, 50, 12.5, 20, 0.25), "claude-fable-5-2": (8, 40, 10, 16, 0.2),
     "claude-mythos-5": _T_10_50, "claude-mythos-5-1": (10, 50, 12.5, 20, 0.25), "claude-mythos-5-2": (8, 40, 10, 16, 0.2),
 }
 # fast mode: twice the standard rates on Opus 5.5, Fable 5.2 and Mythos 5.2, Fable-level rates on Opus 4.8 and 5, six times
 # on Opus 4.6 and 4.7
-CLI_FAST_PRICES = {"claude-opus-5-5": (8, 40, 10, 16, 0.4), "claude-opus-5": _T_10_50, "claude-opus-4-8": _T_10_50,
+CLI_FAST_PRICES = {"claude-opus-5-5": (8, 40, 10, 16, 0.4), "claude-opus-5-6": (8, 40, 10, 16, 0.4), "claude-opus-5": _T_10_50, "claude-opus-4-8": _T_10_50,
                    "claude-opus-4-7": (30, 150, 37.5, 60, 3), "claude-opus-4-6": (30, 150, 37.5, 60, 3),
                    "claude-fable-5-2": (16, 80, 20, 32, 0.4), "claude-mythos-5-2": (16, 80, 20, 32, 0.4)}
 # the long-prompt tier: a call whose prompt (input + cache reads + cache writes) is strictly over LONG_PROMPT_TOKENS pays
