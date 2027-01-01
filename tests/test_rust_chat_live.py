@@ -105,7 +105,8 @@ class Live(pg.Pages):
             rows, size = real(*a, **k); rows[5] = dict(rows[5], md="of its own"); return rows, size
         with mock.patch.object(self.sh, "chat_page", other):
             self.assertEqual(look(), {"live diff": 1})
-        self.assertNotIn("own", self.log()[-1]["why"]); self.assertFalse(self.sh.live_due(sid, 9)); self.assertFalse(self.sh.chat_over); self.assertIn(sid, km._chat_fold, "what is kept was right")
+        self.sh.live_at = -1e9
+        self.assertNotIn("own", self.log()[-1]["why"]); self.assertFalse(self.sh.live_due(sid, 9), "none is asked for any more"); self.assertFalse(self.sh.chat_over); self.assertIn(sid, km._chat_fold, "what is kept was right")
         self.word("serve"); self.sh.look(); self.sh.mode = ""; self.word("serve timeline"); self.sh.look(); self.sh.holds = frozenset((sid,)); self.assertTrue(self.sh.live_due(sid, 9))
 
     def test_rows_more_or_less_and_rows_that_move(self):
@@ -128,6 +129,13 @@ class Live(pg.Pages):
         with mock.patch.object(self.sh, "chat_page", lambda *a, **k: None):
             self.assertEqual(look(), {"live unmade": 1})
         self.assertIsNone(km._page_dep_scope.rec)
+
+    def test_what_is_held_together_of_a_row(self):
+        bare = lambda **k: json.loads(km._row_bare(dict({"kind": "tool", "uuid": "u1", "ts": "t"}, **k)))      # noqa: E731
+        self.assertEqual(bare(name="Bash", output="o", isError=True, pathLinks={}, key="u1#2"), {"kind": "tool", "uuid": "u1", "ts": "t", "name": "Bash", "output": "o", "isError": True}, "what a command said is the transcript's")
+        self.assertEqual(bare(name="Agent", output="o", isError=True, agentId="a", input="i", _past=True), {"kind": "tool", "uuid": "u1", "ts": "t", "name": "Agent", "input": "i"}, "an agent's report is the kernel's")
+        self.assertEqual((bare(kind="postal-service", summary="s", body="b"), bare(kind="compact", summary="s")), ({"kind": "postal-service", "uuid": "u1", "ts": "t", "body": "b"}, {"kind": "compact", "uuid": "u1", "ts": "t", "summary": "s"}))
+        self.assertEqual((bare(uuid="ev:12"), bare(uuid=None)), ({"kind": "tool", "ts": "t"},) * 2)
 
     def test_when_one_is_noted(self):
         sid, look = self.chat(); sh = self.sh; look(); sh.live_at = -1e9; due = lambda n=9: sh.live_due(sid, n)      # noqa: E731
