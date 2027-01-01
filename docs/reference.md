@@ -3743,7 +3743,11 @@ The snapshot's fields, all plain numbers (`ms` is milliseconds of wall time):
   hour. Every hundred seconds both make the page: `drawn same`, `drawn raced`
   where something moved between the two, or `drawn diff`, which ends the
   drawing (`why`) until the file is written again, as eight `raced` in a row
-  do. `counts` holds
+  do. The process holds conversations up to `keepMb` (a thirty-second of the
+  machine's memory, 400 MB at least; `ROMP_READ_KEEP_MB` says otherwise), as it
+  counts them in `heldBytes`: `holds` is how many, and `dropped` how often one
+  was put out for want of room, to be read again when next asked for. A number
+  that keeps growing means they do not fit. `counts` holds
   `derived` (parts the kernel derived), `answered`, and `same`/`diff` for the
   `tree` (the parsed transcript), the `inputs` (the goal stores, captions,
   names and flags, which it reads from their files too), the `entry` (the

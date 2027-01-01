@@ -55,6 +55,18 @@ RECORDED = {"_closer_pending": ("closerPending", 0), "_interrupting": ("interrup
             "_awaiting_task_descs": ("awaitingTaskDescs", 0), "_warm_wanted": ("warmWanted", "row"), "_cap_switch_offer": ("capSwitchOffer", 0),
             "_bg_owner_tops": ("bgOwnerTops", 0), "_bg_service_descs": ("bgServiceDescs", 0)}
 STORE_TRANSIENT = ("_unread", "_relayPending")
+KEEP_MB = "ROMP_READ_KEEP_MB"
+
+
+def keep_mb():
+    """How many MB of conversations the other side may hold: a thirty-second of the machine's memory, and 400 at least. What does not fit
+    is read again each time it is asked for, and puts out another that is asked for next: eleven conversations of 620 MB took 4 s each
+    time round, and every page and part asked for meanwhile was late (2027-01-01)."""
+    try:
+        ram = os.sysconf("SC_PHYS_PAGES") * os.sysconf("SC_PAGE_SIZE")
+    except (AttributeError, OSError, ValueError):
+        ram = 0
+    return max(400, ram // 32 >> 20)
 
 
 def _plain(o):
@@ -155,7 +167,7 @@ class Shadow:
         self.reasons = collections.Counter()
         self.ms = [0.0, 0.0]
         self.made_ms = collections.Counter()
-        self.held = 0
+        self.held = self.dropped = 0
         self.ids = itertools.count(1)                       # a question's number is taken once: several threads ask
         self.looking = threading.Lock()
         self.mode = ""                                      # the setting's word while it holds
@@ -950,7 +962,8 @@ class Shadow:
         if self.mode != "serve" and os.path.exists("/usr/bin/nice"):
             argv = ["/usr/bin/nice", "-n", "19"] + argv
         self.n["spawned"] += 1
-        return subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, start_new_session=True)
+        return subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, start_new_session=True,
+                                env={KEEP_MB: str(keep_mb()), **os.environ})
 
     def loop(self, q):
         proc, fails, told = None, 0, None                   # `told`: the shared line this process has
@@ -992,6 +1005,7 @@ class Shadow:
                     if self.q is not q:
                         break                               # the setting changed meanwhile: nobody asks any more
                     self.holds = frozenset(a.get("holds") or ())
+                    self.held, self.dropped = a.get("held") or 0, a.get("dropped") or 0
                     if sid and a.get("entry") in ("same", "given") and not self.draws:
                         self.unfit.pop(sid, None)           # asked about by itself it was answered (of a page to be sent only the page says so)
                     if isinstance(want, _Wait):
@@ -1060,7 +1074,6 @@ class Shadow:
         for key, verdict in helped.items():
             self.n["%s %s" % (key, verdict)] += 1
         self.ms[0] += (a.get("ms") or [0, 0])[0]; self.ms[1] += (a.get("ms") or [0, 0])[1]
-        self.held = a.get("held") or 0
         if a.get("tree") == "diff":
             self.apart(sid, a)
         elif a.get("entry") == "diff":
@@ -1103,7 +1116,7 @@ class Shadow:
     def report(self):
         n, all_s, worst = self.waited
         return {"on": self.on, "mode": self.mode, "serveMs": [round(all_s / n * 1e3, 1), round(worst * 1e3, 1)] if n else None, "why": self.why, "queued": self.q.qsize(), "parseMs": round(self.ms[0], 1), "deriveMs": round(self.ms[1], 1),
-                "laneMs": round(self.made_ms["lane"], 1), "rowsMs": round(self.made_ms["rows"], 1), "unitsMs": round(self.made_ms["units"], 1), "boardMs": round(self.made_ms["board"], 1), "timelineMs": round(self.made_ms["timeline"], 1), "rowMs": round(self.made_ms["row"], 1), "pageMs": round(self.made_ms["page"], 1), "drawMs": round(self.drew_s * 1e3, 1), "tree": self.trees.report(), "heldBytes": self.held, "counts": dict(self.n), "reasons": dict(self.reasons.most_common(12))}
+                "laneMs": round(self.made_ms["lane"], 1), "rowsMs": round(self.made_ms["rows"], 1), "unitsMs": round(self.made_ms["units"], 1), "boardMs": round(self.made_ms["board"], 1), "timelineMs": round(self.made_ms["timeline"], 1), "rowMs": round(self.made_ms["row"], 1), "pageMs": round(self.made_ms["page"], 1), "drawMs": round(self.drew_s * 1e3, 1), "tree": self.trees.report(), "heldBytes": self.held, "holds": len(self.holds), "dropped": self.dropped, "keepMb": keep_mb(), "counts": dict(self.n), "reasons": dict(self.reasons.most_common(12))}
 
 
 def differ(a, b, at):

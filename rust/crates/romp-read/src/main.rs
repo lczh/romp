@@ -55,8 +55,11 @@ use std::path::{Path, PathBuf};
 use std::rc::{Rc, Weak};
 use std::time::Instant;
 
-/// Sessions past this many bytes in all are not held: the one asked longest ago is dropped, and parsed again when it comes back.
+/// Sessions past this many bytes in all are not held: the one asked longest ago is dropped, and parsed again when it comes back. The
+/// kernel says how many, by the machine's memory (rust_shadow.keep_mb), in `KEEP_MB`: where all that are asked for in turn do not fit,
+/// each one read puts out the next, for as long as they are asked (2027-01-01: eleven conversations of 620 MB, every page late).
 const KEEP_BYTES: usize = 400 << 20;
+const KEEP_MB: &str = "ROMP_READ_KEEP_MB";
 
 /// What a session is held for, in bytes: a record of its transcript, an atom beside that, and an atom's own record twice, packed and in
 /// the views' types. Within 13 percent of what each of eleven transcripts was measured to take alone, and 2 of them all: a Codex one,
@@ -1114,7 +1117,9 @@ fn main() {
     let mut shared = Shared::none(String::new());
     let mut logs = frame::Logs::default();
     let mut drawn: Option<draw::Drawn> = None;
+    let keep = std::env::var(KEEP_MB).ok().and_then(|v| v.parse::<usize>().ok()).map_or(KEEP_BYTES, |mb| mb << 20);
     let (stdin, mut out) = (std::io::stdin().lock(), std::io::stdout().lock());
+    let mut dropped = 0;
     for (tick, line) in stdin.lines().enumerate() {
         let Ok(line) = line else { return };
         let a = match decode(line.as_bytes()) {
@@ -1208,9 +1213,10 @@ fn main() {
             x.store.entries().map(|(_, e)| e.bytes_held() + e.records() * RECORD).sum::<usize>() + atoms * ATOM + packed * PACKED
         };
         let held = |m: &HashMap<String, Session>| m.values().map(size).sum::<usize>();
-        while sessions.len() > 1 && held(&sessions) > KEEP_BYTES {
+        while sessions.len() > 1 && held(&sessions) > keep {
             let oldest = sessions.iter().min_by_key(|(_, x)| x.used).map(|(k, _)| k.clone()).expect("not empty");
             sessions.remove(&oldest);
+            dropped += 1;
         }
         let (id, mut a) = a;
         let mut part = a.part.take().or_else(|| a.row.take().map(|r| dumps(&r)));
@@ -1232,6 +1238,7 @@ fn main() {
             ("stood", Value::Int(a.stood as i64)),
             ("ms", Value::Array(a.ms.iter().map(|m| Value::Float((m * 100.0).round() / 100.0)).collect())),
             ("held", Value::Int(held(&sessions) as i64)),
+            ("dropped", Value::Int(dropped)),
             ("holds", Value::Array(sessions.iter().filter(|(_, x)| x.live.leaf().is_some()).map(|(k, _)| s(k)).collect())), // with a parse that stands
         ]);
         let said = writeln!(out, "{}", dumps(&row)).and_then(|()| part.map_or(Ok(()), |p| writeln!(out, "{p}"))).and_then(|()| out.write_all(rows.as_bytes())).and_then(|()| out.flush());

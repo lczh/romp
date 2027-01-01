@@ -41,7 +41,7 @@ with open(%r, "a") as log:
         if how == "noise":
             print("not json", flush=True); continue
         print(json.dumps({"id": m["id"], "tree": "same", "entry": how, "why": "" if how == "same" else "items[3].title: differs",
-                          "ms": [1.5, 0.5], "held": 7}), flush=True)
+                          "ms": [1.5, 0.5], "held": 7, "holds": ["a", "b"], "dropped": 3}), flush=True)
 '''
 
 
@@ -125,6 +125,26 @@ class Off(_Shadowed):
             self.assertFalse(self.sh.enabled(), w)
         self.word(" ON\n")
         self.assertTrue(self.sh.enabled())
+
+    def test_it_may_hold_a_thirty_second_of_the_machines_memory(self):
+        for gb, mb in ((64, 2048), (16, 512), (8, 400)):
+            with mock.patch.object(rsh.os, "sysconf", lambda k, gb=gb: {"SC_PHYS_PAGES": gb << 16, "SC_PAGE_SIZE": 1 << 14}[k]):
+                self.assertEqual(rsh.keep_mb(), mb)
+        with mock.patch.object(rsh.os, "sysconf", side_effect=ValueError):
+            self.assertEqual(rsh.keep_mb(), 400)
+        ran = []
+        with mock.patch.object(rsh.subprocess, "Popen", lambda argv, **k: ran.append(k["env"])), mock.patch.object(rsh, "keep_mb", lambda: 1234):
+            self.sh.spawn()
+            with mock.patch.dict(os.environ, {rsh.KEEP_MB: "77"}):
+                self.sh.spawn()                          # said from outside: that stands
+        self.assertEqual([e[rsh.KEEP_MB] for e in ran], ["1234", "77"])
+        self.assertEqual(ran[0].get("PATH"), os.environ.get("PATH"), "the rest of the environment as it is")
+
+    def test_what_it_holds_and_drops_is_said(self):
+        self.fake("same"); self.word("on"); self.feed()
+        self.assertTrue(until(lambda: self.sh.held == 7), self.sh.report())
+        r = self.sh.report()
+        self.assertEqual((r["heldBytes"], r["holds"], r["dropped"], r["keepMb"]), (7, 2, 3, rsh.keep_mb()))
 
     def test_without_the_program_it_stays_off_and_says_so(self):
         with mock.patch.dict(os.environ, {"ROMP_READ_BIN": str(Path(self.td.name) / "absent")}):
@@ -630,6 +650,18 @@ class BackgroundWorkAsRustReadsIt(_Shadowed):
             p.stdin.write(json.dumps(m) + "\n"); p.stdin.flush()
             a = json.loads(p.stdout.readline())
             self.assertEqual(set(a["helpers"].values()), {"same"}, a)
+
+    def test_conversations_past_what_it_may_hold_are_dropped_and_said(self):
+        # eleven that did not fit were read again and again, each putting out the next, and nothing said so (2027-01-01)
+        d = Path(self.td.name) / "room"; d.mkdir(); msgs = []
+        for n in range(3):
+            sid = "%08d-dede-4444-8888-ffffffffffff" % n; leaf = d / (sid + ".jsonl")
+            leaf.write_text("".join(json.dumps(o) + "\n" for o in self.transcript(random.Random(n))))
+            msgs.append(self.msg(n, sid, leaf, d / "none", {"state": "idle"}, {"nodes": {}}, {}))
+        for mb, holds, dropped in (("0", 1, 5), ("400", 3, 0), ("no number", 3, 0)):
+            with self.subTest(mb=mb), mock.patch.dict(os.environ, {rsh.KEEP_MB: mb}):
+                a = self.ask([dict(m, id=i) for i, m in enumerate(msgs * 2)])
+                self.assertEqual([(len(x["holds"]), x["dropped"]) for x in a][-1], (holds, dropped))
 
     def test_who_still_waits_on_whom(self):
         r, d, msgs, seen = random.Random(4), Path(self.td.name) / "mail", [], collections.Counter()
