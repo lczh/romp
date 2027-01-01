@@ -329,6 +329,20 @@ and a node that moved on mid-call (you resolved or cleared it) is skipped
 with a `drift-skip` error row rather than overwritten. `ROMP_UNBLOCKER=0`
 disables.
 
+The same pass closes a question you answered **in the session it is about**
+(`_answered_elsewhere`, `ELSEWHERE_SYS`). A manager and its worker often hold
+one question for you ("May tests run the second step?" on the manager's card,
+"May I run the second step?" on the worker's); you answer where the work is,
+and nothing in the manager's own conversation ever says so. So an open question
+that names another session is also held against what you typed there since it
+was asked, each message beside the end of what that session had just said to
+you, and a small call decides whether one of them answers this very question:
+a bare "yes" or "push" answers what it followed and nothing else, and any doubt
+holds. Only your own typed words count, never mail or romp's lines. It runs in
+that direction alone: the session that needs the answer is the one that got it.
+`blockCheckPeerT` remembers the newest message looked at, so a question is
+looked at once per new message there.
+
 **distiller.** When a top card completes and settles: `BACKGROUND:`
 (re-orientation for a reader who lost the thread) plus `TAKEAWAY:` (the one
 thing you would most want to know now that it is done), consuming the
