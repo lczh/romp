@@ -1858,6 +1858,13 @@ def _entry_sum(ent):
     return (ent[2], ent[10]) if ent is not None and len(ent) > 10 and ent[9] == 0 else None
 
 
+def _states_at(path, gen):
+    """Whether a fold's state, held or waiting to be restored, stands at generation `gen` of `path`'s entry."""
+    pend = _CKPT_PENDING.get(path)
+    return (pend is not None and pend.get("gen") == gen) or any(
+        cur is not None and cur[1] == gen for cur in [cache.get(path) for cache in list(_FOLD_REG.values())])
+
+
 def _doc_sum(path, st=None):
     """The checksum `path`'s checkpoint carries, (end, crc), or None. With `st`, the file's stat, only when the document stands
     against it: an entry that took the sum of a document nobody had compared would prove that document to itself (review)."""
@@ -2482,9 +2489,10 @@ def checkpoint_write(path, force=False):
     if not folds and not force:
         return False
     carried = _carry_forward_states(key, folds, base, count, size, mtime, held)
+    if held is not None and carried and _doc_sum(key) is None:
+        carried = {}                                      # on the guard alone (an older kernel's document): this entry's checksum does
+    #                                                       not vouch for them, and is worth more than the one refold each costs
     folds.update(carried)                                 # the disk document's states for folds this process never ran
-    if carried and _doc_sum(key) is None:
-        held = None                                       # carried on the guard alone: no checksum vouches for them
     with _CKPT_LOCK:
         retired = set(_RETIRED_FOLDS.get(key, ()))        # taken AFTER the cursor snapshot and the carry: a forget that raced the
     for n in retired:                                     #  snapshot still omits its fold here; every name taken is honoured by
@@ -3292,8 +3300,10 @@ def _read_jsonl_entry_unlocked(path, on_fail=None, tail_ok=False, tail_from=None
                         _count_read(path, nread)
                         base, gen, done, kind = 0, gen0, True, "upgrade"
                         held = _entry_sum(hit)
-                        if held is None:
-                            crc_start = None              # the folds keep their place on the guard alone: no checksum vouches for them
+                        if held is None and _states_at(path, gen0):
+                            crc_start = None              # they keep their place on the guard alone: no checksum vouches for them
+                        elif held is None:
+                            pass                          # no state of this generation yet: the sum is of all that will be
                         elif _held_crc(fh, path, held[0], max(held[0], offset), held[1]) != crc[0]:
                             gen, kind = _next_gen(), "rewrite"   # not the bytes the folds stepped over
                 else:

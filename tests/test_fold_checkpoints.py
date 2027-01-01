@@ -429,16 +429,42 @@ class GenericFold(Base):
                 self.assertEqual((self.fold(), self.fold("other", {})), ([9, 1, 2, 3, 4], [9, 1, 2, 3, 4]))
                 self._next_boot("t", "other", truth=[9, 1, 2, 3, 4])
 
-    def test_states_carried_from_an_older_kernels_document_get_no_checksum(self):
-        # one written beside this process, without the field: its guard stands over an edited file that grew
+    def test_no_state_is_carried_from_an_older_kernels_document_under_a_checksum(self):
+        # one written beside this process, without the field: its guard stands over an edited file that grew. The checksum stays, or
+        # one fold that no longer runs would keep every later document without it (review)
         self._stood(["other"]); self.fold(); self._edit(); self.fold()
         _append(self.p, {"n": 4}); self.assertEqual(self.fold(), [9, 1, 2, 3, 4])
         self.assertEqual(self._sum(), self._file_sum())
         doc = self.doc(self.p); del doc["crc"]; em._ckpt_file(self.p).write_text(json.dumps(doc))
         em.checkpoint_write(self.p)
-        self.assertEqual((sorted(self.doc(self.p)["folds"]), self.doc(self.p).get("crc")), (["other", "t"], None))
+        self.assertEqual((sorted(self.doc(self.p)["folds"]), self.doc(self.p).get("crc")), (["t"], list(self._file_sum())))
         self.cache.clear(); self.fresh_process(); self._touch()
         self.assertEqual((self.fold(), self.fold("other", {})), ([9, 1, 2, 3, 4], [9, 1, 2, 3, 4]))
+
+    def test_a_whole_read_over_states_on_the_guard_alone_has_no_checksum(self):
+        for name, first in (("held by a fold", lambda: (self.fold(), em._CKPT_PENDING.clear())), ("waiting to be restored", lambda: em._read_jsonl_entry(self.p, tail_ok=True))):
+            with self.subTest(name):
+                self._stood()
+                doc = self.doc(self.p); del doc["crc"]; em._ckpt_file(self.p).write_text(json.dumps(doc))
+                self._edit(); _append(self.p, {"n": 4}); first(); em._read_jsonl_incremental(self.p)
+                self.assertEqual((em._JSONL_CACHE[self.p][5], self._sum()), (0, None))
+                self.fold(); self._touch()
+                self.assertEqual(self.fold(), [9, 1, 2, 3, 4])
+
+    def test_an_older_kernels_document_costs_one_refold_whoever_reads_first(self):
+        # the assembly's cut read first, over a document without the field or none: the folds then read the file whole, and that
+        # read's checksum is theirs (review: it was withheld, in every life again)
+        for name, first in (("a fold", lambda: None), ("the assembly's cut", self._cut), ("a whole reader", lambda: em._read_jsonl_incremental(self.p))):
+            for gone in (False, True):
+                with self.subTest(name, document_gone=gone):
+                    self._stood(["other"])
+                    doc = self.doc(self.p); del doc["crc"]
+                    em._ckpt_file(self.p).unlink() if gone else em._ckpt_file(self.p).write_text(json.dumps(doc))
+                    self._touch(); first()
+                    self.assertEqual((self.fold(), self.fold("other", {})), ([0, 1, 2, 3], [0, 1, 2, 3]))
+                    self._next_boot("t", "other")
+                    self.cache.clear(); self.fresh_process(); self._touch(); first()
+                    self.fold(); self.assertEqual(self.kinds[-1], "restore")
 
     def test_the_checksum_of_a_cut_before_the_end(self):
         # a fold that lags puts the document's cut at its own count, and the assembly's cut lies where it likes: the checksum is
