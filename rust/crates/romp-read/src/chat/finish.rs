@@ -464,7 +464,14 @@ pub fn finish(a: &Ask, mut rows: Vec<Value>) -> Res<Vec<Value>> {
     }
     if a.page {
         if a.ext > a.hi && let Some(end) = turns.iter().position(|t| t.unwrap_or(a.lo) >= a.hi) {
+            // of two agents' calls under one id the kernel stamps the last: one past the end, where there is any
+            let past: Vec<Value> = rows[end..].iter().filter(|r| is(r, "kind", "tool")).map(|r| get(r, "toolUseId").clone()).collect();
             rows.truncate(end);
+            if a.book.is_some() && !past.is_empty() {
+                for r in rows.iter_mut().filter(|r| matches!(text(get(r, "name")), Some("Agent" | "Task")) && is(r, "kind", "tool") && past.contains(get(r, "toolUseId"))) {
+                    put(r, "_past", Value::Bool(true));
+                }
+            }
         }
         let fork = get(a.facts, "branch");
         let cut = or_blank(get(fork, "cut"), "a fork's cut")?;

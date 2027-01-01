@@ -4671,3 +4671,23 @@ The kernel's other threads run while it waits.
 **What it gave.** One session of 300 turns beside a copy of the real log: 1.1 ms for the question after a letter, 11.1 before, as when nothing moved.
 
 **Checks.** `romp-spike live` has steps now in which only letters come, or a log written anew lacks some, and asks as the reader does (`Live::kept`): 23,149 trees over five seeds, each a cold parse's. A tree deaf to letters is found 24 times in 400 cases. `Waits` row by row is `Waits` at once over 400 random logs, and the log read as it grows, is cut or written anew is the log read at once (`Mail::bring`); four mistakes planted there are found. The review put 52,000 more trees and 24,000 letters to it and found it right.
+
+## M2.23: a page of older chat turns (2027-01-01)
+
+**The question.** M2.12 finished the chat's rows from facts the kernel took off its own finished rows. What does it take to show a page Python has not made?
+
+**Which page.** A chat's live end is kept from one build to the next and costs what changed. Its older turns are made anew for each page: sixteen turns, made when a card's anchor far up the chat is made ready for a click, or when a reader scrolls there. Nothing in them moves, they have no window of a browser's own, and what is made is one list.
+
+**How.** `build_session` goes the usual way up to its loop, with everything a page starts from: the notes and how far they were read, the seams, whether the turn is open. There it asks (`Shadow.chat_page`) in place of the loop. Of the mail only the names and colors go along: `romp-read` reads the log itself (`chat/book.rs`), each letter with what came of it, and keeps it as the log grows. The captions go on afterwards, as do file links, previews, pins, task outputs, the queue's ids and the agents' stamps, by the very helpers the loop uses (`_dress`). An agent's stamps touch nothing that is decided before them: they can come last.
+
+**What it gave**, over 83 pages (34,311 rows) of eight real chats, both sides after a first look at the files:
+
+| a chat of | Python, middle | there and back |
+|---|---|---|
+| 1,300 rows a page | 145 ms | 87 ms |
+| 620 rows | 42 ms | 28 ms |
+| 540 rows | 31 ms | 15 ms |
+
+The small ones are even. The first version was no faster than Python: each record of a page was read from the file by itself. They are read at once now and decoded side by side (`Entry::records_of`). What makes a page slow the first time, up to 1.7 s, is neither side's rows: the agents' own transcripts and the captions are read once, by Python.
+
+**Checks.** The 83 pages and some 700 random ones a run are Python's in every field, as are the notes by which a kept page is looked at again.

@@ -35,6 +35,28 @@ pub fn dumps(value: &Value) -> String {
     out
 }
 
+/// `dumps` of a list, a long one's parts written side by side.
+pub fn dumps_list(items: &[Value]) -> String {
+    let write = |some: &[Value]| {
+        let mut out = String::new();
+        for (i, item) in some.iter().enumerate() {
+            if i > 0 {
+                out.push_str(", ");
+            }
+            write_value(&mut out, item);
+        }
+        out
+    };
+    if items.len() < 64 {
+        return format!("[{}]", write(items));
+    }
+    let parts: Vec<String> = std::thread::scope(|s| {
+        let parts: Vec<_> = items.chunks(items.len().div_ceil(4)).map(|c| s.spawn(move || write(c))).collect();
+        parts.into_iter().map(|p| p.join().expect("writing does not panic")).collect()
+    });
+    format!("[{}]", parts.join(", "))
+}
+
 /// Append `json.dumps(value)` to `out`.
 pub fn write_value(out: &mut String, value: &Value) {
     match value {
@@ -162,6 +184,14 @@ mod tests {
 
     fn obj(members: Vec<(&str, Value)>) -> Value {
         Value::Object(members.into_iter().map(|(k, v)| (k.to_string(), v)).collect())
+    }
+
+    #[test]
+    fn a_list_written_side_by_side_is_the_list() {
+        for n in [0, 1, 2, 63, 64, 65, 67, 1001] {
+            let items: Vec<Value> = (0..n).map(|i| obj(vec![("n", Value::Int(i)), ("s", Value::Str("\u{e9} ".repeat(i as usize % 7)))])).collect();
+            assert_eq!(dumps_list(&items), dumps(&Value::Array(items.clone())), "{n}");
+        }
     }
 
     #[test]

@@ -738,7 +738,7 @@ fn answer(msg: &Value, sessions: &mut HashMap<String, Session>, mail: &mut Mail,
         a.ms[1] = t1.elapsed().as_secs_f64() * 1e3;
         return match made {
             Ok(v) => {
-                (a.part, a.entry) = (Some(dumps(&v)), "given");
+                (a.part, a.entry) = (Some(if shown { romp_json::dumps_list(list(&v)) } else { dumps(&v) }), "given");
                 if shown {
                     a.head = Value::Bool(true); // on a line of its own, for the one who asked to read
                 }
@@ -951,13 +951,13 @@ fn chat_rows(ask: &Value, seen: &Tree, whole: &dyn Fn(&[&romp_events::tree::Atom
         atoms: (lo..ext).contains(&i).then(|| made.by_ref().take(t.atoms.len()).collect()),
     }).collect();
     let mut chips = std::collections::HashSet::new();
-    for a in seen.turns.iter().flat_map(|t| &t.atoms) {
+    let notes = |k: &str| list(get(get(ask, "notes"), k));
+    for a in seen.turns.iter().flat_map(|t| &t.atoms).filter(|_| !notes("gestures").is_empty()) {
         if a.rec.has("command") && a.rec.has("_echo_text") {
             let field = |k: &str| a.rec.get(k).map_or(Value::Null, |v| v.value());
             chips.insert((int(&field("t"))?, text(&field("_echo_text")).ok_or("a command that is no text")?.to_string()));
         }
     }
-    let notes = |k: &str| list(get(get(ask, "notes"), k));
     let mut cursors = [0; 5];
     for (to, from) in cursors.iter_mut().zip(list(get(ask, "cursors"))) {
         *to = int(from)? as usize;

@@ -34,6 +34,9 @@ class Pages(cf.Finished):
         for f in ("src/my file.py", "src/main.rs", "notes.md", "b1.output", "b2.output", "shot.zip", "pic.png"):
             (self.dir / f).write_text("x = 1\n" * 3)
         q = mock.patch.object(km, "_cwd_of", lambda sid: str(self.dir)); q.start(); self.addCleanup(q.stop)
+        for i, color in enumerate(("#101010", "#202020", "")):         # names more than one session wears
+            for name in ("api", "web", "nobody"):
+                (km.NAMES / ("%s-%d" % (name, i))).write_text("%s\t/w\t%s\n" % (name, color))
         # the backend's ids of what was queued: for some texts, by the record, its time and its blocks
         ids = lambda sid, u, texts, t=None: ["q:%s:%d:%d:%s" % (u, i, len(x), t) if len(x) % 3 else None for i, x in enumerate(texts)]      # noqa: E731
         q = mock.patch.object(km._UNOWNED, "qids_for_landing", ids, create=True); q.start(); self.addCleanup(q.stop)
@@ -50,7 +53,12 @@ class Pages(cf.Finished):
                 t, uuids = crows.ChatRows.session(self, r, sid)
         for kept in (km._PATH_LINK_CACHE, km._SPACE_PATH_CACHE):       # by session and record, and these records' names come again
             kept.clear()
-        self.tpath[sid].write_text(re.sub(r'"agentId": "ag(\d+)"', lambda m: '"agentId": "a%016x"' % int(m[1]), self.tpath[sid].read_text()))
+        text = re.sub(r'"agentId": "ag(\d+)"', lambda m: '"agentId": "a%016x"' % int(m[1]), self.tpath[sid].read_text())
+        agents = re.findall(r'"id": "(tool\d+)", "name": "Agent"', text)
+        if len(agents) > 1 and r.random() < .6:                        # two agents' calls under one id
+            a, b = r.sample(agents, 2); text = text.replace('"%s"' % b, '"%s"' % a)
+        self.tpath[sid].write_text(text)
+        log = jd.STATE / "states" / (sid + ".jsonl"); log.write_text(log.read_text().replace("a reply that was lost", "a lost one, see notes.md"))
         own = self.tpath[sid].with_suffix("") / "subagents"; own.mkdir(parents=True, exist_ok=True)
         for line in self.tpath[sid].read_text().splitlines():           # a file for some of the agents its results name
             tur = json.loads(line).get("toolUseResult")
@@ -112,7 +120,7 @@ class Pages(cf.Finished):
                     self.assertEqual(links(mine["events"]), links(theirs["events"]))
                     seen["pages"] += 1; seen["notes of agents"] += len(has["agents"]); seen["notes of outputs"] += len(has["outs"])
                     for e in theirs["events"]:
-                        self.assertNotIn("_texts", e)
+                        self.assertNotIn("_texts", e); self.assertNotIn("_past", e)
                         seen["%s %s" % (e["kind"], e.get("direction") or "")] += 1
                         seen.update(k for k in e if e[k])
                         seen["a caption, arrived"] += e.get("direction") == "in" and bool(e.get("summary")); seen["a caption, sent"] += e.get("direction") == "out" and bool(e.get("summary"))
@@ -161,6 +169,8 @@ class Pages(cf.Finished):
         for i in range(12):
             self.assertEqual(json.dumps(page(), sort_keys=True), json.dumps(first, sort_keys=True))
         self.assertEqual(n(), {"page same": 2, "page made": 11})
+        size = next(iter(km._PAGE_CACHE.values()))[1]
+        self.assertTrue(.5 < size / len(json.dumps(first)) <= 1, "its size is known without writing it out again")
         for _ in range(15):
             page(warm=False)
         self.assertEqual(n(), {"page same": 2, "page made": 26}, "a reader's is not held up by a comparison")
@@ -174,7 +184,7 @@ class Pages(cf.Finished):
         self.assertEqual(n(), {"page same": 1})
 
         def other(*a, **k):
-            rows = real(*a, **k); rows[1]["secret words"] = 1; return rows
+            rows, size = real(*a, **k); rows[1]["secret words"] = 1; return rows, size
         build, made = km.build_session, []
 
         def moves(*a, **k):                                  # each page Python makes is another
@@ -213,6 +223,10 @@ class Pages(cf.Finished):
             self.assertEqual(self.sh.chat_page_due(fm.SIDS[0], False), "" if what == "late" else "draw", what)
             self.sh.chat_rest[0] = -9.0
         self.assertTrue(until(lambda: self.sh.q.empty() and not self.sh.busy))
+        with mock.patch.object(rsh, "outline", lambda ps: ["of another tree"]):
+            km._parse(str(self.tpath[fm.SIDS[0]]), fm.SIDS[0], NOW).pop("_digest")
+            self.assertEqual(json.dumps(page(warm=False)), json.dumps(want)); self.assertEqual(self.sh.reasons["chat unpaged: the tree differs"], 1)
+        km._parse(str(self.tpath[fm.SIDS[0]]), fm.SIDS[0], NOW).pop("_digest")
         page(warm=False); self.assertEqual(n()["page made"], 1); self.assertEqual(self.sh.chat_rest[1], 0, "answered in time again")
         self.sh.holds = frozenset()
         self.assertEqual(self.sh.chat_page_due(fm.SIDS[0], True), "", "nor of a session it would have to read first")

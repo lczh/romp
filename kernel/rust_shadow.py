@@ -814,7 +814,7 @@ class Shadow:
             self.chat_rest = [time.monotonic() + min(600.0, 5.0 * 2 ** min(self.chat_rest[1], 7)), self.chat_rest[1] + 1]
 
     def chat_page(self, sid, path, ps, span, start, notes, narration, facts):
-        """The finished rows of a page of older turns (build_session's `page`), made there, or None. `facts`: what of them only the kernel knows.
+        """The finished rows of a page of older turns (build_session's `page`), made there, and how long they are as text; or None. `facts`: what of them only the kernel knows.
         What it finds on the disk or in a backend for a row it adds to them itself. This thread waits; the others run meanwhile."""
         try:
             msg = self.tree(sid, str(path or ""), ps)
@@ -845,7 +845,7 @@ class Shadow:
                 return self.unpaged(generic(str(a.get("why") or a.get("entry") or "no answer")), late=not a)
             self.chat_rest[1] = 0
             self.made_ms["chat"] += (a.get("ms") or [0, 0])[1]
-            return json.loads(a["part"])
+            return json.loads(a["part"]), len(a["part"])
         except queue.Full:
             return self.unpaged("no room for the question", late=True)
         except Exception as e:                              # noqa: BLE001 - counted: Python makes the page

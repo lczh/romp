@@ -51650,6 +51650,8 @@ def build_session(sid, now, live_map=None, path_override=None, tail_cap_t=None, 
         for ev in rows:
             if ev["kind"] == "tool":
                 calls[ev.get("toolUseId")] = ev
+                if ev.pop("_past", False):                           # a call past the page's end has this id too, and is the one that is stamped
+                    calls.pop(ev.get("toolUseId"))
             elif ev["kind"] == "postal-service" and ev.get("mid"):
                 cap = _msum().get(ev["mid"])
                 if cap or ev["direction"] == "in":
@@ -51670,10 +51672,11 @@ def build_session(sid, now, live_map=None, path_override=None, tail_cap_t=None, 
              "open": _turn_open(sid, [_t for _t in _turns if not _t.get("echoTurn")], tm0, str(sess.get("anchor") or "")), "texts": hasattr(be, "qids_for_landing")})
         try:
             if _rows is not None:
+                _rows, _size = _rows
                 _dress(_rows)
                 if drawn == "draw":
                     _rust_shadow().chat_paged("made")
-                return {"type": "chatPage", "id": sid, "events": _rows, "lo": _lo, "hi": _hi, "n": len(_turns)}
+                return {"type": "chatPage", "id": sid, "events": _rows, "lo": _lo, "hi": _hi, "n": len(_turns), "bytes": _size}
         except Exception as e:
             _rust_shadow().unpaged("dressing: %s" % type(e).__name__)
         if drawn == "only":
@@ -69051,7 +69054,8 @@ def _chat_history_page(sid, lo, hi, now, sess=None, live_map=None, sig=None, sta
         _page_dep_scope.rec = None
     evs = (page or {}).get("events") or []
     rec = _page_live_record(sid, evs, notes, _nrev) if sig is not None else None
-    nbytes = len(json.dumps(evs)) if sig is not None else 0   # before the lock: a page of a megabyte would hold every other reader
+    # before the lock: a page of a megabyte would hold every other reader. One the Rust side made came with its size, all but what was added here
+    nbytes = (page or {}).get("bytes") or len(json.dumps(evs)) if sig is not None else 0
     with _page_lock:
         _PAGE_STATS["renderMs"] += (time.monotonic() - t0) * 1000
         if sig is not None:
