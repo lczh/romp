@@ -2500,3 +2500,63 @@ test("bells follow the dashboard: a linked kernel's card paints against THIS ker
   assert.deepEqual(posted.slice(sent3).filter((m) => m.type === "cardNotify"), [{ type: "cardNotify", itemId: "r2", sid: RT, value: false }]);
   await dispatch(frame([g1, g2, g3]));   // the board back to three
 });
+
+// THE OLD FINISHED CARDS (feed-older.ts, the user 2027-01-01): what finished over a week ago stands behind one line under the
+// Completed header and is not built until the line is clicked or a jump asks for a card of it; the column's number never moves.
+test("finished cards of more than a week ago stand behind one line: not built, still counted, opened by a click, and a jump draws the one it wants", async () => {
+  const DAY = 86400, done = (id: string, days: number, over: Record<string, unknown> = {}) =>
+    cardOf(id, API, "api", "#cc6633", "Finished " + id, "completed", { t: K0 - days * DAY, ...over });
+  const line = () => body.byId("feed-older") as any, board = (asks: any[]) => dispatch(frame(asks, { nowAt: Date.now() }));   // the kernel's clock as of this frame
+  const old = [done("o1", 30), done("o2", 9, { turnId: "turn-pair", groupTitle: "A pair" }), done("o3", 8, { turnId: "turn-pair", groupTitle: "A pair" })];
+  const near = [done("n1", 6.9), done("n2", 0), done("n3", 400, { t: 0 })];                      // …one whose time nobody knows
+  const note = done("o4", 50, { notice: { key: "k", rev: 1, producer: "web", body: "posted", actions: [], expiresAt: null } });
+  const waits = cardOf("o5", TESTS, "tests", "#33cc66", "An old question", "needs_input", { t: K0 - 60 * DAY });
+  const all = [g1, ...old, ...near, note, waits];
+  await board(all);
+  const built = (ids: string[]) => ids.filter((i) => card(i) || body.querySelector(`[data-key="g:turn-${i}"]`));
+  assert.deepEqual(built(["o1", "o2", "o3", "pair", "n1", "n2", "n3", "o4", "o5"]), ["n1", "n2", "n3", "o4", "o5"], "only the old finished ones are missing");
+  assert.equal(line().textContent, "▸ 3 older finished cards"); assert.equal(line().getAttribute("aria-expanded"), "false");
+  assert.equal(body.byId("col-completed-count")!.textContent, "7", "the column counts every card, a group by its members");
+  assert.equal(line().parentNode.children.indexOf(line()), 1, "right under the header");
+  // a jump to one of a pair: that row alone
+  const el = line();
+  await dispatch({ type: "revealCards", keys: ["a:o3"] });
+  assert.deepEqual(built(["o1", "pair"]), ["pair"]);
+  assert.equal(line().textContent, "▸ 1 older finished card"); assert.equal(body.byId("col-completed-count")!.textContent, "7");
+  await board(all);
+  assert.deepEqual(built(["o1", "pair"]), ["pair"], "it stays where the jump put it");
+  assert.equal(line(), el, "one element for the page's life: a push never rebuilds it under a click");
+  // open, and folded again: a click folds what the jump drew as well
+  const reads = rectReads;
+  el.onclick(ev);
+  assert.deepEqual(built(["o1", "pair"]), ["o1", "pair"]);
+  assert.equal(line().textContent, "▾ 3 older finished cards"); assert.equal(line().getAttribute("aria-expanded"), "true");
+  assert.equal(body.byId("col-completed-count")!.textContent, "7");
+  assert.equal(rectReads, reads, "no card glides to its place");
+  el.onclick(ev);
+  assert.deepEqual(built(["o1", "pair"]), []);
+  assert.equal(body.byId("col-completed-count")!.textContent, "7");
+  // a card a week old is put away with the next frame, and one followed up on is out at once
+  await board(all.map((a) => a === near[0] ? { ...a, t: K0 - 7 * DAY - 1 } : a === old[0] ? { ...a, column: "working", t: K0 } : a));
+  assert.deepEqual(built(["o1", "pair", "n1"]), ["o1"]);
+  assert.equal(colOf("o1"), "col-asks-list"); assert.equal(line().textContent, "▸ 3 older finished cards");
+  await dispatch(frame([g1, g2, g3]));
+  assert.equal(line().style.display, "none", "with none, no line");
+});
+
+test("400 finished cards cost the page what its recent ones do", async () => {
+  const many = (n: number, days: number, tag: string) => Array.from({ length: n }, (_, i) => cardOf(tag + i, API, "api", "#cc6633", "Finished " + i, "completed", { t: K0 - days * 86400 - i }));
+  const count = (n: any): number => 1 + (n.children || []).reduce((s: number, c: any) => s + count(c), 0);
+  const board = (asks: any[]) => dispatch(frame(asks, { nowAt: Date.now() }));
+  await board([g1, g2, g3, ...many(77, 2, "r")]);
+  const recent = count(body);
+  await board([g1, g2, g3, ...many(77, 2, "r"), ...many(324, 20, "x")]);
+  const folded = count(body);
+  (body.byId("feed-older") as any).onclick(ev);
+  const open = count(body);
+  (body.byId("feed-older") as any).onclick(ev);
+  assert.equal(folded, recent, "the old ones add no element");
+  assert.ok(open > 3 * folded, `open ${open} elements, folded ${folded}`);
+  console.log(`elements: ${folded} folded, ${open} open`);
+  await dispatch(frame([g1, g2, g3]));
+});

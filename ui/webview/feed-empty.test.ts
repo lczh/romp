@@ -55,6 +55,6 @@ test("an EMPTY column shows nothing — no '—' placeholder, and the count chip
   // the count chip shows the number only when > 0; an empty column's chip is blank AND collapsed (display:none)
   assert.match(FEED, /elc\.textContent = n \? String\(n\) : "";/);
   assert.match(FEED, /elc\.style\.display = n \? "" : "none";/);
-  assert.match(FEED, /for \(const k of activeCols\(\)\) setCount\(cols\.counts\[k\], nCards\(buckets\[k\]\)\);/);   // headers (grouped mode) aren't counted
+  assert.match(FEED, /for \(const k of activeCols\(\)\) setCount\(cols\.counts\[k\], nCards\(buckets\[k\]\) \+ \(k === "completed" \? olderHidden : 0\)\);/);   // headers (grouped mode) aren't counted
   assert.doesNotMatch(FEED, /asksCount\.textContent = String\(/, "the unconditional String(count) is gone");
 });
