@@ -1821,23 +1821,36 @@ def _ckpt_verdict(doc, st_size, st_mtime):
 
 
 def _doc_verdict(doc, path, st_size, st_mtime, held=None):
-    """_ckpt_verdict, and where only the time moved the document's own checksum decides: Claude Code moves the mtime of an
-    up-to-date transcript, and nothing else, each time it resumes one (2027-01-01). The bytes are read raw (30 ms for 100 MB), or
-    not at all when `held`, an entry's (offset, crc), is the document's. One that stands is written again, at the new time."""
+    """_ckpt_verdict, settled by the checksum the document carries where there is one (2027-01-01): Claude Code moves the mtime of
+    an up-to-date transcript, and nothing else, each time it resumes one. `held` is the (offset, crc) of the entry the document's
+    states would join: they are of the same bytes when the document's sum, gone on with to the entry's offset, is the entry's, so
+    only what was appended since is read, whatever the size and the time say. With no entry yet, a moved time alone is settled by
+    one raw pass over the file (30 ms for 100 MB). A document that stands at another time is written again at the new one."""
     verdict = _ckpt_verdict(doc, st_size, st_mtime)
-    if verdict != "rewrite" or st_size != int(doc["size"]) or not doc.get("crc"):
+    moved = verdict == "rewrite" and st_size == int(doc["size"])
+    if not doc.get("crc") or not (verdict is None or moved):
         return verdict
     end, crc = doc["crc"]
-    if held != (end, crc):
-        try:
-            with open(path, "rb") as fh:
-                if _held_crc(fh, str(path), 0, end) != crc:
-                    return verdict
-        except OSError:
-            return verdict
-    with _CKPT_LOCK:
-        _FOLD_DIRTY.add(str(path))
+    if held is not None and held[0] >= end:
+        if not _bytes_sum_to(path, end, crc, *held):
+            return verdict or "guard"                     # a file that grew over other bytes: as its guard would say of the last 64
+    elif moved and not _bytes_sum_to(path, 0, 0, end, crc):
+        return verdict
+    if moved:
+        with _CKPT_LOCK:
+            _FOLD_DIRTY.add(str(path))
     return None
+
+
+def _bytes_sum_to(path, start, crc, end, want):
+    """Whether `crc`, gone on with over the file's bytes [start, end), is `want`."""
+    if start == end:
+        return crc == want
+    try:
+        with open(path, "rb") as fh:
+            return _held_crc(fh, str(path), start, end, crc) == want
+    except OSError:
+        return False
 
 
 def _entry_sum(ent):
@@ -1845,10 +1858,13 @@ def _entry_sum(ent):
     return (ent[2], ent[10]) if ent is not None and len(ent) > 10 and ent[9] == 0 else None
 
 
-def _doc_sum(path):
-    """The checksum `path`'s checkpoint carries, (end, crc), or None. It proves nothing until it is compared with the file."""
+def _doc_sum(path, st=None):
+    """The checksum `path`'s checkpoint carries, (end, crc), or None. With `st`, the file's stat, only when the document stands
+    against it: an entry that took the sum of a document nobody had compared would prove that document to itself (review)."""
     doc = _ckpt_doc_shared(str(path)) if _CKPT_DIR_FN is not None else None
-    return tuple(doc["crc"]) if isinstance(doc, dict) and doc.get("crc") else None
+    if not isinstance(doc, dict) or not doc.get("crc") or (st is not None and _doc_verdict(doc, path, st.st_size, st.st_mtime)):
+        return None
+    return tuple(doc["crc"])
 
 
 def _checkpoint_entry(path, st):
@@ -1913,6 +1929,10 @@ def _ckpt_pending(path, ent):
         with _CKPT_LOCK:
             _CKPT_SEQ[key] = int(doc.get("seq") or 0)
         return None                                       # the fold's count is outside the held records: a cold fold, no fallback
+    if not doc.get("crc") and _entry_sum(ent) is not None:   # taken on the guard alone: the entry's checksum does not vouch for
+        with _JSONL_CACHE_LOCK:                           #  states of bytes nobody compared, here or in the next document
+            if _JSONL_CACHE.get(key) is ent:
+                _JSONL_CACHE[key] = ent[:9] + (None, 0)
     pend = {"count": count, "gen": ent[6], "folds": dict(doc.get("folds") or {})}
     with _CKPT_LOCK:
         _CKPT_PENDING[key] = pend
@@ -2463,6 +2483,8 @@ def checkpoint_write(path, force=False):
         return False
     carried = _carry_forward_states(key, folds, base, count, size, mtime, held)
     folds.update(carried)                                 # the disk document's states for folds this process never ran
+    if carried and _doc_sum(key) is None:
+        held = None                                       # carried on the guard alone: no checksum vouches for them
     with _CKPT_LOCK:
         retired = set(_RETIRED_FOLDS.get(key, ()))        # taken AFTER the cursor snapshot and the carry: a forget that raced the
     for n in retired:                                     #  snapshot still omits its fold here; every name taken is honoured by
@@ -2841,11 +2863,11 @@ def _scan_jsonl_bytes(data, base_offset, offsets=None):
     return records, base_offset + end + 1
 
 
-def _held_crc(fh, path, start, end):
-    """The zlib.crc32 of `fh`'s bytes [start, end), read raw in 4 MiB chunks and counted as read, or None when the file holds
-    fewer: the proof a same-size file under a new mtime still holds the bytes a reader entry kept (2026-10-23)."""
+def _held_crc(fh, path, start, end, crc=0):
+    """The zlib.crc32 of `fh`'s bytes [start, end), going on from `crc`, read raw in 4 MiB chunks and counted as read, or None when
+    the file holds fewer: the proof a same-size file under a new mtime still holds the bytes a reader entry kept (2026-10-23)."""
     fh.seek(start)
-    crc, left = 0, max(0, end - start)
+    left = max(0, end - start)
     while left > 0:
         chunk = fh.read(min(left, 1 << 22))
         if not chunk:
@@ -3206,9 +3228,16 @@ def _read_jsonl_entry_unlocked(path, on_fail=None, tail_ok=False, tail_from=None
         # the assembly checkpoint's cut: an entry from its offset, when the guard before it stands (else whole)
         t_off, t_base, t_guard = tail_from
         if st.st_size >= t_off:
-            prefix = _entry_sum(hit) if hit is not None else _doc_sum(path)
-            keep_gen = hit[6] if hit is not None else _next_gen()   # an earlier start for an existing tail entry keeps its
-            hit = restored = (0.0, t_off, t_off, bytes(t_guard), [], int(t_base), keep_gen)   # generation: the folds' cursors stand
+            if hit is None:
+                prefix, keep_gen = _doc_sum(path, st), _next_gen()
+            else:                                     # an earlier start for an existing tail entry keeps its generation: the folds'
+                prefix, keep_gen = _entry_sum(hit), hit[6]   # cursors stand, unless the file is not the one they stepped over
+                if st.st_size < hit[1] or (st.st_size == hit[1] and st.st_mtime != hit[0]):
+                    if prefix is not None and (st.st_size, st.st_ino) == (hit[1], hit[8]) and _bytes_sum_to(path, 0, 0, *prefix):
+                        _doc_time_moved(path)
+                    else:
+                        prefix, keep_gen = None, _next_gen()
+            hit = restored = (0.0, t_off, t_off, bytes(t_guard), [], int(t_base), keep_gen)
     elif hit is None and tail_ok and _CKPT_DIR_FN is not None:
         hit = restored = _checkpoint_entry(path, st)
         prefix = _doc_sum(path) if restored is not None else None
@@ -3262,7 +3291,10 @@ def _read_jsonl_entry_unlocked(path, on_fail=None, tail_ok=False, tail_from=None
                         records, offs, offset, nread, crc[0] = _scan_whole(fh, path, st.st_size)
                         _count_read(path, nread)
                         base, gen, done, kind = 0, gen0, True, "upgrade"
-                        if st.st_size == hit[1] and _entry_sum(hit) not in (None, (offset, crc[0])):
+                        held = _entry_sum(hit)
+                        if held is None:
+                            crc_start = None              # the folds keep their place on the guard alone: no checksum vouches for them
+                        elif _held_crc(fh, path, held[0], max(held[0], offset), held[1]) != crc[0]:
                             gen, kind = _next_gen(), "rewrite"   # not the bytes the folds stepped over
                 else:
                     kind = "guard" if not guard_ok else "rewrite"   # prefix changed (or, under a touch, a held byte did) → a
@@ -3327,10 +3359,16 @@ def _read_jsonl_entry_unlocked(path, on_fail=None, tail_ok=False, tail_from=None
         gone = _cache_insert_locked(path, ent, began)   # the count cap and the byte budget, LRU order (hot entries survive
     if gone:                                            #  any cold flood)
         _asm_drop_holding(gone)              # AFTER the cache lock: the assembly entries over what the budget evicted go too
-    if touched and gen == hit[6] and _CKPT_DOC_FOLDS.get(path):
-        with _CKPT_LOCK:
-            _FOLD_DIRTY.add(path)                       # its document names the old time: written again, as after any change
+    if touched and gen == hit[6]:
+        _doc_time_moved(path)
     return ent
+
+
+def _doc_time_moved(path):
+    """`path`'s checkpoint, if it has one, names a time the file no longer has: written again, as after any change."""
+    if _CKPT_DOC_FOLDS.get(path):
+        with _CKPT_LOCK:
+            _FOLD_DIRTY.add(path)
 
 
 def cached_whole_records(path):

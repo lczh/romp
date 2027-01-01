@@ -234,8 +234,10 @@ class GenericFold(Base):
         self.assertEqual(self.kinds[-1], "restore", "the fold state came from the checkpoint after a guard check on disk")
         self.assertEqual(em.checkpoint_stats()["restored"], 1)
         self.assertEqual(em.checkpoint_stats()["fallbacks"], {})
-        self.assertEqual(em.read_bytes_report()[self.p], os.stat(self.p).st_size + min(64, os.stat(self.p).st_size) + min(64, size0),
-                         "the whole file and its guard capture (the whole reader's) plus the restore's guard check")
+        size = os.stat(self.p).st_size
+        self.assertEqual(em.read_bytes_report()[self.p], size + min(64, size) + min(64, size0) + (size - size0),
+                         "the whole file and its guard capture (the whole reader's) plus the restore's guard check, and the appended "
+                         "part once more: the document's sum, gone on with over it, is the whole reader's")
 
     # A resume of Claude Code moves the mtime of an up-to-date transcript and nothing else (2027-01-01): the checksum kept in the
     # checkpoint says so, and nothing is folded again. Bytes decide, never the time.
@@ -359,6 +361,84 @@ class GenericFold(Base):
                 em.checkpoint_write(self.p)
                 self.cache.clear(); self.fresh_process()
                 self.assertEqual((self.fold(), self.fold("other", {})), ([9, 1, 2, 3], [9, 1, 2, 3]))
+
+    def _cut(self):
+        """The assembly checkpoint's read: a tail from a cut of its own, earlier than the folds' (here the file's second record)."""
+        b = open(self.p, "rb").read(); off = b.index(b"\n") + 1
+        return em._read_jsonl_entry(self.p, tail_ok=True, tail_from=(off, 1, b[max(0, off - 64):off]))
+
+    def test_the_assemblys_cut_read_after_a_moved_time(self):
+        # first in a process, with the document's sum, and over a tail the folds stepped (review: both took an edited file)
+        for name, first in (("first in a process", lambda: None), ("over a tail", self.fold), ("over a resumed tail", lambda: (self.fold(), self._touch(), self.fold()))):
+            for change, want in ((self._touch, [0, 1, 2, 3]), (self._edit, [9, 1, 2, 3])):
+                with self.subTest(name, edited=change == self._edit):
+                    self._stood(["other"]); first()
+                    change() if change == self._touch else self._edit(b'"n": 1', b'"n": 9')
+                    want = [0, 1, 2, 3] if change == self._touch else [0, 9, 2, 3]
+                    with (self._no_whole_read() if change == self._touch else contextlib.nullcontext()):
+                        self._cut()
+                        self.assertEqual((self.fold(), self.fold("other", {})), (want, want))
+                    if change == self._touch:
+                        self._next_boot("t", "other")
+                        continue
+                    em.checkpoint_write_dirty_paths()         # an edited file's has no checksum yet; the next moved time brings one
+                    for _ in range(2):
+                        self.cache.clear(); self.fresh_process(); self._touch()
+                        self.assertEqual((self.fold(), self.fold("other", {})), (want, want))
+                        em.checkpoint_write_dirty_paths()
+                    self._next_boot("t", "other", truth=want)
+
+    def test_an_edit_and_an_append_met_by_a_reader_of_every_byte(self):
+        # its sum is of the new bytes: no state of the old ones joins it, whoever brings it (review), and only the appended part is
+        # read again to tell
+        whole = lambda: em._read_jsonl_incremental(self.p)
+        for name, first in (("a whole reader first", lambda: None), ("a whole reader over a tail", self.fold)):
+            for edited in (False, True):
+                with self.subTest(name, edited=edited):
+                    self._stood(["other"]); first()
+                    if edited:
+                        self._edit()
+                    _append(self.p, {"n": 4}); whole()
+                    before = em._READ_BYTES[self.p]
+                    want = [9 if edited else 0, 1, 2, 3, 4]
+                    self.assertEqual(self.fold(), want)
+                    if not edited:
+                        self.assertLess(em._READ_BYTES[self.p] - before, 200)
+                    em.checkpoint_write(self.p)               # "other" did not run here: carried, or left out
+                    self.assertEqual(sorted(self.doc(self.p)["folds"]), ["t"] if edited else ["other", "t"])
+                    self.cache.clear(); self.fresh_process()
+                    self.assertEqual((self.fold(), self.fold("other", {})), (want, want))
+
+    def test_states_taken_on_the_guard_alone_get_no_checksum(self):
+        # from a document written before 2027-01-01: over a file that was edited and grew they may be of other bytes, and the next
+        # moved time must still tell. After it every state is of the bytes the checksum is of.
+        whole = lambda: em._read_jsonl_incremental(self.p)
+        for name, first, folds in (("restored", whole, ("t", "other")), ("carried", whole, ("t",)), ("read whole after", lambda: (self.fold(), whole()), ("t", "other"))):
+            with self.subTest(name):
+                self._stood(["other"])
+                doc = self.doc(self.p); del doc["crc"]
+                if name == "carried":
+                    del doc["folds"]["t"]
+                em._ckpt_file(self.p).write_text(json.dumps(doc))
+                self._edit(); _append(self.p, {"n": 4}); first()
+                for fold in folds:
+                    self.fold(fold, self.cache if fold == "t" else {})
+                em.checkpoint_write(self.p)
+                self.assertEqual((sorted(self.doc(self.p)["folds"]), self.doc(self.p).get("crc")), (["other", "t"], None))
+                self.cache.clear(); self.fresh_process(); self._touch()
+                self.assertEqual((self.fold(), self.fold("other", {})), ([9, 1, 2, 3, 4], [9, 1, 2, 3, 4]))
+                self._next_boot("t", "other", truth=[9, 1, 2, 3, 4])
+
+    def test_states_carried_from_an_older_kernels_document_get_no_checksum(self):
+        # one written beside this process, without the field: its guard stands over an edited file that grew
+        self._stood(["other"]); self.fold(); self._edit(); self.fold()
+        _append(self.p, {"n": 4}); self.assertEqual(self.fold(), [9, 1, 2, 3, 4])
+        self.assertEqual(self._sum(), self._file_sum())
+        doc = self.doc(self.p); del doc["crc"]; em._ckpt_file(self.p).write_text(json.dumps(doc))
+        em.checkpoint_write(self.p)
+        self.assertEqual((sorted(self.doc(self.p)["folds"]), self.doc(self.p).get("crc")), (["other", "t"], None))
+        self.cache.clear(); self.fresh_process(); self._touch()
+        self.assertEqual((self.fold(), self.fold("other", {})), ([9, 1, 2, 3, 4], [9, 1, 2, 3, 4]))
 
     def test_the_checksum_of_a_cut_before_the_end(self):
         # a fold that lags puts the document's cut at its own count, and the assembly's cut lies where it likes: the checksum is
