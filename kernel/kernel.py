@@ -52184,7 +52184,9 @@ def build_session(sid, now, live_map=None, path_override=None, tail_cap_t=None, 
                 _e["streamed"] = True
     if _rs_rows is not None and page is None:
         _rs_rows.done(events[len(_prefix):], False, _turn_is_open, _tail_cuts, (_bs_store or {}).get("seams"), _streamed_uuids, None, _pidx, _msum)
-    if page is None and not (path_override or sidechain) and tail_first is None and thread_cut is None and _rust_shadow().live_due(sid, len(events)):
+    if page is None and getattr(_live_take, "rows", None) is not None:
+        _live_take.rows.append(list(events))
+    elif page is None and not (path_override or sidechain) and tail_first is None and thread_cut is None and _rust_shadow().live_due(sid, len(events)):
         _rust_shadow().live_note = (sid, list(events), {      # by reference, and looked at once the chats are sent (_live_rows_check)
             "path": sess["path"], "session": session, "floor": _floor, "orphans": orphans, "recoveries": recoveries, "gaveups": gaveups, "gestures": gestures, "efforts": efforts,
             "narr": _narr, "cuts": _cuts, "seams": (_bs_store or {}).get("seams"), "open": _turn_is_open, "streamed": sorted(_streamed_uuids or ())})
@@ -69525,15 +69527,35 @@ def _row_bare(e):
     return json.dumps(d, sort_keys=True, default=str)
 
 
+_live_take = threading.local()          # `rows`: a list, while this thread builds a chat to have its rows for itself (_live_rows_now)
+
+
 def _live_rows_now(sid, now, live_map):
-    """The rows of an open chat as a push would build it now, or None: another builder took the note, or none is taken of this chat any more."""
-    sh = _rust_shadow(); was, seen = sh.live_at, sh.live_seen.pop(sid, None)
-    sh.live_at, sh.live_note = -1e9, None
+    """The rows of an open chat as a push would build it now."""
+    _live_take.rows = got = []
     try:
         build_session(sid, now, live_map)
-        return sh.live_note[1] if sh.live_note is not None and sh.live_note[0] == sid else None
     finally:
-        sh.live_note, sh.live_at = None, was; sh.live_seen[sid] = seen
+        _live_take.rows = None
+    return got[0] if got else None
+
+
+def _draw_anew(sid):
+    """Lets go of what is kept of a chat, its finished turns and its last build, and names it to the pusher. Under the chat's own claim: a build
+    under way has taken the kept rows already, and would store them again after this."""
+    for _ in range(3):
+        ev = _chat_inflight_claim(sid)
+        if ev is None:
+            break
+        ev.wait(CHAT_INFLIGHT_WAIT_S)
+    try:
+        with _chat_fold_lock:
+            _chat_fold.pop(sid, None)
+        _built_chat.pop(sid, None)
+    finally:
+        if ev is None:
+            _chat_inflight_done(sid)
+    _push_session_soon(sid)
 
 
 def _live_rows_check(now, live_map):
@@ -69551,12 +69573,14 @@ def _live_rows_check(now, live_map):
                         "texts": False, "page": False}, unfit=sh.live_unfit)
     if got is None:
         sh.live_at = t0 + 5                                   # a chat that is written to: the next one may have the turn
+        if t0 - sh.healed.get(sid, (-1e9, 0))[0] < 60:
+            sh.live_seen.pop(sid, None)                       # but one just drawn anew is looked at again
         return sh.live("unmade")                              # why is counted with the pages' (chat unpaged)
     mine, theirs = [_row_bare(e) for e in rows], [_row_bare(e) for e in got[0]]
     at = next((i for i, (a, b) in enumerate(itertools.zip_longest(mine, theirs)) if a != b), None)
     sh.live_at = max(sh.live_at, time.monotonic() + 100 * (time.monotonic() - t0))
     if at is None:
-        return sh.live("same")
+        return sh.live("same", sid)
     one = lambda rows_: rows_[at] if at < len(rows_) else None      # noqa: E731
     _page_dep_scope.rec = {"agents": [], "outs": []}
     try:
@@ -69572,11 +69596,8 @@ def _live_rows_check(now, live_map):
     fields = [k for k in sorted({*a, *b}) if a.get(k, "-") != b.get(k, "-")] if a and b else ["a row more or less"]
     sh.live(verdict, sid, "live rows: row %d of %d and %d, %s: %s" % (at, len(mine), len(theirs), a.get("kind") or b.get("kind"), ", ".join(fields[:4])))
     if verdict == "fold" and sh.heal(sid):
-        with _chat_fold_lock:
-            _chat_fold.pop(sid, None)
-        _built_chat.pop(sid, None)
-        sh.live_seen.pop(sid, None); sh.live_at = time.monotonic() + 2      # looked at again at once: a build under way may have put the old row back
-        _push_session_soon(sid)
+        sh.live_seen.pop(sid, None); sh.live_at = time.monotonic() + 2      # and looked at again at once
+        _draw_anew(sid)
 
 
 PAGE_SAMPLES, PAGE_SAMPLE_ATOMS = 300, 1500      # so many comparisons the same are enough; and no page of more records is made for one

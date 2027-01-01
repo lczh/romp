@@ -839,6 +839,7 @@ class Shadow:
         """The rows of a page of older turns (build_session's `page`), made there, and about how long they are as text; or None. `facts`: what of
         them only the kernel knows. What it finds on the disk or in a backend for a row it adds itself, and each row's key after that. This
         thread waits; the others run meanwhile."""
+        rest = {"late": True} if unfit is None else {"sid": sid, "unfit": unfit}      # a check nobody waits for, when it is late, rests its own chat and no page
         try:
             msg = self.tree(sid, str(path or ""), ps)
             if isinstance(msg, str):
@@ -862,27 +863,27 @@ class Shadow:
                 box.gone = True
                 return self.unpaged("busy")
             if not box.done.wait(DRAW_S):
-                return self.unpaged("late", late=True)
+                return self.unpaged("late", **rest)
             a = box.answer or {}
             if a.get("tree") == "diff":
                 self.apart(sid, a)
                 return self.unpaged("the tree differs", sid=sid, unfit=unfit)
             if a.get("entry") != "given":
                 why = str(a.get("entry") or "no answer")
-                return self.unpaged(generic(str(a.get("why") or why)), late=not a, sid=sid if why == "refused" else None, unfit=unfit)
+                return self.unpaged(generic(str(a.get("why") or why)), **(rest if not a else {"sid": sid, "unfit": unfit} if why == "refused" else {}))
             self.chat_rest[1] = 0
             (self.chat_unfit if unfit is None else unfit).pop(sid, None)
             self.made_ms["chat"] += (a.get("ms") or [0, 0])[1]
             return json.loads(a["part"]), len(a["part"])
         except queue.Full:
-            return self.unpaged("no room for the question", late=True)
+            return self.unpaged("no room for the question", **rest)
         except Exception as e:                              # noqa: BLE001 - counted: Python makes the page
             return self.unpaged("unsent: %s" % type(e).__name__)
 
     def live_due(self, sid, rows):
         """Whether the rows of an open chat, just built, are to be noted for the other side to make too: one chat in half a minute, and after a
-        long one a hundred times as long as that took; where parts are served and the process holds it. The chats at work take turns: each
-        waits as many half minutes as there were chats built in the last ten, or the first in the push's order would be the only one."""
+        long one a hundred times as long as that took; where parts are served and the process holds it. The chats at work, built in the last
+        minute, take turns: the one looked at longest ago is next, or the first in the push's order would be the only one."""
         now = time.monotonic()
         if self.mode != "serve" or rows > LIVE_ROWS:
             return False
@@ -890,13 +891,16 @@ class Shadow:
         if self.live_note is not None or now < self.live_at or not self.enabled() or self.distrust or self.live_over or sid not in self.holds \
                 or now < max(self.chat_rest[0], self.live_unfit.get(sid, (-9.0, 0))[0]):
             return False
-        self.live_built = {i: t for i, t in self.live_built.items() if now - t < 20 * LIVE_S}
-        return now - self.live_seen.get(sid, -1e9) >= LIVE_S * len(self.live_built)
+        mine = self.live_seen.get(sid, -1e9)
+        return not any(now - t < 60.0 and self.live_seen.get(i, -1e9) < mine and i in self.holds and now >= self.live_unfit.get(i, (-9.0, 0))[0]
+                       for i, t in list(self.live_built.items()))      # a copy: handlers build chats too
 
     def live(self, verdict, sid="", where=""):
         """What came of it. `fold`: the rows the kernel kept from an earlier build are not those it makes now, and the other side's are: its own
         fault, and the chat is drawn anew (the caller's). `diff`: the other side's; none is asked for until the setting is written again."""
         self.n["live " + verdict] += 1
+        if verdict == "same" and time.monotonic() - self.healed.get(sid, (time.monotonic(), 0))[0] > HEAL_S:
+            del self.healed[sid]                            # what was drawn anew has been right since
         if verdict == "diff":
             self.live_over = True
         if verdict in ("diff", "fold", "unsure") and self.first("live " + verdict, sid, where):
