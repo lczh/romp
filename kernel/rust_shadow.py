@@ -809,6 +809,7 @@ class Shadow:
         self.chat_raced = 0                                 # comparisons in a row that something moved under
         self.live_note, self.live_at, self.live_over, self.healed = None, -1e9, False, {}      # an open chat's rows to compare (live_due); until when
         #                                                     none is; a difference was found; session -> when it was last drawn anew, and how often
+        self.live_built, self.live_seen, self.live_unfit = {}, {}, {}     # session -> when it was last built, and last looked at; and chat_unfit's, for these
 
     def chat_page_due(self, sid, warm):
         """What the other side is to do for a page of older chat turns: with the setting `serve chat`, "draw" it. "check": Python makes it, and
@@ -822,7 +823,7 @@ class Shadow:
             return "check"
         return "draw" if self.chats and self.chat_right else ""
 
-    def unpaged(self, why, late=False, sid=None):
+    def unpaged(self, why, late=False, sid=None, unfit=None):
         """Counts why Python makes this page after all. After a late one none is asked for for five seconds, then ten, up to ten minutes; of a
         session (`sid`) whose page is refused, for two minutes, then four, up to an hour: each try costs what the page costs."""
         self.n["chat unpaged"] += 1
@@ -830,10 +831,11 @@ class Shadow:
         if late:
             self.chat_rest = [time.monotonic() + min(600.0, 5.0 * 2 ** min(self.chat_rest[1], 7)), self.chat_rest[1] + 1]
         if sid is not None:
-            tries = self.chat_unfit.get(sid, (0, 0))[1]
-            self.chat_unfit[sid] = (time.monotonic() + min(3600.0, FETCH_S * 2 ** min(tries, 5)), tries + 1)
+            unfit = self.chat_unfit if unfit is None else unfit
+            tries = unfit.get(sid, (0, 0))[1]
+            unfit[sid] = (time.monotonic() + min(3600.0, FETCH_S * 2 ** min(tries, 5)), tries + 1)
 
-    def chat_page(self, sid, path, ps, span, start, notes, narration, facts):
+    def chat_page(self, sid, path, ps, span, start, notes, narration, facts, unfit=None):
         """The rows of a page of older turns (build_session's `page`), made there, and about how long they are as text; or None. `facts`: what of
         them only the kernel knows. What it finds on the disk or in a backend for a row it adds itself, and each row's key after that. This
         thread waits; the others run meanwhile."""
@@ -864,12 +866,12 @@ class Shadow:
             a = box.answer or {}
             if a.get("tree") == "diff":
                 self.apart(sid, a)
-                return self.unpaged("the tree differs", sid=sid)
+                return self.unpaged("the tree differs", sid=sid, unfit=unfit)
             if a.get("entry") != "given":
                 why = str(a.get("entry") or "no answer")
-                return self.unpaged(generic(str(a.get("why") or why)), late=not a, sid=sid if why == "refused" else None)
+                return self.unpaged(generic(str(a.get("why") or why)), late=not a, sid=sid if why == "refused" else None, unfit=unfit)
             self.chat_rest[1] = 0
-            self.chat_unfit.pop(sid, None)
+            (self.chat_unfit if unfit is None else unfit).pop(sid, None)
             self.made_ms["chat"] += (a.get("ms") or [0, 0])[1]
             return json.loads(a["part"]), len(a["part"])
         except queue.Full:
@@ -878,10 +880,18 @@ class Shadow:
             return self.unpaged("unsent: %s" % type(e).__name__)
 
     def live_due(self, sid, rows):
-        """Whether the rows of an open chat, just built, are to be noted for the other side to make too: one chat in half a minute, whichever
-        was built then, and after a long one a hundred times as long as that took; where parts are served and the process holds it."""
-        return self.live_note is None and rows <= LIVE_ROWS and time.monotonic() >= self.live_at and self.enabled() and self.mode == "serve" \
-            and not (self.distrust or self.live_over) and sid in self.holds and time.monotonic() >= max(self.chat_rest[0], self.chat_unfit.get(sid, (-9.0, 0))[0])
+        """Whether the rows of an open chat, just built, are to be noted for the other side to make too: one chat in half a minute, and after a
+        long one a hundred times as long as that took; where parts are served and the process holds it. The chats at work take turns: each
+        waits as many half minutes as there were chats built in the last ten, or the first in the push's order would be the only one."""
+        now = time.monotonic()
+        if self.mode != "serve" or rows > LIVE_ROWS:
+            return False
+        self.live_built[sid] = now
+        if self.live_note is not None or now < self.live_at or not self.enabled() or self.distrust or self.live_over or sid not in self.holds \
+                or now < max(self.chat_rest[0], self.live_unfit.get(sid, (-9.0, 0))[0]):
+            return False
+        self.live_built = {i: t for i, t in self.live_built.items() if now - t < 20 * LIVE_S}
+        return now - self.live_seen.get(sid, -1e9) >= LIVE_S * len(self.live_built)
 
     def live(self, verdict, sid="", where=""):
         """What came of it. `fold`: the rows the kernel kept from an earlier build are not those it makes now, and the other side's are: its own
@@ -893,10 +903,12 @@ class Shadow:
             self.log(sid, {"live": verdict}, where)           # once of a chat: what lasts is met again every time
 
     def heal(self, sid):
-        """Whether a chat whose kept rows were wrong is drawn anew now: ten minutes after the last time at the soonest, then twenty, up to a day.
-        One that differs again each time differs for another reason than an old row."""
+        """Whether a chat whose kept rows were wrong is drawn anew now: twice at once, for a build under way may put the old row back, then ten
+        minutes after the last time at the soonest, then twenty, up to a day. One that differs again each time differs for another reason."""
         at, times = self.healed.get(sid, (-1e9, 0))
-        if time.monotonic() - at < min(86400.0, HEAL_S * 2 ** min(times - 1, 8)) * (times > 0):
+        if time.monotonic() - at > 86400.0:
+            times = 0
+        if times > 1 and time.monotonic() - at < min(86400.0, HEAL_S * 2 ** min(times - 2, 8)):
             return False
         self.healed[sid] = (time.monotonic(), times + 1)
         return True

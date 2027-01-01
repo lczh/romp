@@ -32,7 +32,7 @@ class Live(pg.Pages):
 
     def open(self, sid):
         """The chat built as a push builds it, and looked at; what came of it."""
-        self.sh.mode, self.sh.holds, self.sh.live_note, self.sh.live_at = "serve", frozenset(fm.SIDS), None, -1e9; before = collections.Counter(self.sh.n)
+        self.sh.mode, self.sh.holds, self.sh.live_note, self.sh.live_at, self.sh.live_seen = "serve", frozenset(fm.SIDS), None, -1e9, {}; before = collections.Counter(self.sh.n)
         m = km.build_session(sid, NOW, self.live); self.assertIsNotNone(self.sh.live_note); km._live_rows_check(NOW, self.live)
         self.assertIsNone(self.sh.live_note); return m, {k: v - before[k] for k, v in self.sh.n.items() if k.startswith("live ") and v != before[k]}
 
@@ -90,12 +90,15 @@ class Live(pg.Pages):
         with mock.patch.object(km, "_push_session_soon", pushed.append):
             self.sh.live_note = None; self.assertEqual(look(), {"live fold": 1}); self.assertEqual((pushed, sid in km._chat_fold, sid in km._built_chat), ([sid], False, False))
             self.assertRegex(self.log()[-1]["why"], r"^live rows: row 3 of \d+ and \d+, assistant: md$")
-            self.sh.live_note = None; self.assertEqual(look(), {"live same": 1}, "drawn from nothing it is right")
-            km._chat_fold[sid]["events"][3]["md"] = "and again"; self.sh.live_note = None; self.assertEqual(look(), {"live fold": 1}); self.assertEqual(pushed, [sid], "not twice in ten minutes")
+            self.assertEqual((sid in self.sh.live_seen, self.sh.live_at - time.monotonic() < 3), (False, True), "and is looked at again at once")
+            self.assertEqual(look(), {"live same": 1}, "drawn from nothing it is right")
+            for times in (2, 2):                             # a second time at once: a build under way may put the old row back. Then not for ten minutes
+                look(); km._chat_fold[sid]["events"][3]["md"] = "and again"; self.assertEqual(look(), {"live fold": 1}); self.assertEqual(pushed, [sid] * times)
             waits = []
-            for _ in range(10):                              # one that differs every time: after ten minutes, twenty, up to a day
+            for _ in range(8):                               # one that differs every time: after ten minutes, twenty, up to a day
                 at, times = self.sh.healed[sid]; wait = next(w for w in range(600, 90000, 600) if (self.sh.healed.update({sid: (time.monotonic() - w, times)}), self.sh.heal(sid))[1]); waits.append(wait)
-            self.assertEqual(waits, [600, 1200, 2400, 4800, 9600, 19200, 38400, 76800, 86400, 86400])
+            self.assertEqual(waits, [600, 1200, 2400, 4800, 9600, 19200, 38400, 76800])
+            self.sh.healed[sid] = (time.monotonic() - 86401, 9); self.assertTrue(self.sh.heal(sid)); self.assertEqual(self.sh.healed[sid][1], 1, "a day later it is as if nothing had been")
         self.assertEqual(sum(x.get("live") == "fold" for x in self.log()), 1, "and is written down once")
 
     def test_a_row_the_other_side_makes_otherwise_ends_it_and_a_page_goes_on(self):
@@ -115,10 +118,16 @@ class Live(pg.Pages):
             self.assertEqual(look(), {"live diff": 1}); self.assertIn("a row more or less", self.log()[-1]["why"])
         self.sh.chat_afresh(); build = km.build_session
 
-        def moved(*a, **k):
+        def moved(*a, **k):                                  # from nothing it is a third thing
             m = build(*a, **k)
             if k.get("page"):
                 m["events"][5]["md"] = "something else again"
+            return m
+
+        def read(*a, **k):                                   # a letter was read since: the next build, kept rows and all, says what the other side says
+            m = build(*a, **k)
+            if not k.get("page") and self.sh.live_note is not None:
+                self.sh.live_note = (sid, [dict(e, md="x") if i == 5 else e for i, e in enumerate(self.sh.live_note[1])], self.sh.live_note[2])
             return m
 
         def other(*a, **k):
@@ -126,8 +135,11 @@ class Live(pg.Pages):
         self.open(sid)
         with mock.patch.object(self.sh, "chat_page", other), mock.patch.object(km, "build_session", moved):
             self.assertEqual(look(), {"live raced": 1}); self.assertFalse(self.sh.live_over)
+        m, _ = self.open(sid); self.sh.live_at, self.sh.live_seen = -1e9, {}; km.build_session(sid, NOW, self.live); kept = km._chat_fold[sid]
+        with mock.patch.object(self.sh, "chat_page", other), mock.patch.object(km, "build_session", read):
+            before = self.sh.n["live raced"]; km._live_rows_check(NOW, self.live); self.assertEqual((self.sh.n["live raced"] - before, self.sh.healed, self.sh.live_over), (1, {}, False), "nothing kept was wrong")
         with mock.patch.object(self.sh, "chat_page", lambda *a, **k: None):
-            self.assertEqual(look(), {"live unmade": 1})
+            self.assertEqual(look(), {"live unmade": 1}); self.assertLess(self.sh.live_at - time.monotonic(), 6, "another chat may have the turn")
         self.assertIsNone(km._page_dep_scope.rec)
 
     def test_what_is_held_together_of_a_row(self):
@@ -138,17 +150,31 @@ class Live(pg.Pages):
         self.assertEqual((bare(uuid="ev:12"), bare(uuid=None)), ({"kind": "tool", "ts": "t"},) * 2)
 
     def test_when_one_is_noted(self):
-        sid, look = self.chat(); sh = self.sh; look(); sh.live_at = -1e9; due = lambda n=9: sh.live_due(sid, n)      # noqa: E731
+        sid, look = self.chat(); sh = self.sh; look(); sh.live_at, sh.live_seen = -1e9, {}; due = lambda n=9: sh.live_due(sid, n)      # noqa: E731
         self.assertTrue(due()); self.assertFalse(due(rsh.LIVE_ROWS + 1)); sh.live_note = (); self.assertFalse(due(), "one waits already"); sh.live_note = None
-        for name, v in (("distrust", True), ("live_over", True), ("mode", "on"), ("holds", frozenset()), ("chat_rest", [time.monotonic() + 9, 1]), ("chat_unfit", {sid: (time.monotonic() + 9, 1)})):
+        for name, v in (("distrust", True), ("live_over", True), ("mode", "on"), ("holds", frozenset()), ("chat_rest", [time.monotonic() + 9, 1]), ("live_unfit", {sid: (time.monotonic() + 9, 1)})):
             with mock.patch.object(sh, name, v):
-                self.assertFalse(due(), name)
+                sh.live_seen = {}; self.assertFalse(due(), name)
+        with mock.patch.object(sh, "chat_unfit", {sid: (time.monotonic() + 9, 1)}):
+            self.assertTrue(due(), "a page that is refused is another matter"); self.open(sid); self.assertIn(sid, sh.chat_unfit, "and its rest goes on")
         with mock.patch.object(rsh, "LIVE_S", 30.0):
-            real = sh.chat_page; self.open(sid); self.assertFalse(due()); self.assertAlmostEqual(sh.live_at - time.monotonic(), 30, delta=2); sh.live_at -= 31; self.assertTrue(due())
+            real = sh.chat_page; self.open(sid); self.assertFalse(due()); self.assertAlmostEqual(sh.live_at - time.monotonic(), 30, delta=2); sh.live_at -= 31; self.assertFalse(due(), "its own turn is not yet come"); sh.live_seen[sid] -= 31; self.assertTrue(due())
             with mock.patch.object(sh, "chat_page", lambda *a, **k: (time.sleep(.5), real(*a, **k))[1]):
                 self.open(sid); self.assertGreater(sh.live_at - time.monotonic(), 45, "a long one is followed by a longer rest"); sh.live_at = -1e9
         for how in (dict(page=(0, 4)), dict(path_override=str(self.tpath[sid])), dict(path_override=str(self.tpath[sid]), sidechain=True)):
             km.build_session(sid, NOW, self.live, **how); self.assertIsNone(sh.live_note, how)
+
+    def test_the_chats_at_work_take_turns(self):
+        self.asked("serve"); sh, clock = self.sh, [1000.0]; sh.holds = frozenset("abcde"); took = []
+        with mock.patch.object(rsh, "LIVE_S", 30.0), mock.patch.object(rsh.time, "monotonic", lambda: clock[0]), mock.patch.object(sh, "enabled", lambda: True):
+            sh.live_at, sh.chat_rest = -1e9, [-9.0, 0]
+            for cycle in range(600):                         # five minutes of them at a half second: a to d are built in each, in the same order; e at times
+                clock[0] += .5
+                for sid in "abcd" + "e" * (cycle % 40 == 0):
+                    if sh.live_due(sid, 9):
+                        took.append(sid); sh.live_at = clock[0] + 30; sh.live_seen[sid] = clock[0]
+            self.assertGreaterEqual(len(took), 8); self.assertEqual(set(took), set("abcde")); self.assertLessEqual(max(map(took.count, "abcd")) - min(map(took.count, "abcd")), 1, took)
+            clock[0] += 3600; self.assertTrue(sh.live_due("a", 9)); self.assertEqual(set(sh.live_built), {"a"}, "one that is quiet is waited for no more")
 
     def test_the_pusher_wakes_the_thread_and_a_late_pusher_lets_it_go(self):
         sid, look = self.chat(); sh = self.sh; ran = []; sh.holds = frozenset((sid,)); km.build_session(sid, NOW, self.live); note = sh.live_note; self.assertEqual(note[0], sid)
@@ -157,6 +183,48 @@ class Live(pg.Pages):
         sh.live_note = note
         with mock.patch.object(km, "_live_rows_check", mock.Mock(side_effect=ValueError)):
             km._live_rows_pass(); self.assertEqual(sh.n["live unheld"], 1)
+
+
+op = load_source("outline_places_for_live", os.path.join(os.path.dirname(os.path.realpath(__file__)), "test_outline_places.py"))
+
+
+@unittest.skipUnless(REAL.exists(), "scripts/build-rust-ext.sh was not run")
+class ThroughThePush(op.Board):
+    """The pusher's own cycle, the thread it wakes, the process, and what a page is sent."""
+    vars().update(dict.fromkeys(k for k in vars(op.Board) if k.startswith("test_")))
+
+    def test_an_old_row_is_found_and_taken_off_the_page(self):
+        kern, rs = op.km, op.km.rsh; sid = op.SIDS[0]; kern._RUST_SHADOW[0] = None; kern._LOOPS_STOP.clear()
+        for q in (mock.patch.dict(os.environ, {"ROMP_READ_BIN": str(REAL)}), mock.patch.object(rs, "BEGIN_S", 20.0), mock.patch.object(rs, "DRAW_S", 20.0), mock.patch.object(kern, "_warm_stands_down", lambda: False),
+                  mock.patch.object(kern, "_asm_cut_turn", lambda session: 2)):
+            q.start(); self.addCleanup(q.stop)
+        (op.jd.STATE / rs.SETTING).write_text("serve"); sh = kern._rust_shadow(); sh.looked = -9.0; self.assertTrue(sh.enabled(), sh.why)
+        thread = __import__("threading").Thread(target=kern._warm_loop, daemon=True); kern._WARM_ON[0] = True; thread.start()
+
+        def over():
+            kern._LOOPS_STOP.set(); kern._WARM_GO.set(); thread.join(10); kern._WARM_ON[0] = False; kern._LOOPS_STOP.clear(); kern._WARM_GO.clear(); sh.uninstall(); kern._RUST_SHADOW[0] = None
+        self.addCleanup(over)
+        page = self.page("chat", ready=True, proto=2, active=sid, recent=(sid,)); outline = self.page("fleet"); cl = [page, outline, self.page("feed")]; self.push(cl)
+        self.assertTrue(until(lambda: sh.q.empty() and not sh.busy and sid in sh.holds), sh.report()); said = [0]
+
+        def say(text):                                       # the session goes on by a turn
+            last = self.path[sid].read_text().splitlines()[-1]; said[0] += 2; at = self.now - 80000 + 30 * said[0]
+            with open(self.path[sid], "a") as f:
+                for k, role in enumerate(("user", "assistant")):
+                    f.write(json.dumps({"type": role, "timestamp": op.iso(at + k), "uuid": "n%d" % (said[0] + k), "parentUuid": json.loads(last)["uuid"] if not k else "n%d" % said[0], "promptSource": "typed", "version": "2",
+                                        "message": {"role": role, **({"model": "m", "stop_reason": "end_turn", "content": [{"type": "text", "text": text}]} if k else {"content": "go on"})}}) + "\n")
+
+        def cycle(text=None):
+            if text:
+                say(text)
+            sh.live_at, sh.live_seen = -1e9, {}; before = collections.Counter(sh.n); page["frames"].clear(); self.push(cl)
+            until(lambda: sh.live_note is None and (not text or any(k.startswith("live ") and sh.n[k] != before[k] for k in sh.n)))
+            return {k: v - before[k] for k, v in sh.n.items() if k.startswith("live ") and v != before[k]}, [f for f in page["frames"] if f["type"] in ("session", "chatTail") and f["id"] == sid]
+        came, frames = cycle("one"); self.assertEqual(came, {"live same": 1}, sh.report())
+        kept = kern._chat_fold[sid]["events"]; at = next(i for i, e in enumerate(kept) if e["kind"] == "assistant"); kept[at] = dict(kept[at], md="an old row")
+        came, frames = cycle("two"); self.assertEqual(came, {"live fold": 1}); self.assertIn("an old row", json.dumps(frames), "the page was sent it: that is the fault")
+        came, frames = cycle(); self.assertEqual(len(frames), 1, "and the next push draws the chat anew"); self.assertNotIn("an old row", json.dumps(frames)); self.assertIn(kept[at]["uuid"], [e.get("uuid") for e in frames[0]["events"]])
+        came, frames = cycle(); self.assertEqual(frames, [], "once"); self.assertEqual(cycle("three")[0], {"live same": 1})
 
 
 if __name__ == "__main__":

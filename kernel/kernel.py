@@ -69525,6 +69525,17 @@ def _row_bare(e):
     return json.dumps(d, sort_keys=True, default=str)
 
 
+def _live_rows_now(sid, now, live_map):
+    """The rows of an open chat as a push would build it now, or None: another builder took the note, or none is taken of this chat any more."""
+    sh = _rust_shadow(); was, seen = sh.live_at, sh.live_seen.pop(sid, None)
+    sh.live_at, sh.live_note = -1e9, None
+    try:
+        build_session(sid, now, live_map)
+        return sh.live_note[1] if sh.live_note is not None and sh.live_note[0] == sid else None
+    finally:
+        sh.live_note, sh.live_at = None, was; sh.live_seen[sid] = seen
+
+
 def _live_rows_check(now, live_map):
     """The rows of an open chat as it was last sent, from its render floor to its end, against those the Rust side makes of the transcript
     alone. Python keeps the rows of finished turns from one build to the next, behind some twenty gates: where one misses, an old row stays
@@ -69533,24 +69544,29 @@ def _live_rows_check(now, live_map):
     sh = _rust_shadow(); note, sh.live_note = sh.live_note, None
     if note is None:
         return
-    rs = sys.modules[type(sh).__module__]; t0 = time.monotonic(); sh.live_at = t0 + rs.LIVE_S; sid, rows, f = note; turns = f["session"]["turns"]; n = len(turns)
+    rs = sys.modules[type(sh).__module__]; t0 = time.monotonic(); sh.live_at = t0 + rs.LIVE_S; sid, rows, f = note; sh.live_seen[sid] = t0; turns = f["session"]["turns"]; n = len(turns)
     start = _cursors_before(turns, f["floor"], (f["recoveries"], f["gaveups"], f["efforts"], f["orphans"], f["gestures"]), "") if f["floor"] else ((0,) * 5, None, "")
     got = sh.chat_page(sid, f["path"], f["session"], (f["floor"], n, n), start, (f["orphans"], f["recoveries"], f["gaveups"], f["gestures"], f["efforts"]), f["narr"],
                        {"cuts": [c for c in f["cuts"] if start[1] is None or int(c["t"]) > start[1]], "seams": f["seams"], "streamed": f["streamed"], "branch": None, "open": f["open"],
-                        "texts": False, "page": False})
+                        "texts": False, "page": False}, unfit=sh.live_unfit)
     if got is None:
+        sh.live_at = t0 + 5                                   # a chat that is written to: the next one may have the turn
         return sh.live("unmade")                              # why is counted with the pages' (chat unpaged)
     mine, theirs = [_row_bare(e) for e in rows], [_row_bare(e) for e in got[0]]
     at = next((i for i, (a, b) in enumerate(itertools.zip_longest(mine, theirs)) if a != b), None)
     sh.live_at = max(sh.live_at, time.monotonic() + 100 * (time.monotonic() - t0))
     if at is None:
         return sh.live("same")
+    one = lambda rows_: rows_[at] if at < len(rows_) else None      # noqa: E731
     _page_dep_scope.rec = {"agents": [], "outs": []}
     try:
+        # Once more as a push builds it, kept rows and all: is the row another now, something moved since (a letter was read, a peer recolored)
+        again = _live_rows_now(sid, now, live_map)
+        if again is None or (None if one(again) is None else _row_bare(one(again))) != one(mine):
+            return sh.live("raced")
         fresh = [_row_bare(e) for e in build_session(sid, now, live_map, page=(f["floor"], n))["events"] if e.get("kind") != "branch"]
     finally:
         _page_dep_scope.rec = _chat_dep_scope.deps = None
-    one = lambda rows_: rows_[at] if at < len(rows_) else None      # noqa: E731
     verdict = "unsure" if one(fresh) is None else "fold" if one(fresh) == one(theirs) else "diff" if one(fresh) == one(mine) else "raced"
     a, b = (json.loads(one(x) or "{}") for x in (mine, theirs))
     fields = [k for k in sorted({*a, *b}) if a.get(k, "-") != b.get(k, "-")] if a and b else ["a row more or less"]
@@ -69559,6 +69575,7 @@ def _live_rows_check(now, live_map):
         with _chat_fold_lock:
             _chat_fold.pop(sid, None)
         _built_chat.pop(sid, None)
+        sh.live_seen.pop(sid, None); sh.live_at = time.monotonic() + 2      # looked at again at once: a build under way may have put the old row back
         _push_session_soon(sid)
 
 
