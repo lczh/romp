@@ -823,6 +823,24 @@ class TurnOpenerGate(unittest.TestCase):
             with mock.patch.object(be.__class__, "turn_end", side_effect=RuntimeError):
                 self.assertEqual(self._tick()[0], [], "a backend that cannot say costs this session's word, not the pass")
 
+    def test_one_codex_turn_end_is_one_sound_and_is_news_to_a_linked_machine(self):
+        # the tick, a card's claim and the verdict on the filed event name the end by one key (review: the last two read 0)
+        end = {"lastTurnOpener": "human"}
+        be = type("Codex", (), {"turn_end": lambda self, sid: dict(end) if end.get("lastStopAt") else {}})()
+        with mock.patch.object(km.Sessions, "backend_for", lambda sid: be):
+            self._tick()
+            end.update(lastStopAt=3000, lastHumanStopAt=3000)
+            self.assertEqual(len(self._tick()[0]), 1)
+            self.assertFalse(km._card_buzz_claim(SID_WEB, km._turn_end_key(SID_WEB)), "the card the same end completed comes without a sound")
+            ev = [e for e in km._PUSH_RING if e.get("kind") == "turn"][-1]
+            self.assertEqual(ev["turnKey"], 3000)
+            self.assertEqual(km._push_event_verdict(ev), "current")
+            end.update(lastStopAt=3001, lastHumanStopAt=3001)
+            self.assertEqual(km._push_event_verdict(ev), "stale", "a newer end stands")
+            self.assertTrue(km._card_buzz_claim(SID_WEB, km._turn_end_key(SID_WEB)))
+            self.assertEqual(self._tick()[0], [], "and the other way round: the card rang for it")
+            self.assertEqual(km._ckpt_settle_key(SID_WEB)[0], 0, "the checkpoints of a session without a Stop hook keep their own pace")
+
     def test_the_opener_and_the_settle_come_off_one_registry_read_and_the_gate_precedes_the_claim(self):
         # the pair is ONE Stop-hook write; reading the file twice could pair an older settle with a
         # newer turn's opener (a lost buzz on the race)

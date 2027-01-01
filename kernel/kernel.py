@@ -15248,7 +15248,7 @@ def _read_bytes_of(p):
 def _ckpt_settle_key(sid):
     """A session's settle evidence as the settle write compares it: its turn-end key and its states log's stat. One reader
     for the write and its first sight, so the two can never differ in shape and make every session due at once."""
-    return (_turn_end_key(sid), _stat_key(jd.STATE / "states" / (sid + ".jsonl")))
+    return (_turn_end_key(sid, _thread_reg(sid)), _stat_key(jd.STATE / "states" / (sid + ".jsonl")))   # an SDK session's settle alone
 
 
 def _checkpoint_first_sight(now):
@@ -50765,7 +50765,7 @@ def _tail_first_offer(sid):
     try:
         if _tail_first_mode() != "shadow":
             return False
-        end = _turn_end_key(sid)
+        end = _turn_end_key(sid, _thread_reg(sid))
         with _TAIL_FIRST_LOCK:
             prev = _TAIL_FIRST_ENDS.get(sid, _TAIL_FIRST_UNSEEN)
             _TAIL_FIRST_ENDS[sid] = end
@@ -79598,9 +79598,11 @@ def _turn_end_key(sid, reg=None):
     _settle_event_key, the Stop hook's lastStopAt is primary; the fallback is stricter — only a
     STOPPED states/ transition ('waiting'/'idle') counts, because _last_state also moves when a
     turn STARTS and a start must never read as an end here. `reg`: the session's registry entry
-    when the caller already holds one (the tick reads it ONCE for this and the opener beside it)."""
+    when the caller already holds one (the tick reads it ONCE for this and the opener beside it), else that or what the
+    session's backend keeps of its end (_backend_turn_end): the tick, a card's claim and the verdict on a filed event must
+    name one end by one key, or it rings twice and a linked machine is told it is stale (review, 2027-01-01)."""
     try:
-        t = int((reg if reg is not None else _thread_reg(sid) or {}).get("lastStopAt") or 0)
+        t = int((reg if reg is not None else _thread_reg(sid) or _backend_turn_end(sid)).get("lastStopAt") or 0)
     except Exception:
         t = 0
     if t:
