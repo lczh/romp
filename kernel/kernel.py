@@ -50448,7 +50448,7 @@ def _goal_tree_walk(sid, gstore, seg_trig=None, seg_work=None, anchors=True):
     g_agent_open = _agent_open_set(gnodes, gkids)   # authoritative-open subtree → never 'done' (mirrors build_feed / the judge)
     focus = gstore.get("lastNode") if gstore is not None else None
     tree = []
-    cold = {}                                             # the nodes these turns do not place, with what the table says of each (_ledger_placed)
+    cold = {}                                             # the nodes of which these turns do not name all (_ledger_placed)
 
     def _cleared(cid):
         cn = gnodes.get(cid)
@@ -50538,9 +50538,11 @@ def _goal_tree_walk(sid, gstore, seg_trig=None, seg_work=None, anchors=True):
         # BY UUID — the SAME anchors build_feed gives its cards — so the ledger and the feed for one node
         # land identically, replacing the ledger's old nearest-time landing. promptAnchorUuid → the minting
         # user message (text zone); anchorUuid → the newest trail segment (mark + time zones).
-        if anchors and seg_work.get(_seg_key((nd.get("trail") or [None])[-1])) is None:
-            cold[nid] = _node_anchor_last.get(nid)        # before it is read: one that lands between counts as news
         _pa, _wa = _node_anchor_uuids(nd, seg_trig, seg_work, sid=sid) if anchors else (None, None)   # no anchors without the parse: a provisional row's nodes carry none
+        if anchors:
+            _own = seg_work.get(_seg_key((nd.get("trail") or [None])[-1])) is not None
+            if _pa is None or not _own:
+                cold[nid] = _own
         tree.append({"id": nid, "text": nd["text"], "depth": depth,
                      "done": explicit or derived, "derived": derived, "cleared": clr,
                      "blocked": bool(nd.get("blocked")), "t": nd["t"],
@@ -62418,25 +62420,32 @@ _node_anchor_rev = {}    # sid → how many times _node_anchor_last CHANGED for 
 #                          ledger memo's key for the table (build_session). Bumped AFTER the entry is written,
 #                          so a reader that took the rev before its walk and stored it misses on the next build
 #                          whenever a resolve landed during the walk, and can never serve the pre-resolve tree.
-_node_anchor_cold = {}   # sid → {node id: what the chat's last walk found in the table for it}, of the nodes its own turns did not place
-_ledger_placed_memo = {}   # sid → (the tree, what moved, the tree with it)
+_node_anchor_cold = {}   # sid → {node id: whether the chat's own turns name its place}, of the nodes of which they do not name all: the place,
+#                          or the message it began with
+_ledger_placed_memo = {}   # sid → (the tree, what is filled in, the tree with it)
 
 
 def _ledger_placed(sid, ledger):
-    """A chat's ledger for the Outline, with the places the feed has found since that chat was built. A chat is built before the feed, and
+    """A chat's ledger for the Outline, with what the feed knows of the goals the chat cannot place. A chat is built before the feed, and
     from its render floor on: its walk places the goals of its recent turns alone and takes the older ones from the table
     (_node_anchor_last), which the feed fills from the whole transcript a moment later. After a restart the rows of a quiet session had no
     place, until it was built for another reason, and a click on one went by time (2027-01-01: 649 of 729 rows, 565 of them placed on the
     feed). They are filled in here, as the list is sent. The chat is not built for it: a build more for each tab, and a tab nobody watches
     would have been put to rest for it, with no places at all."""
-    cold = _node_anchor_cold.get(sid)
-    moved = {i: now for i, was in list(cold.items()) if (now := _node_anchor_last.get(i)) != was and now} if cold else None
-    if not moved or not ledger:
+    cold, tree, found = _node_anchor_cold.get(sid), (ledger or {}).get("tree"), {}
+    for r in tree if cold and tree else ():
+        own = cold.get(r["id"])
+        v = None if own is None else _node_anchor_last.get(r["id"])
+        if v:
+            was = (r.get("promptAnchorUuid"), r.get("anchorUuid"))
+            now = (was[0] or v[0], was[1] if own else v[1])
+            if now != was:
+                found[r["id"]] = now
+    if not found:
         return ledger
-    tree, hit = ledger.get("tree") or [], _ledger_placed_memo.get(sid)
-    if hit is None or hit[0] is not tree or hit[1] != moved:
-        placed = [dict(r, promptAnchorUuid=r.get("promptAnchorUuid") or v[0], anchorUuid=v[1]) if (v := moved.get(r["id"])) else r for r in tree]
-        hit = _ledger_placed_memo[sid] = (tree, moved, placed)
+    hit = _ledger_placed_memo.get(sid)
+    if hit is None or hit[0] is not tree or hit[1] != found:
+        hit = _ledger_placed_memo[sid] = (tree, found, [dict(r, promptAnchorUuid=v[0], anchorUuid=v[1]) if (v := found.get(r["id"])) else r for r in tree])
     return dict(ledger, tree=hit[2])
 
 
@@ -62487,7 +62496,7 @@ def _node_anchor_uuids(nd, seg_trig, seg_work, sid=None):
     nid = nd.get("id")
     if work is not None:
         held = _node_anchor_last.get(nid) if nid else None
-        if sid is not None and prompt is None and held and held[1] == work and not jd.junk_quote(nd.get("quote")):
+        if sid is not None and prompt is None and held and not jd.junk_quote(nd.get("quote")):
             prompt = held[0]      # a chat's own turns, and the goal began below its floor: written as None here and with its message by the
             #                       feed, each made the other derive again. Not where the feed asks (no sid): the Rust side answers that too
         if nid and _node_anchor_last.get(nid) != (prompt, work):
@@ -74588,10 +74597,11 @@ def _push(targets, connect=False, live_map=None, only=None):
                 # bumps take: the ledger walk and the task fold of a tab no longer shown (a thread this cycle built
                 # stays, like its fold prefix), and the live-merge sets of a sid neither kept nor alive (the feed
                 # and timeline merge every alive session, tab or not)
-                for sid in list(_ledger_memo):
+                for sid in {*_ledger_memo, *_node_anchor_cold}:
                     if sid not in keep:
-                        _ledger_memo.pop(sid, None); _node_anchor_cold.pop(sid, None); _ledger_placed_memo.pop(sid, None)
-                        _chat_memo_bump(_ledger_memo_stats, "evict")
+                        _node_anchor_cold.pop(sid, None); _ledger_placed_memo.pop(sid, None)
+                        if _ledger_memo.pop(sid, None) is not None:
+                            _chat_memo_bump(_ledger_memo_stats, "evict")
                 for sid in list(_task_fold_memo):
                     if sid not in keep:
                         _task_fold_memo.pop(sid, None)

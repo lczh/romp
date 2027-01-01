@@ -97,46 +97,80 @@ class Board(unittest.TestCase):
         """What the Outline was handed by this push: for each chat whether its row is a built one, and its goals' places."""
         return {r["sid"]: (not r.get("provisional"), {n["id"]: (n.get("promptAnchorUuid"), n.get("anchorUuid")) for n in (r.get("ledger") or {}).get("tree") or []}) for r in (km._LEDGER_ROWS[0] or [()])[0]}
 
-    def test_every_row_has_its_place_once_the_feed_has_been_built(self):
-        chat = self.page("chat", ready=True, proto=2, restTabs=True, active=SIDS[0], recent=(SIDS[0],), skeleton=set(SIDS[1:]), skeletonOrder=SIDS[1:]); outline = self.page("fleet", provRows=True)
+    def redial(self):
+        """After a restart a page redials: it watches the tab in front, and its idle prefetch asks for each of the others. An Outline is open."""
+        self.restart(); outline = self.page("fleet", provRows=True)
+        chat = self.page("chat", ready=True, proto=2, restTabs=True, active=SIDS[0], recent=(SIDS[0],), skeleton=set(SIDS[1:]), skeletonOrder=SIDS[1:])
 
         class Conn:
             def _push_one(self, client, only=None):
                 km._live_scope.names = None; km._push([client], connect=True, only=only)
         self.assertIn(SIDS[0], self.push([chat, outline]))
-        for sid in SIDS[1:]:                                 # a page that redials watches the tab in front, and its idle prefetch asks for the others
+        for sid in SIDS[1:]:
             km.Handler._dispatch_ws(Conn(), {"type": "needFull", "id": sid, "why": "prefetch"}, chat)
+        return chat, outline
+
+    def places(self, sid, trails=None):
+        """Where each goal belongs, off the transcript: the message its first turn began with, and its last turn's reply."""
+        g = self.segs(sid); work = lambda x: km._seg_anchors(x["atoms"])[1] or km._seg_jump(x["atoms"])      # noqa: E731
+        return {"%s:g%d" % (sid, i): (x.get("trigger"), work(g[-1] if trails and i == 1 else x)) for i, x in enumerate(g, 1)}
+
+    def test_every_row_has_its_place_once_the_feed_has_been_built(self):
+        chat, outline = self.redial()
         for i in range(6):
             built = self.push([chat, outline]); self.assertLessEqual(max(built.values(), default=0), 1)
         self.assertEqual(self.push([chat, outline]), {}, "a quiet board builds nothing")
-        rows = self.rows(); self.assertEqual(set(rows), set(SIDS))
         for sid in SIDS:
-            want = {"%s:g%d" % (sid, i): (g.get("trigger"), km._seg_anchors(g["atoms"])[1] or km._seg_jump(g["atoms"])) for i, g in enumerate(self.segs(sid), 1)}
-            self.assertEqual(rows[sid], (True, want), "the row of a built chat, each goal at its own turn's message and reply")
+            self.assertEqual(self.rows()[sid], (True, self.places(sid)), "the row of a built chat, each goal at its own turn's message and reply")
         self.assertEqual([f for f in chat["frames"] if f.get("rest")], [], "and no tab was put to rest for it")
         self.assertGreater(sum(not n["anchorUuid"] for r in km._built_chat.values() for n in r[1]["ledger"]["tree"]), 20, "what the chats themselves know is as before")
 
-    def test_a_place_that_moves_or_is_not_known_yet(self):
-        sid = SIDS[0]; ids = ["%s:g%d" % (sid, i) for i in range(1, 4)]; row = lambda i, p=None, a=None: {"id": i, "text": "x", "promptAnchorUuid": p, "anchorUuid": a}      # noqa: E731
-        led = {"tree": [row(ids[0], "own"), row(ids[1]), row(ids[2], "p", "warm")], "summary": "s"}
-        km._node_anchor_cold[sid] = {ids[0]: None, ids[1]: ("p0", "a0")}; km._node_anchor_last[ids[1]] = ("p0", "a0")
-        self.assertIs(km._ledger_placed(sid, led), led, "nothing was found since")
-        km._node_anchor_last.update({ids[0]: ("p1", "a1"), ids[1]: ("p0", "a2"), ids[2]: ("p3", "a3")})
-        got = km._ledger_placed(sid, led); self.assertEqual([(r["promptAnchorUuid"], r["anchorUuid"]) for r in got["tree"]], [("own", "a1"), ("p0", "a2"), ("p", "warm")], "one the chat's own turns place is the chat's")
+    def test_a_walk_after_the_feed_does_not_take_them_away(self):
+        """The tree that is sent may be an earlier walk's: one that passes the ledger's memo by (a message not taken yet, a rewind armed) is
+        not kept, and the tab goes back to the one that was."""
+        chat, outline = self.redial(); self.push([chat, outline]); self.push([chat, outline]); sid = SIDS[2]
+        with mock.patch.object(km, "_rewind_hold_get", lambda s: {"cutT": 10 ** 11, "leaf": "", "at": 1}):
+            km.build_session(sid, self.now, self.live)
+        km._built_chat.pop(sid, None)
+        for _ in range(3):
+            self.push([chat, outline]); self.assertEqual(self.rows()[sid], (True, self.places(sid)))
+
+    def test_what_is_filled_in(self):
+        sid = SIDS[0]; ids = ["%s:g%d" % (sid, i) for i in range(1, 6)]; row = lambda i, p=None, a=None: {"id": i, "text": "x", "promptAnchorUuid": p, "anchorUuid": a}      # noqa: E731
+        led = {"tree": [row(ids[0], "own"), row(ids[1]), row(ids[2], "p", "warm"), row(ids[3], None, "warm"), row(ids[4], "q", "summary")], "summary": "s"}
+        km._node_anchor_cold[sid] = {ids[0]: False, ids[1]: False, ids[3]: True, ids[4]: False}
+        self.assertIs(km._ledger_placed(sid, led), led, "the feed knows nothing yet")
+        km._node_anchor_last.update({ids[0]: ("p1", "a1"), ids[1]: ("p2", "a2"), ids[2]: ("p3", "a3"), ids[3]: ("p4", "a4"), ids[4]: (None, "a5")})
+        got = km._ledger_placed(sid, led)
+        self.assertEqual([(r["promptAnchorUuid"], r["anchorUuid"]) for r in got["tree"]], [("own", "a1"), ("p2", "a2"), ("p", "warm"), ("p4", "warm"), ("q", "a5")], "what the chat's own turns name is the chat's")
         self.assertEqual((got["summary"], led["tree"][0]["anchorUuid"]), ("s", None)); self.assertIs(km._ledger_placed(sid, led)["tree"], got["tree"], "made once")
-        km._node_anchor_last[ids[1]] = ("p0", "a4"); self.assertEqual(km._ledger_placed(sid, led)["tree"][1]["anchorUuid"], "a4")
+        km._node_anchor_last[ids[1]] = ("p2", "a6"); self.assertEqual(km._ledger_placed(sid, led)["tree"][1]["anchorUuid"], "a6")
         self.assertIs(km._ledger_placed("another", led), led); self.assertIsNone(km._ledger_placed(sid, None))
 
     def test_a_goal_that_began_below_the_floor_and_moved_above_it_settles_and_keeps_its_message(self):
+        """A chat's turns place it and do not know its message; the feed knows both. Each wrote its own, and made the other derive for ever."""
         for sid in SIDS:
             g = self.segs(sid); self.mint(sid, promptUuid=None, trail=[g[0]["id"], g[-1]["id"]])
-        self.restart(); outline = self.page("fleet", provRows=True); chat = self.page("chat", ready=True, proto=2, active=SIDS[0], recent=tuple(SIDS))
-        for _ in range(5):
-            built = self.push([chat, outline])
-        self.assertEqual(built, {}, "chat and feed wrote its message and none in turn, and each made the other derive for ever")
-        for sid in SIDS:
-            g = self.segs(sid); self.assertEqual(self.rows()[sid][1]["%s:g1" % sid], (g[0]["trigger"], km._seg_anchors(g[-1]["atoms"])[1]))
+        for watched in (True, False):
+            with self.subTest(watched=watched):
+                chat, outline = self.redial()
+                if watched:
+                    chat["recent"] = tuple(SIDS)
+                for _ in range(5):
+                    built = self.push([chat, outline])
+                self.assertEqual(built, {})
+                for sid in SIDS:
+                    self.assertEqual(self.rows()[sid], (True, self.places(sid, trails=True)))
+        # one more reply moves its place: the message it began with is the same one
+        gid = "%s:g1" % SIDS[0]; was = km._node_anchor_last[gid]; g = self.segs(SIDS[0])
+        got = km._node_anchor_uuids(self.nodes[SIDS[0]][gid], {}, {km._seg_key(g[-1]["id"]): "later"}, sid=SIDS[0]); self.assertEqual(got, (was[0], "later"))
+        junk = dict(self.nodes[SIDS[0]][gid], quote="retry"); self.assertTrue(km.jd.junk_quote("retry"))
+        self.assertEqual(km._node_anchor_uuids(junk, {}, {km._seg_key(g[-1]["id"]): "later"}, sid=SIDS[0]), (None, "later"), "a first message that says nothing of the goal stays none")
+        self.assertEqual(km._node_anchor_uuids(self.nodes[SIDS[0]][gid], {}, {km._seg_key(g[-1]["id"]): "later"}), (None, "later"), "the feed says what it reads: the Rust side says the same of it")
 
+    def test_what_is_noted_goes_with_its_tab(self):
+        chat, outline = self.redial(); self.push([chat, outline]); km._node_anchor_cold["a thread that is gone"] = {}
+        self.push([chat, outline]); self.assertEqual(set(km._node_anchor_cold), set(SIDS))
 
 if __name__ == "__main__":
     unittest.main()
