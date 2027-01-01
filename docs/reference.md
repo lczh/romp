@@ -3753,7 +3753,8 @@ The snapshot's fields, all plain numbers (`ms` is milliseconds of wall time):
   same`, `raced` where something moved between the two, or `diff`, which ends
   it (`why`) until the file is written again and lets go of every page kept,
   as eight `raced` in a row do. Without the word one such page a minute is
-  compared and none is sent. `chat unpaged` counts the pages the kernel made
+  compared and none is sent; where none was made for a minute one is taken at
+  random, until 300 were the same (`chat page sampled`), and not kept. `chat unpaged` counts the pages the kernel made
   after all, by reason: at once where the process is at something long, after
   half a second at most where it is late. After a late answer none is asked for
   for five seconds, then ten, up to ten minutes, and of a chat the process

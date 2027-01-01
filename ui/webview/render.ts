@@ -11744,6 +11744,11 @@ function paintCommentOutlines(sid: string): void {
 /** The parent side of a branch (the user 2026-08-13): a small "↳ <name>" chip on the turn a fork
  *  departed from, deep-linking into the branched session at its divider. Idempotent, applied on the
  *  same hooks as the comment marks (the DOM it lives in rebuilds constantly). */
+function nameBranchChip(chip: HTMLElement, k: { sid: string; name: string }): void {
+  const label = "↳ " + (k.name || "fork");
+  if (chip.textContent !== label) chip.textContent = label;
+  chip.title = "A session branched from this message: " + (k.name || k.sid) + ". Click to open it there.";
+}
 function applyBranchChips(sid: string, v: View): void {
   const kids = (sessions.get(sid)?.branches || []) as { sid: string; name: string; cut: string }[];
   for (const box of Array.from(v.el.querySelectorAll(".branch-chips"))) {
@@ -11755,7 +11760,9 @@ function applyBranchChips(sid: string, v: View): void {
   for (const k of kids) {
     if (!k.cut) continue;
     const turn = v.el.querySelector(`.turn[data-uuid="${cssEscape(k.cut)}"]`) as HTMLElement | null;
-    if (!turn || turn.querySelector(`.branch-chip[data-sid="${cssEscape(k.sid)}"]`)) continue;
+    if (!turn) continue;
+    const have = turn.querySelector(`.branch-chip[data-sid="${cssEscape(k.sid)}"]`) as HTMLElement | null;
+    if (have) { nameBranchChip(have, k); continue; }   // a fork renamed since
     turn.classList.add("has-cmt");             // the comment badge's positioning contract
     let box = turn.querySelector(":scope > .branch-chips") as HTMLElement | null;
     if (!box) { box = el("div", "branch-chips"); turn.appendChild(box); }
@@ -11764,8 +11771,7 @@ function applyBranchChips(sid: string, v: View): void {
     chip.dataset.act = "branchjump";
     chip.dataset.sid = k.sid;
     chip.dataset.cut = "branch:" + k.cut;      // the child's divider carries this uuid — land on it
-    chip.textContent = "↳ " + (k.name || "fork");
-    chip.title = "A session branched from this message: " + (k.name || k.sid) + ". Click to open it there.";
+    nameBranchChip(chip, k);
     box.appendChild(chip);
   }
 }
@@ -22805,12 +22811,14 @@ function upsert(msg: any) {
     events,
     status: msg.status || (prev ? prev.status : { state: "idle", sinceEpoch: null }),
     firstSeen: msg.firstSeen ?? (prev ? prev.firstSeen : undefined),
-    cwd: msg.cwd ?? (prev ? prev.cwd : ""),
+    cwd: ("cwd" in msg) ? (msg.cwd || "") : (prev ? prev.cwd : ""),
     // top-level git branch (the user 2026-06-30): the status-bar branch + tab tooltip read this, NOT the head
     // system event — that event lives at events[0] and the WIRE_TAIL window drops it on any >250-event session,
     // so the branch used to vanish there. A chatTail delta omits it → keep the last-known via prev.
-    gitBranch: msg.gitBranch ?? (prev ? prev.gitBranch : ""),
-    workTree: msg.workTree ?? (prev ? prev.workTree : null),
+    // A null is the kernel's word that there is none (the work tree it edited in is left), and its record of what this page holds says so
+    gitBranch: ("gitBranch" in msg) ? (msg.gitBranch || "") : (prev ? prev.gitBranch : ""),
+    workTree: ("workTree" in msg) ? (msg.workTree || null) : (prev ? prev.workTree : null),
+    branches: ("branches" in msg) ? (msg.branches || undefined) : (prev ? prev.branches : undefined),   // the sessions forked from this one (applyBranchChips)
     // the GitHub repository the session works in (owner/repo, or null) — what its `#123` mentions link
     // to (pr-links.ts). The "in msg" form, like bgTasks: a null from the kernel is a real value (the
     // tree lost its origin, or never had one) and must not fall back to a stale prev; a chatTail delta
@@ -23284,6 +23292,12 @@ function chatTail(msg: any) {
   // half an hour earlier still wore the running dot and Stop under a header that counted the one still working
   const bgMoved = "bgTasks" in msg;
   if (bgMoved) s.bgTasks = msg.bgTasks;
+  // where the session works rides the tail when it moved (kernel _chat_place, 2027-01-01): a page open for days showed the branch and the
+  // work tree of the day it connected, since only a full frame brought them
+  if ("gitBranch" in msg) {
+    s.cwd = msg.cwd || ""; s.gitBranch = msg.gitBranch || ""; s.workTree = msg.workTree || null; s.githubRepo = msg.githubRepo ?? null;
+    s.branches = msg.branches || undefined; s.mailOffWhy = String(msg.mailOffWhy || "");
+  }
   if ("ledger" in msg) ledgers.set(msg.id, msg.ledger ?? null);
   scheduleRenderTabs();   // once per animation frame however many tails a cycle lands (2026-09-04)
   if (msg.id === activeId) {

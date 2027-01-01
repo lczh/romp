@@ -394,6 +394,33 @@ class Pages(cf.Finished):
         self.sh.holds = frozenset()
         self.assertEqual(self.sh.chat_page_due(fm.SIDS[0], True), "", "nor of a session it would have to read first")
 
+    def test_a_quiet_kernel_takes_a_page_at_random_and_compares_it(self):
+        """The pages made anyway come after a restart and hardly ever later: without this a day of comparing holds one."""
+        page, n = self.asked("serve", CHAT_S=60.0); sid = fm.SIDS[0]
+        self.tpath[sid].write_text("".join(json.dumps({"type": k, "uuid": "p%d" % i, "parentUuid": "p%d" % (i - 1) if i else None, "timestamp": fm.iso(T0 + 60 * i), "promptSource": "typed", "message": {
+            "role": k, "id": "p%d" % i, "model": "m1", "content": [{"type": "text", "text": "words %d" % i}], "stop_reason": "end_turn"}}) + "\n" for i, k in enumerate(("user", "assistant") * 12)))
+        turns = km._parse(str(self.tpath[sid]), sid, NOW)["turns"]; spans = []; build = km.build_session
+        row = {"sid": sid, "path": str(self.tpath[sid]), "name": "web"}; self.assertGreater(len(turns), 3)
+
+        def noted(*a, **k):
+            spans.append((a[0], k["page"], k.get("drawn", ""))); return build(*a, **k)
+        for q in (mock.patch.object(km, "_sessions", lambda *a: [row, {"sid": fm.SIDS[1], "path": str(self.tpath[fm.SIDS[1]]), "name": "api"}]), mock.patch.object(km, "build_session", noted),
+                  mock.patch.object(km, "PAGE_TURNS", 2), mock.patch.dict(km._RENDER_FLOOR, {sid: len(turns) - 1, fm.SIDS[1]: 3}), mock.patch.dict(km._PAGE_CACHE, clear=True)):
+            q.start(); self.addCleanup(q.stop)
+        take = lambda: (spans.clear(), setattr(self.sh, "holds", frozenset((sid,))), km._page_sample(NOW, self.live))      # noqa: E731
+        seen = set()
+        for i in range(12):
+            self.sh.chatted[1] = -1e9; take(); self.assertEqual([x[2] for x in spans], ["", "only"]); self.assertEqual(spans[0][:2], spans[1][:2]); seen.add(spans[0][1]); self.assertEqual(spans[0][0], sid, "of a chat that is held")
+        self.assertEqual(n(), {"page same": 12, "page sampled": 12}, self.sh.report()); self.assertTrue(all(lo % 2 == 0 and lo < hi <= len(turns) - 1 for lo, hi in seen), seen); self.assertGreater(len(seen), 1)
+        self.assertEqual((km._PAGE_CACHE, km._page_dep_scope.rec, km._chat_dep_scope.deps), ({}, None, None), "nothing is kept")
+        take(); self.assertEqual(spans, [], "not twice in a minute"); self.sh.chatted[1] = -1e9
+        for what, patch in (("a page of too many records", mock.patch.object(km, "PAGE_SAMPLE_ATOMS", 0)), ("enough were the same", mock.patch.object(km, "PAGE_SAMPLES", 12)),
+                            ("they are shown already", mock.patch.object(self.sh, "chats", True)), ("nothing lies below the floor", mock.patch.dict(km._RENDER_FLOOR, {sid: 0}))):
+            with patch:
+                take(); self.assertEqual(spans, [], what)
+        take(); self.assertEqual(len(spans), 2)
+        self.word("on"); self.sh.look(); self.sh.chatted[1] = -1e9; take(); self.assertEqual(spans, [], "only beside what is served")
+
     def test_what_a_verdict_settles(self):
         page, n = self.asked("serve chat"); sh, sid = self.sh, fm.SIDS[0]; due = lambda warm=False: sh.chat_page_due(sid, warm)      # noqa: E731
         sh.chat_paged("raced"); self.assertEqual((sh.chat_right, due(), due(True)), (False, "", "check"), "what moved is no proof")

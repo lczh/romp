@@ -67,7 +67,7 @@ const SCALAR_ID = ["id", "sid"]; //               a single session id
 // the order, so they must arrive prefixed like the order or the pane's set never matches its tabs.
 // `live` (T258): the sids the kernel affirms live this build, the pane's omission guard.
 const ARRAY_ID = ["order", "names", "working", "awaiting", "stateUnknown", "live", "skeleton"]; // an array of session ids
-const OBJ_SID = ["asks", "items", "ledgers", "sessions"]; //  an array of objects keyed by `.sid`
+const OBJ_SID = ["asks", "items", "ledgers", "sessions", "branches"]; //  an array of objects keyed by `.sid`
 const OBJ_ID = ["tabs"]; //                       an array of objects keyed by `.id`
 
 // Gear settings the KERNEL acts on, which each kernel stores its own copy of: they describe how romp

@@ -257,6 +257,7 @@ DOTTED = {
 
 # Module globals build_session reads without calling.
 GLOBALS = {
+    "_TASK_DONE_STATUSES": ("const", "the to-do statuses that are finished"),
     "Sessions": ("const", "the backend-agnostic session API class; its calls are in DOTTED"),
     "_CHAT_FOLD_STATS": ("out", "counters"),
     "_PATH_LINK_CACHE": ("sig", "pathlink"),
