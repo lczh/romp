@@ -38,8 +38,8 @@ test("the branch widget renders a status-branch span from the top-level fields, 
   assert.doesNotMatch(RENDER, /loadSettings\(\)\.showBranch|settings\.showBranch/, "the renderer reads the widgets' prefs alone");
   assert.match(RENDER, /composeStatusWidgets\(right, "right", rec, settings\.statusWidgets\);/);
   // upsert carries the top-level field, falling back to the last-known on a chatTail delta that omits it
-  assert.match(RENDER, /gitBranch: msg\.gitBranch \?\? \(prev \? prev\.gitBranch : ""\)/);
-  assert.match(RENDER, /workTree: msg\.workTree \?\? \(prev \? prev\.workTree : null\)/);
+  assert.match(RENDER, /gitBranch: \("gitBranch" in msg\) \? \(msg\.gitBranch \|\| ""\) : \(prev \? prev\.gitBranch : ""\)/);
+  assert.match(RENDER, /workTree: \("workTree" in msg\) \? \(msg\.workTree \|\| null\) : \(prev \? prev\.workTree : null\)/);
   assert.match(RENDER, /gitBranch: s\.gitBranch \|\| "", workTree: s\.workTree \|\| null/, "the record slice the widgets read carries both");
 });
 
