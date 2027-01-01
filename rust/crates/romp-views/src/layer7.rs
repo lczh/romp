@@ -214,15 +214,18 @@ fn py_max(a: f64, b: f64) -> f64 {
     if b > a { b } else { a }
 }
 
+/// cm.AGE_STEPS.
+const AGE_STEPS: f64 = 64.0;
+
 /// cm.age_rgb(age, name): the age clamped to [FADE_LO, FADE_HI], its position on a log scale, then `ramp(1 - f)` (recent
-/// is the bright end). The logarithms run through the platform's libm at run time, as Python's `math.log` does; the
+/// is the bright end), in AGE_STEPS steps. The logarithms run through the platform's libm at run time, as Python's `math.log` does; the
 /// constants are kept from compile-time folding.
 pub fn age_rgb(age: f64, name: Option<&str>) -> [i64; 3] {
     let a = py_max(FADE_LO, py_min(FADE_HI, age));
     let lo = std::hint::black_box(FADE_LO).ln();
     let hi = std::hint::black_box(FADE_HI).ln();
-    let f = (a.ln() - lo) / (hi - lo);
-    ramp(1.0 - f, stops_for(name))
+    let v = 1.0 - (a.ln() - lo) / (hi - lo);
+    ramp((v * AGE_STEPS + 0.5).floor() / AGE_STEPS, stops_for(name))
 }
 
 /// `float(now - t)` in Python arithmetic, `t` None meaning the clock itself: an int minus an int exactly, then rounded
@@ -1289,6 +1292,13 @@ mod tests {
         assert_eq!(age_rgb(0.0, Some("VIRIDIS")), [253, 231, 37], "the name is lowercased");
         assert_eq!(age_rgb(0.0, Some("nope")), age_rgb(0.0, Some("aurora")), "an unknown name is the default");
         assert_eq!(age_rgb(0.0, Some("")), age_rgb(0.0, Some("aurora")));
+        // between the ends, in its steps
+        assert_eq!(age_rgb(121.0, Some("aurora")), [144, 136, 240]);
+        assert_eq!(age_rgb(600.0, None), [89, 151, 242]);
+        assert_eq!(age_rgb(3600.0, Some("hawaii")), [144, 174, 57]);
+        assert_eq!(age_rgb(7200.5, Some("inferno")), [180, 54, 86]);
+        assert_eq!(age_rgb(86400.0, Some("viridis")), [67, 59, 129]);
+        assert_eq!(age_rgb(345599.0, Some("magma")), [0, 0, 4]);
         assert_eq!(ramp(1.5, stops_for(None)), [144, 136, 240], "v clamps to 1");
         assert_eq!(ramp(-0.5, stops_for(None)), [84, 178, 4], "v clamps to 0");
         // ramp(1/16) on aurora: x = 0.5 between (84,178,4) and (0,180,115): 42, 179, 59.5 -> 60 (half to even)

@@ -58,19 +58,23 @@ def ramp(v, stops=STOPS):
 
 
 _LOG_LO, _LOG_SPAN = math.log(FADE_LO), math.log(FADE_HI) - math.log(FADE_LO)
+AGE_STEPS = 64
 
 
 def age_rgb(age, name=DEFAULT):
     """AGE in seconds -> RGB on colormap `name`. Recent -> bright (v=1), old -> dark (v=0), log scale. Every card and row of the feed is
     tinted on every build, and most are past an end of the scale, where the answer is a stop (2026-12-25: 1,360 tints were a third of an
-    unchanged board's build)."""
+    unchanged board's build). In AGE_STEPS steps: an entry crosses to a page whole when anything of it moved, and the tint of every card and
+    row of the last hours moved by a shade nobody sees every few seconds: three quarters of what a feed page was sent of its cards
+    (2027-01-01). A step is an eighth of the age it is taken at. romp-views' layer7::age_rgb is this, to the bit."""
     a = float(age)
     if a >= FADE_HI:
         return stops_for(name)[0]
     if a <= FADE_LO:
         return stops_for(name)[-1]
     a = max(FADE_LO, min(FADE_HI, a))                     # what is left: between the two, or no number at all
-    return ramp(1.0 - (math.log(a) - _LOG_LO) / _LOG_SPAN, stops_for(name))
+    v = 1.0 - (math.log(a) - _LOG_LO) / _LOG_SPAN
+    return ramp(math.floor(v * AGE_STEPS + 0.5) / AGE_STEPS, stops_for(name))
 
 
 # ── semantic single-tone ramps (the user 2026-08-27) ──────────────────────────────────────────
