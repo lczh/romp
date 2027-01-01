@@ -45,6 +45,7 @@ export const RESTART_INTERRUPTS = {
   awaiting: true,                   // needsInput's legacy name, which an older remote kernel still sends: the same prompt
   retrying: true,                   // a turn still open while an API call is auto-retried, also ranked above working
   awaitingBg: true,                 // idle itself, but the background work it dispatched is retired with the client it belongs to (the reconnect's _drop_live_work)
+  needsLogin: true,                 // as awaitingBg: idle, but this state hides background work it may still have, so it asks
   interrupting: false,              // a Stop already asked that turn to end: a restart ends it at once, cutting nothing the Stop was not already ending
   clearing: false,                  // a /clear in flight: restarts with no dialog, as it always did; what that costs is not measured
   blocked: false, ready: false, idle: false, closed: false,   // no turn running

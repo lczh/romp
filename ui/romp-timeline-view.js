@@ -870,6 +870,7 @@ function badgeFor(s) {
   else if (s.state === 'blocked') m = { label: 'API error', kind: 'attention' };  // same red the chat chip shows
   else if (s.state === 'interrupting') m = { label: 'Interrupting', kind: 'working' };  // stop in flight
   else if (s.state === 'permission' || s.state === 'needsInput' || s.state === 'awaiting') m = { label: 'Needs you', kind: 'needs' };   // the Needs you chip on the lane (plans/needs-you.md); 'awaiting' = the legacy name, an older remote kernel
+  else if (s.state === 'needsLogin') m = { label: 'Waiting for your login', kind: 'needs' };   // a host refused it until the user logs in again (kernel/login_watch.py)
   // AWAITING dispatched/background work: its OWN chip state now ('awaitingBg', the kernel's shared
   // _session_chip split, the user 2026-07-13 — no longer folded into working) in the romp brand GREEN
   // (recolored from the original straw, the user 2026-07-22): visibly held rather than producing. The

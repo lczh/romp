@@ -81,6 +81,8 @@ test("executed: tabRingId: the magenta ring for the feed's needs-you verdict in 
   assert.equal(tabRingId({ state: "idle", needsYou: true }), "ring-waiting-on-you");
   // …and the case the ask is for: it asked and went ON WORKING (or waits on background work) — the ring shows anyway
   assert.equal(tabRingId({ state: "working", needsYou: true }), "ring-waiting-on-you", "working does not hide an ask");
+  assert.equal(tabRingId({ state: "needsLogin" }), "ring-waiting-on-you", "waiting for the user's login needs them with no card filed");
+  assert.equal(sectionPip([{ state: "ready" }, { state: "needsLogin" }]), "ask", "…and a folded group says so");
   assert.equal(tabRingId({ state: "awaitingBg", needsYou: true }), "ring-waiting-on-you", "nor does awaiting background work");
   assert.equal(tabRingId({ state: "compacting", needsYou: true }), "ring-waiting-on-you", "nor a context operation in flight");
   // the amber retrying ring gives way to the ask (the ask is on you; the retry is not): the order, not the CSS

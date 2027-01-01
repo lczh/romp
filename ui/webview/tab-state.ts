@@ -58,7 +58,8 @@ export const RING_TEST: Record<RingId, (s: TabStateLike | null | undefined) => b
   // (no feed build yet) and false are the same nothing, as is an older kernel's absent field. The test itself no
   // longer stands down under the red states; the composition's first-on-ring rule does, so with the red ring switched
   // off a stopped session with a card wears the magenta, which is true of that tab.
-  "ring-waiting-on-you": (s) => s?.needsYou === true && tabStateClass(s) !== "tab-closed",
+  // …and a session that waits for the user to log in to a host again (needsLogin) needs them as much with no card filed yet.
+  "ring-waiting-on-you": (s) => (s?.needsYou === true || s?.state === "needsLogin") && tabStateClass(s) !== "tab-closed",
   // the AMBER ring: the state retrying, or blocked with none of the on-you flags (the API is backing off and retrying
   // on its own)
   "ring-retrying": (s) => tabStateClass(s) === "tab-retrying",
