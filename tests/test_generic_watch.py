@@ -193,6 +193,124 @@ class Tick(_Watches):
         self.assertEqual(len(runs), 2)
 
 
+class Repeat(_Watches):
+    """`romp watch --repeat` (the user 2027-01-01): one mail each time the check comes to hold, and the watch stays."""
+
+    def setUp(self):
+        super().setUp()
+        self.code, self.out, self.ended, self.runs = 1, "", False, 0
+        self._saved_end, km._pr_watch_end_marker = km._pr_watch_end_marker, lambda sid: self.ended
+        self.addCleanup(setattr, km, "_pr_watch_end_marker", self._saved_end)
+        km._watch_run = self.run_check
+
+    def run_check(self, cmd):
+        self.runs += 1
+        return self.code, self.out
+
+    def add(self, **kw):
+        row, err = km.add_watch("check", SID, **dict({"note": "a job waits too long", "every": 60, "repeat": True, "now": 0}, **kw))
+        self.assertIsNone(err)
+        return row
+
+    def at(self, t, code=None, out=""):
+        """The tick at `t`, the check answering `code`; how many mails it made."""
+        self.code, self.out = self.code if code is None else code, out
+        n = len(self.mails)
+        km._watch_tick(float(t))
+        return len(self.mails) - n
+
+    def test_a_mail_each_time_it_comes_to_hold_and_none_while_it_goes_on_holding(self):
+        row = self.add()
+        self.assertEqual([self.at(1, 1), self.at(61, 0, "job 7"), self.at(121), self.at(5000), self.at(5060, 1), self.at(5120, 0, "job 9"), self.at(5180)], [0, 1, 0, 0, 0, 1, 0])
+        first, second = (t for _s, t in self.mails)
+        self.assertIn("now HOLDS: a job waits too long. This watch stays", first)
+        self.assertIn("at most once in 10m", first)
+        self.assertIn("romp watch --cancel %s" % row["id"], first)
+        self.assertNotIn("This watch is done", first)
+        self.assertIn("job 7", first); self.assertIn("job 9", second)
+        self.assertIn("<!-- romp-tag: watch -->", first); self.assertIn("romp-gist: ", first)
+        self.assertEqual([(r["fired"], r["held"]) for r in km.list_watches()], [(2, True)])
+
+    def test_one_that_holds_already_when_registered_is_told(self):
+        self.add()
+        self.assertEqual(self.at(1, 0), 1)
+
+    def test_the_gap_between_mails_holds_and_what_still_holds_after_it_is_told(self):
+        self.add(gap_s=300)
+        self.assertEqual([self.at(1, 0), self.at(61, 1), self.at(121, 0), self.at(181), self.at(241), self.at(301)], [1, 0, 0, 0, 0, 1])
+        self.assertEqual([self.at(361, 1), self.at(421, 0), self.at(481, 1), self.at(661, 1)], [0, 0, 0, 0])      # came and went inside it
+
+    def test_it_lives_a_week_unless_told_otherwise_and_says_its_end(self):
+        self.assertEqual(self.add()["timeoutS"], 7 * 86400)
+        self.assertEqual([self.at(1, 0), self.at(7 * 86400 - 1, 1), self.at(7 * 86400 + 60)], [1, 0, 1])
+        self.assertIn("come to its end after 168h. It mailed you once.", self.mails[-1][1])
+        self.assertEqual(km.list_watches(), [])
+        self.add(timeout_s=600)                                                 # a short bound is its end too, with no extension
+        self.assertEqual(self.at(601, 1), 1)
+        self.assertEqual(km.list_watches(), [])
+
+    def test_a_mail_not_taken_is_tried_again_at_the_next_look(self):
+        self.add()
+        take, km._pr_watch_deliver = km._pr_watch_deliver, lambda sid, text: False
+        self.assertEqual(self.at(1, 0), 0)
+        km._pr_watch_deliver = take
+        self.assertEqual([self.at(61), self.at(121)], [1, 0])
+
+    def test_a_restart_repeats_no_mail_and_keeps_the_watch(self):
+        self.add()
+        self.at(1, 0)
+        with km._watch_lock:
+            km._watches[:] = []
+        km._watches_load()
+        self.assertEqual([self.at(62), self.at(700, 1), self.at(761, 0)], [0, 0, 1])
+
+    def test_a_check_that_says_nothing_is_neither(self):
+        self.add()
+        self.assertEqual(self.at(1, 0), 1)
+        for nothing in (None, 75, 255):
+            km._watch_run = lambda cmd: (nothing, "ran past 45s")
+            self.now = getattr(self, "now", 640) + 60
+            self.assertEqual(self.at(self.now), 0)
+        km._watch_run = self.run_check
+        self.assertEqual(self.at(900, 0), 0, "still the same holding")
+
+    def test_one_that_cannot_run_says_so_at_once_and_one_that_breaks_later_after_three_looks(self):
+        self.add()
+        self.assertEqual((self.at(1, 127, "no such command"), km.list_watches()), (1, []))
+        self.assertIn("could not run at all", self.mails[-1][1])
+        self.add()
+        self.assertEqual([self.at(1, 1), self.at(61, 127), self.at(121, 1), self.at(181, 126), self.at(241), self.at(301)], [0, 0, 0, 0, 0, 1])
+        self.assertIn("can no longer run its check", self.mails[-1][1])
+        self.assertEqual(km.list_watches(), [])
+
+    def test_it_ends_with_its_session_and_by_a_cancel_even_while_its_check_runs(self):
+        self.add()
+        self.ended = True
+        self.assertEqual((self.at(1, 0), self.runs, km.list_watches()), (0, 0, []))
+        self.ended = False
+        row = self.add()
+        km._watch_run = lambda cmd: (km.cancel_watch(row["id"]), (0, ""))[1]
+        self.assertEqual((self.at(1), km.list_watches()), (0, []))
+
+    def test_nobody_waits_for_it(self):
+        self.add()
+        self.assertIsNone(km._watch_awaiting(SID))
+        self.assertEqual(km._watches_awaited(SID), [])
+        km.add_watch("one shot", SID, note="the deploy", now=0)
+        self.assertEqual((km._watch_awaiting(SID)["count"], len(km._watches_awaited(SID))), (1, 1))
+
+    def test_a_one_shot_is_written_as_it_was(self):
+        km.add_watch("x", SID, now=5)
+        self.add()
+        one, rep = json.loads(km.WATCH_FILE.read_text())
+        self.assertEqual(set(one), set(km._WATCH_KEYS))
+        self.assertEqual(set(rep), set(km._WATCH_KEYS + km._WATCH_REPEAT_KEYS))
+
+    def test_the_gap_has_a_floor_and_a_word_is_no_number(self):
+        self.assertEqual(self.add(gap_s=5)["gapS"], km.WATCH_REPEAT_MIN_GAP)
+        self.assertIn("gap", km.add_watch("x", SID, repeat=True, gap_s="soon")[1])
+
+
 class Wiring(_Watches):
     def test_pump_and_boot_are_wired_beside_the_pr_watch(self):
         src = open(os.path.join(os.path.dirname(HERE), "kernel", "kernel.py")).read()

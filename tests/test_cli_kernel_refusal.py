@@ -19,6 +19,7 @@ import subprocess
 import tempfile
 import threading
 import unittest
+from unittest import mock
 import urllib.error
 import urllib.request
 from http.server import ThreadingHTTPServer
@@ -117,6 +118,19 @@ class CliSaysTheKernelsRefusal(unittest.TestCase):
 
     def test_watch_with_a_blank_predicate_says_the_kernels_rule(self):
         self._refused(self._romp("watch", "--cmd", " ", "--session", "web"), "romp watch: refused — cmd (the predicate")
+
+    def test_watch_repeat_registers_lists_and_refuses_a_gap_without_it(self):
+        sid = "11111111-2222-3333-4444-555555555555"
+        self.addCleanup(km._watches.clear)
+        p = self._romp("watch", "--cmd", "false", "--session", sid, "--repeat", "--min-gap", "900", "--note", "a job waits")
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertRegex(p.stdout, r"^romp watch: registered \([0-9a-f]{8}\), repeating")
+        self.assertEqual([(w["repeat"], w["gapS"]) for w in km.list_watches()], [(True, 900)])
+        self.assertIn("repeats, mailed 0 times  a job waits", self._romp("watch", "--list").stdout)
+        self.assertEqual(self._romp("watch", "--cmd", "false", "--session", sid, "--min-gap", "900").returncode, 2)
+        with mock.patch.object(km, "_as_bool", lambda *a: (False, None)):            # a kernel that does not know the word
+            self._refused(self._romp("watch", "--cmd", "false", "--session", sid, "--repeat"), "romp watch: refused — the running romp does not know --repeat")
+        self.assertEqual(len(km.list_watches()), 1, "…and the ordinary watch it made is gone")
 
     def test_card_with_a_blank_title_says_the_kernels_rule(self):
         self._refused(self._romp("card", " "), "romp card: refused — key and title required")

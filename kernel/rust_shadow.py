@@ -623,7 +623,7 @@ class Shadow:
             return msg
         full, _tops, handed = km._session_stamp_read(sid) if tm is not None else ((None,) * 4 + ((),), (), ())
         return dict(msg, want=None, ask=True, own=self.files(note["since"]),
-                    mem={"clicked": note["interrupt"], "state": str(jd.STATE), "launched": self.launched(sid, tm), "watches": [dict(w) for w in list(km._watches) if str(w.get("sid")) == sid],
+                    mem={"clicked": note["interrupt"], "state": str(jd.STATE), "launched": self.launched(sid, tm), "watches": km._watches_awaited(sid),
                          "prWatches": [dict(w) for w in list(km._pr_watches) if str(w.get("sid")) == sid]},
                     row={"now": now, "cmap": cmap, "naps": len(km._downtime), "live": tm, "lastT": last_t, "clicked": note["clicked"], "word": note["word"],
                          "clearing": note["clearing"], "identities": {p: km._peer_identity(p) for p in {*full[4], *handed}}, "keys": list(row),
@@ -1082,7 +1082,7 @@ class Shadow:
         # what the helpers know that no file says (helpers.rs)
         msg["mem"] = {"clicked": rec.clicked, "interrupting": bool(ctx["interrupting"]), "ask": json.loads(ctx["ask"]) if ctx["ask"] else None, "boot": km._STARTED, "closerOn": bool(jd.CLOSER_ON), "keyPresent": bool(km._auth_key_present()),
                       "usage": str(jd.STATE / "usage.json"), "state": str(jd.STATE), "launched": self.launched(sid, ctx["live_map"].get(sid)),
-                      "watches": [dict(w) for w in list(km._watches) if str(w.get("sid")) == sid],
+                      "watches": km._watches_awaited(sid),
                       "prWatches": [dict(w) for w in list(km._pr_watches) if str(w.get("sid")) == sid]}
         ids = [i for nd in (ctx["store"].get("nodes") or {}).values() if (i := nd.get("id")) in km._node_anchor_last]
         msg["mem"]["anchors"] = {i: rec.anchors[i] for i in ids if i in rec.anchors}
