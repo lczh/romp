@@ -15,6 +15,7 @@ The month-long port was not started. The staged path at the end of this doc was,
 | The timeline's whole frame | `build_timeline` around the lanes: arrows, their ends, the judges' band | compared on the live kernel | M2.15 |
 | The timeline's page | `build_timeline` from what only the kernel knows | drawn with `serve timeline`, else compared | M2.19 to M2.21 |
 | A page of older chat turns | `build_session` with `page`, but for what the disk or a backend says of a row | made with `serve chat`, else compared | M2.23 |
+| An open chat's rows | the loop of `build_session` and what it keeps from one build to the next | compared, and a kept row that is wrong is drawn anew | M2.24 |
 | The timeline's session rows | the loop of `build_timeline`: `_session_chip`, `_session_awaiting` whole, `_state_intervals` | compared | M2.18 |
 | What crosses to a browser | `_send_slot`, `_delta_parts`: the page whole, or what changed | written, nothing calls it | M2.17 |
 | Timeline lanes, chat rows, judge units | parts of `build_timeline`, `build_session`, `judge.py` | compared on the live kernel | M2.7 to M2.13 |
@@ -37,7 +38,7 @@ So: turn on what is written, one word at a time, each after a clean day (the bus
 
 **The way on (2026-12-26).** The owner wants the kernel itself in Rust in the end. Three things decide the order.
 
-- **Pages before state.** A page's making can be held against Python's to the byte with everything it reads handed over, so nothing races and nothing is at stake. The feed's whole frame is there over its parts; the timeline's page is made whole from the kernel's facts, which is all a page server would be sent; the chat's is next. What decides that a card is out of date (`_feed_session_key`) reads some thirty facts of the running kernel, so it moves with those facts, not before them.
+- **Pages before state.** A page's making can be held against Python's to the byte with everything it reads handed over, so nothing races and nothing is at stake. The feed's whole frame is there over its parts; the timeline's page is made whole from the kernel's facts, which is all a page server would be sent; the chat's older pages are made there (M2.23). Its live page is planned in pieces in [chat.md](rust-page-server/chat.md): its rows are compared now (M2.24), and nothing of it is to be shown before the process that makes it gets the live messages itself. What decides that a card is out of date (`_feed_session_key`) reads some thirty facts of the running kernel, so it moves with those facts, not before them.
 - **No lane, row or unit is served one by one.** A question costs about 20 ms there and back, and Python makes a lane's changed end in under 1. Such a piece pays only when the page around it is made in Rust too.
 - **The connection is handed over, not the port.** A Rust process in front of the kernel was mapped and dropped: with the kernel on a second port that port leaks into every session, hook and tunnel, a port that is always open hides a dead kernel from everything that takes "open" for "alive", and an error made by the front turns "maybe delivered" into "refused", so mail goes twice. Python keeps accepting and checking, and gives the open socket of a page to the process that makes it.
 

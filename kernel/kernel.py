@@ -52184,6 +52184,12 @@ def build_session(sid, now, live_map=None, path_override=None, tail_cap_t=None, 
                 _e["streamed"] = True
     if _rs_rows is not None and page is None:
         _rs_rows.done(events[len(_prefix):], False, _turn_is_open, _tail_cuts, (_bs_store or {}).get("seams"), _streamed_uuids, None, _pidx, _msum)
+    if page is None and getattr(_live_take, "rows", None) is not None:
+        _live_take.rows.append(list(events))
+    elif page is None and not (path_override or sidechain) and tail_first is None and thread_cut is None and _rust_shadow().live_due(sid, len(events)):
+        _rust_shadow().live_note = (sid, list(events), {      # by reference, and looked at once the chats are sent (_live_rows_check)
+            "path": sess["path"], "session": session, "floor": _floor, "orphans": orphans, "recoveries": recoveries, "gaveups": gaveups, "gestures": gestures, "efforts": efforts,
+            "narr": _narr, "cuts": _cuts, "seams": (_bs_store or {}).get("seams"), "open": _turn_is_open, "streamed": sorted(_streamed_uuids or ())})
     if not path_override and page is None and _n_pref > 0 and tail_first is None:
         # ── COMMIT the prefix: whole ENDED turns, sealed at a turn boundary the tail cannot reach back
         # across. Recorded from the events as built (a scan of the NEW part only), so the loop body above
@@ -69510,6 +69516,90 @@ def _warm_hand_over(feed, now, live_map):
         _WARM_GO.set()
 
 
+def _row_bare(e):
+    """A row of an open chat as both sides can make it: without what the kernel adds from the disk, its backend, the captions and the agents'
+    files, and without a name or key that is a digest of that."""
+    rs = sys.modules[type(_rust_shadow()).__module__]
+    agent = e.get("kind") == "tool" and e.get("name") in ("Agent", "Task")
+    d = {k: v for k, v in e.items() if k not in rs.ROW_EXTRAS and k not in ("key", "_past") and not (agent and k in rs.AGENT_STAMPS) and not (k == "summary" and e.get("kind") == "postal-service")}
+    if not d.get("uuid") or str(d["uuid"]).startswith("ev:"):
+        d.pop("uuid", None)
+    return json.dumps(d, sort_keys=True, default=str)
+
+
+_live_take = threading.local()          # `rows`: a list, while this thread builds a chat to have its rows for itself (_live_rows_now)
+
+
+def _live_rows_now(sid, now, live_map):
+    """The rows of an open chat as a push would build it now."""
+    _live_take.rows = got = []
+    try:
+        build_session(sid, now, live_map)
+    finally:
+        _live_take.rows = None
+    return got[0] if got else None
+
+
+def _draw_anew(sid):
+    """Lets go of what is kept of a chat, its finished turns and its last build, and names it to the pusher. Under the chat's own claim: a build
+    under way has taken the kept rows already, and would store them again after this."""
+    for _ in range(3):
+        ev = _chat_inflight_claim(sid)
+        if ev is None:
+            break
+        ev.wait(CHAT_INFLIGHT_WAIT_S)
+    try:
+        with _chat_fold_lock:
+            _chat_fold.pop(sid, None)
+        _built_chat.pop(sid, None)
+    finally:
+        if ev is None:
+            _chat_inflight_done(sid)
+    _push_session_soon(sid)
+
+
+def _live_rows_check(now, live_map):
+    """The rows of an open chat as it was last sent, from its render floor to its end, against those the Rust side makes of the transcript
+    alone. Python keeps the rows of finished turns from one build to the next, behind some twenty gates: where one misses, an old row stays
+    on the screen, and nothing looked for that. Where the two differ the rows are made here once more, from nothing: they say who is wrong. Is
+    it what was kept, the chat is drawn anew. On the warm's thread, after the chats are sent."""
+    sh = _rust_shadow(); note, sh.live_note = sh.live_note, None
+    if note is None:
+        return
+    rs = sys.modules[type(sh).__module__]; t0 = time.monotonic(); sh.live_at = t0 + rs.LIVE_S; sid, rows, f = note; sh.live_seen[sid] = t0; turns = f["session"]["turns"]; n = len(turns)
+    start = _cursors_before(turns, f["floor"], (f["recoveries"], f["gaveups"], f["efforts"], f["orphans"], f["gestures"]), "") if f["floor"] else ((0,) * 5, None, "")
+    got = sh.chat_page(sid, f["path"], f["session"], (f["floor"], n, n), start, (f["orphans"], f["recoveries"], f["gaveups"], f["gestures"], f["efforts"]), f["narr"],
+                       {"cuts": [c for c in f["cuts"] if start[1] is None or int(c["t"]) > start[1]], "seams": f["seams"], "streamed": f["streamed"], "branch": None, "open": f["open"],
+                        "texts": False, "page": False}, unfit=sh.live_unfit)
+    if got is None:
+        sh.live_at = t0 + 5                                   # a chat that is written to: the next one may have the turn
+        if t0 - sh.healed.get(sid, (-1e9, 0))[0] < 60:
+            sh.live_seen.pop(sid, None)                       # but one just drawn anew is looked at again
+        return sh.live("unmade")                              # why is counted with the pages' (chat unpaged)
+    mine, theirs = [_row_bare(e) for e in rows], [_row_bare(e) for e in got[0]]
+    at = next((i for i, (a, b) in enumerate(itertools.zip_longest(mine, theirs)) if a != b), None)
+    sh.live_at = max(sh.live_at, time.monotonic() + 100 * (time.monotonic() - t0))
+    if at is None:
+        return sh.live("same", sid)
+    one = lambda rows_: rows_[at] if at < len(rows_) else None      # noqa: E731
+    _page_dep_scope.rec = {"agents": [], "outs": []}
+    try:
+        # Once more as a push builds it, kept rows and all: is the row another now, something moved since (a letter was read, a peer recolored)
+        again = _live_rows_now(sid, now, live_map)
+        if again is None or (None if one(again) is None else _row_bare(one(again))) != one(mine):
+            return sh.live("raced")
+        fresh = [_row_bare(e) for e in build_session(sid, now, live_map, page=(f["floor"], n))["events"] if e.get("kind") != "branch"]
+    finally:
+        _page_dep_scope.rec = _chat_dep_scope.deps = None
+    verdict = "unsure" if one(fresh) is None else "fold" if one(fresh) == one(theirs) else "diff" if one(fresh) == one(mine) else "raced"
+    a, b = (json.loads(one(x) or "{}") for x in (mine, theirs))
+    fields = [k for k in sorted({*a, *b}) if a.get(k, "-") != b.get(k, "-")] if a and b else ["a row more or less"]
+    sh.live(verdict, sid, "live rows: row %d of %d and %d, %s: %s" % (at, len(mine), len(theirs), a.get("kind") or b.get("kind"), ", ".join(fields[:4])))
+    if verdict == "fold" and sh.heal(sid):
+        sh.live_seen.pop(sid, None); sh.live_at = time.monotonic() + 2      # and looked at again at once
+        _draw_anew(sid)
+
+
 PAGE_SAMPLES, PAGE_SAMPLE_ATOMS = 300, 1500      # so many comparisons the same are enough; and no page of more records is made for one
 
 
@@ -69552,11 +69642,25 @@ def _warm_pass(feed):
     _PERF_STATS.stage("warmPages", time.monotonic() - t0)
 
 
+def _live_rows_pass():
+    if _warm_stands_down():
+        _rust_shadow().live_note = None
+        return
+    try:
+        with _connect_push_scope() as live_map:
+            _live_rows_check(int(time.time()), live_map)
+    except Exception:
+        _rust_shadow().live("unheld")
+        sys.stderr.write("live rows: %s\n" % traceback.format_exc().strip().splitlines()[-1])
+
+
 def _warm_loop():
     while not _LOOPS_STOP.is_set():
         _WARM_GO.wait()
         _WARM_GO.clear()
         feed, _WARM_ASK[0] = _WARM_ASK[0], None
+        if _rust_shadow().live_note is not None and not _LOOPS_STOP.is_set() and not _EXIT_STAND_DOWN.is_set():
+            _live_rows_pass()
         if feed is not None and not _LOOPS_STOP.is_set() and not _EXIT_STAND_DOWN.is_set():   # nothing starts beside an exit
             _warm_pass(feed)
 
@@ -74920,6 +75024,8 @@ def _push(targets, connect=False, live_map=None, only=None):
             _warm_hand_over(_fs, now, live_map)
         except Exception:
             sys.stderr.write("chat pages warm: %s\n" % traceback.format_exc().strip().splitlines()[-1])
+    if _WARM_ON[0] and _rust_shadow().live_note is not None:
+        _WARM_GO.set()                                        # the rows of a chat just sent are held against the Rust side's (_live_rows_check)
     with _clients_lock:
         _clients[:] = [c for c in _clients if c.get("alive", True)]
 

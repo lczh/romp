@@ -3806,7 +3806,18 @@ The snapshot's fields, all plain numbers (`ms` is milliseconds of wall time):
   `rows` counts the same for the chat: the rows a tab's build makes from the
   transcript, before what comes from the disk or a backend is added to them
   (`rowsMs`; `rows long` are the builds of more than 400 rows or 2 MB, not
-  compared). `units` counts the same for the judges: the pieces a session is
+  compared). `live` counts, with `serve`, the rows of an open chat as it was
+  sent, from its render floor to its end, against those made there of the
+  transcript alone: one chat in half a minute, those at work in turns, after
+  it was sent. Python keeps the rows of finished turns from one build to the
+  next; `live same` says they are still right. Where the two differ the kernel
+  makes them once more from nothing: `live fold` are kept rows that were wrong,
+  and the chat is drawn anew (twice at once, then ten minutes after the last
+  time at the soonest, then twenty, up to a day; older turns a page has
+  already jumped to keep what they show until they are asked for again), `live diff` is a fault of the Rust side and ends
+  it until the file is written again, `live raced` something that moved,
+  `live unsure` a note at the very end, and `live unmade` a list it was not
+  given (why is counted with `chat unpaged`). `units` counts the same for the judges: the pieces a session is
   cut into for them, with the text a model reads of each (`unitsMs`). While
   parts are served, these three are compared ten times less often. A session whose tree differs from the kernel's (`tree diff`,
   `lane tree apart`, `rows tree apart`) is made by the kernel until the two

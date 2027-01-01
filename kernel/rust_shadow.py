@@ -32,6 +32,7 @@ SERVE_S = 0.25
 DRAW_S = 0.5                # a whole page's: past it Python makes it
 CHAT_EVERY = 10             # of the pages of older chat turns made there, one in so many is made here too; and while none is, one a minute
 CHAT_S = 60.0
+LIVE_S, LIVE_ROWS, HEAL_S = 30.0, 3000, 600.0      # between two open chats' rows compared; of more rows none is; and between two times one is drawn anew
 BEGIN_S = 0.05              # so long a page of them waits for its question's turn: past it the process is at something long, a session read anew
 FETCH_S = 120.0             # between two times a session is read for the timeline alone, or tried again once refused
 FETCH_AGAIN_S = 4 * 3600.0  # held for longer than that since: it begins anew
@@ -47,6 +48,7 @@ FRAME_CHARS = 4 << 20       # a timeline whose prompts are longer is not written
 WHILE_SERVING = 10          # so many times rarer are lanes and rows compared while parts are served, by the same process
 # what the kernel adds to a chat row from the disk or from its backend: no part of what the other side makes
 ROW_EXTRAS = frozenset(("spacePaths", "pathLinks", "pathPreview", "pathPreviewWhy", "pathPins", "taskOutputs", "pending", "qid", "qids"))
+AGENT_STAMPS = frozenset(("agentId", "agentSteps", "stepsTotal", "agentGist", "agentRunning", "output", "isError"))      # of an agent's call, by _stamp_agents
 # of a timeline row: what the kernel's memory or another lane has, and what the lane's own part (`lane`) made already
 ROW_GIVEN = frozenset(("id", "name", "live", "color", "backend", "modelPending", "compactions", "branch", "hideFromFeed", "postalServiceOff", "notify", "notifyRaw"))
 UNSETTLED = ("unsettled",)          # in a key, for a file read before its identity was taken: it matches nothing, so the next build derives again
@@ -805,6 +807,9 @@ class Shadow:
         self.chat_rest = [-9.0, 0]                          # until when none is asked for, and the lates in a row
         self.chat_unfit = {}                                # session -> the same for it alone: its tree differs, or the port says no
         self.chat_raced = 0                                 # comparisons in a row that something moved under
+        self.live_note, self.live_at, self.live_over, self.healed = None, -1e9, False, {}      # an open chat's rows to compare (live_due); until when
+        #                                                     none is; a difference was found; session -> when it was last drawn anew, and how often
+        self.live_built, self.live_seen, self.live_unfit = {}, {}, {}     # session -> when it was last built, and last looked at; and chat_unfit's, for these
 
     def chat_page_due(self, sid, warm):
         """What the other side is to do for a page of older chat turns: with the setting `serve chat`, "draw" it. "check": Python makes it, and
@@ -818,7 +823,7 @@ class Shadow:
             return "check"
         return "draw" if self.chats and self.chat_right else ""
 
-    def unpaged(self, why, late=False, sid=None):
+    def unpaged(self, why, late=False, sid=None, unfit=None):
         """Counts why Python makes this page after all. After a late one none is asked for for five seconds, then ten, up to ten minutes; of a
         session (`sid`) whose page is refused, for two minutes, then four, up to an hour: each try costs what the page costs."""
         self.n["chat unpaged"] += 1
@@ -826,13 +831,15 @@ class Shadow:
         if late:
             self.chat_rest = [time.monotonic() + min(600.0, 5.0 * 2 ** min(self.chat_rest[1], 7)), self.chat_rest[1] + 1]
         if sid is not None:
-            tries = self.chat_unfit.get(sid, (0, 0))[1]
-            self.chat_unfit[sid] = (time.monotonic() + min(3600.0, FETCH_S * 2 ** min(tries, 5)), tries + 1)
+            unfit = self.chat_unfit if unfit is None else unfit
+            tries = unfit.get(sid, (0, 0))[1]
+            unfit[sid] = (time.monotonic() + min(3600.0, FETCH_S * 2 ** min(tries, 5)), tries + 1)
 
-    def chat_page(self, sid, path, ps, span, start, notes, narration, facts):
+    def chat_page(self, sid, path, ps, span, start, notes, narration, facts, unfit=None):
         """The rows of a page of older turns (build_session's `page`), made there, and about how long they are as text; or None. `facts`: what of
         them only the kernel knows. What it finds on the disk or in a backend for a row it adds itself, and each row's key after that. This
         thread waits; the others run meanwhile."""
+        rest = {"late": True} if unfit is None else {"sid": sid, "unfit": unfit}      # a check nobody waits for, when it is late, rests its own chat and no page
         try:
             msg = self.tree(sid, str(path or ""), ps)
             if isinstance(msg, str):
@@ -850,28 +857,65 @@ class Shadow:
                        rows={"lo": lo, "hi": hi, "ext": ext, "cursors": list(start[0]), "last_t": start[1], "last_model": start[2],
                              "notes": dict(zip(("orphans", "recoveries", "gaveups", "gestures", "efforts"), notes)), "afterInterrupt": False, "openSkill": False,
                              "narration": {u: sorted(narration[u]) for u in uuids if u in narration}, "texts": facts.pop("texts"),
-                             "finish": dict(facts, page=True, agents=[], book=True, mail=mail)})
+                             "finish": {"page": True, **facts, "agents": [], "book": True, "mail": mail}})
             self.q.put_nowait((n, sid, None, json.dumps(msg, default=_plain), box))
             if not box.begun.wait(BEGIN_S):
                 box.gone = True
                 return self.unpaged("busy")
             if not box.done.wait(DRAW_S):
-                return self.unpaged("late", late=True)
+                return self.unpaged("late", **rest)
             a = box.answer or {}
             if a.get("tree") == "diff":
                 self.apart(sid, a)
-                return self.unpaged("the tree differs", sid=sid)
+                return self.unpaged("the tree differs", sid=sid, unfit=unfit)
             if a.get("entry") != "given":
                 why = str(a.get("entry") or "no answer")
-                return self.unpaged(generic(str(a.get("why") or why)), late=not a, sid=sid if why == "refused" else None)
+                return self.unpaged(generic(str(a.get("why") or why)), **(rest if not a else {"sid": sid, "unfit": unfit} if why == "refused" else {}))
             self.chat_rest[1] = 0
-            self.chat_unfit.pop(sid, None)
+            (self.chat_unfit if unfit is None else unfit).pop(sid, None)
             self.made_ms["chat"] += (a.get("ms") or [0, 0])[1]
             return json.loads(a["part"]), len(a["part"])
         except queue.Full:
-            return self.unpaged("no room for the question", late=True)
+            return self.unpaged("no room for the question", **rest)
         except Exception as e:                              # noqa: BLE001 - counted: Python makes the page
             return self.unpaged("unsent: %s" % type(e).__name__)
+
+    def live_due(self, sid, rows):
+        """Whether the rows of an open chat, just built, are to be noted for the other side to make too: one chat in half a minute, and after a
+        long one a hundred times as long as that took; where parts are served and the process holds it. The chats at work, built in the last
+        minute, take turns: the one looked at longest ago is next, or the first in the push's order would be the only one."""
+        now = time.monotonic()
+        if self.mode != "serve" or rows > LIVE_ROWS:
+            return False
+        self.live_built[sid] = now
+        if self.live_note is not None or now < self.live_at or not self.enabled() or self.distrust or self.live_over or sid not in self.holds \
+                or now < max(self.chat_rest[0], self.live_unfit.get(sid, (-9.0, 0))[0]):
+            return False
+        mine = self.live_seen.get(sid, -1e9)
+        return not any(now - t < 60.0 and self.live_seen.get(i, -1e9) < mine and i in self.holds and now >= self.live_unfit.get(i, (-9.0, 0))[0]
+                       for i, t in list(self.live_built.items()))      # a copy: handlers build chats too
+
+    def live(self, verdict, sid="", where=""):
+        """What came of it. `fold`: the rows the kernel kept from an earlier build are not those it makes now, and the other side's are: its own
+        fault, and the chat is drawn anew (the caller's). `diff`: the other side's; none is asked for until the setting is written again."""
+        self.n["live " + verdict] += 1
+        if verdict == "same" and time.monotonic() - self.healed.get(sid, (time.monotonic(), 0))[0] > HEAL_S:
+            del self.healed[sid]                            # what was drawn anew has been right since
+        if verdict == "diff":
+            self.live_over = True
+        if verdict in ("diff", "fold", "unsure") and self.first("live " + verdict, sid, where):
+            self.log(sid, {"live": verdict}, where)           # once of a chat: what lasts is met again every time
+
+    def heal(self, sid):
+        """Whether a chat whose kept rows were wrong is drawn anew now: twice at once, for a build under way may put the old row back, then ten
+        minutes after the last time at the soonest, then twenty, up to a day. One that differs again each time differs for another reason."""
+        at, times = self.healed.get(sid, (-1e9, 0))
+        if time.monotonic() - at > 86400.0:
+            times = 0
+        if times > 1 and time.monotonic() - at < min(86400.0, HEAL_S * 2 ** min(times - 2, 8)):
+            return False
+        self.healed[sid] = (time.monotonic(), times + 1)
+        return True
 
     def chat_paged(self, verdict, sid="", where=""):
         """A page both made, or ("made") one that is shown as the other side made it. `diff`: Python makes them from here on, until the setting

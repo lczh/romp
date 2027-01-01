@@ -4707,3 +4707,13 @@ The first version was no faster, and on the Codex chats two to four times slower
 A third reader went over these answers alone: some 10,000 pages more, and storms of four threads with planted differences; no wrong page shown or kept. A page is stored before it is compared now, so that a click on it meanwhile is served, and a difference lets go of kept pages only where some were made there.
 
 One way the two part is left: a record that says "No response requested." and then something else, with a file's name in it, after a stop that a restart explains. Python's first look gives the second text no links, which is its own fault; no record here does that.
+
+## M2.24: the rows of an open chat (2027-01-01)
+
+**The question.** An open chat is built from what was kept of its finished turns and the rows of the last ones. The comparison of M2.12 looked at the latter alone. Are the kept ones still right?
+
+**How.** What a page of older turns is made with makes this list too: turns from the render floor to the end, with the live messages over them, the notes past the last of them, no fork's chip (`"page": false`). Not a line of Rust is new. The build notes its list and what it started from, by reference; once the chats are sent a thread of its own asks (`_live_rows_check`), and holds the two together without what the kernel adds from elsewhere. Where they differ the chat is built once more as a push would: a row that is another now has moved (a letter was read, a peer recolored). Is it still the old one, Python makes the rows from nothing, and says by that who is wrong. Is it what was kept, the kept rows are let go and the chat is drawn anew.
+
+**What it showed.** All of eleven real chats, from their floor and from their first turn: 22 lists, 148,000 rows, the same. 180 random chats that grew twice: the same but for a stop of the spend guard with no interruption after it, which a kept list and a fresh one read differently, and which no real one lacks. A check takes 60 to 130 ms for a list of a few hundred rows, most of it there, none of it while a chat waits.
+
+**What it cannot tell.** A chat that is written to while it is asked about gets no answer: `live unmade`, with `chat unpaged: raced` among the reasons. How often that is so on the live kernel decides whether the rest of the live page can be compared at all: the plan's measure is one answer in five.

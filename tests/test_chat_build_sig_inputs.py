@@ -206,6 +206,7 @@ CENSUS = {
 
 # Attribute calls whose base is a module-level object or one of the backend locals build_session binds.
 DOTTED = {
+    "_live_take.rows.append": ("out", "see _live_take"),
     "Sessions.backend_for": ("sig", "reg", "ownership: the SDK backend owns a sid whose reg exists"),
     "Sessions.working_note": ("sig", "note", "the working-note file (working/<sid>) by identity"),
     "Sessions.live_rev": ("sig", "live", "the live tail's revision, read before the merge for the frame's watermark (_chat_wm, 2026-09-22): the signature folds the same counter"),
@@ -272,6 +273,7 @@ GLOBALS = {
     "_chat_fold_lock": ("const", "a lock"),
     "_BUILD_READ_STRICT": ("const", "the push roads' thread-confined flag (2026-11-16): whether a failed read stops the build. With it or without, a build that returns read its transcript the same way, so the flag changes no payload"),
     "_chat_fold_warned": ("out", "a once-flag"),
+    "_live_take": ("out", "the rows, for the thread that builds a chat to have them for itself (_live_rows_now)"),
     "_chat_dep_scope": ("out", "the running build's dependency record, written for the pusher (see _chat_build_deps)"),
     "_chat_postal_stats": ("out", "counters"),
     "_ledger_memo": ("memo", "see _ledger_memo.get"),
