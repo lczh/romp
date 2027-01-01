@@ -58915,20 +58915,20 @@ def _key_spend():
             key.append((str(jd.STATE), st.st_mtime_ns, st.st_size, st.st_ino))
         except OSError:
             key.append(None)
-    was, got = _KEY_SPEND_MEMO
+    was, out = _KEY_SPEND_MEMO
     if was != key:
-        got = {}
+        out = {}
         ksp = _spend_windows(keyed_only=True)
         if any((ksp.get(k) or {}).get("turns") for k in ("day", "week", "month")):
-            got["spend"] = ksp
+            out["spend"] = ksp
             ss = _spend_series(keyed_only=True)   # the keyed split, like the windows it graphs
             if ss:
-                got["spendSeries"] = ss
+                out["spendSeries"] = ss
             sa = _spend_recorded_at()
             if sa:
-                got["spendAt"] = sa               # same own-freshness stamp as the key-only arm
-        _KEY_SPEND_MEMO[:] = [key, got]
-    return got
+                out["spendAt"] = sa               # same own-freshness stamp as the key-only arm
+        _KEY_SPEND_MEMO[:] = [key, out]
+    return out
 
 
 def _monthly_allowance(o, now=None):
