@@ -7378,7 +7378,7 @@ function makeSkeletonTab(id: string): HTMLElement {
   // a cold tab draws the badge (appendTabAfterWidgets) but registers no hover tip, so the Needs-you phrase would
   // otherwise live in the badge's aria-label alone in badge mode and nowhere in ring mode; carry it in the native
   // title too, when the status needs you, from the one helper the badge dot and the rich-tip row read.
-  tab.title = (status?.state === "needsLogin" ? CHIP_LABEL.needsLogin + ". " : "") + (status && status.needsYou ? needsYouPhrase(typeof status.needsYouCount === "number" ? status.needsYouCount : 0) + ". " : "") + "Not loaded yet, click to load";
+  tab.title = (status && status.needsYou ? needsYouPhrase(typeof status.needsYouCount === "number" ? status.needsYouCount : 0) + ". " : "") + (status?.state === "needsLogin" ? CHIP_LABEL.needsLogin + ". " : "") + "Not loaded yet, click to load";
   const closeBtn = el("span", "tab-close");
   closeBtn.textContent = "×";
   // a live session: its ✕ routes through the same End-session confirm as a loaded tab; a DEAD one (the kernel's
