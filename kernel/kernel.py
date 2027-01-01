@@ -97003,6 +97003,12 @@ class _LoopbackServer(ThreadingHTTPServer):
         self.server_name = host
         self.server_port = port
 
+    def handle_error(self, request, client_address):
+        """A client that dropped its connection is no fault of this side's and there is nobody left to answer: nothing is said. A phone
+        over Tailscale does it each time it sleeps, and each wrote a traceback of forty lines to the log (2027-01-01)."""
+        if not isinstance(sys.exc_info()[1], ConnectionError):
+            super().handle_error(request, client_address)
+
 
 def main():
     # Export the kernel's claude resolution for every judge call (in-process tiers AND `romp-judge

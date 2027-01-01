@@ -135,5 +135,25 @@ class ListenBacklog(unittest.TestCase):
         self.assertEqual(got, BURST, "every dial of the burst waits in the kernel's queue for the stall to end")
 
 
+class ADroppedConnection(unittest.TestCase):
+    """A phone over Tailscale drops its connection each time it sleeps: no word of it. A fault of the kernel's own is still said whole."""
+
+    def _say(self, error):
+        import contextlib
+        import io
+        out, server = io.StringIO(), km._LoopbackServer.__new__(km._LoopbackServer)
+        with contextlib.redirect_stderr(out):
+            try:
+                raise error
+            except type(error):
+                server.handle_error(None, ("127.0.0.1", 1))
+        return out.getvalue()
+
+    def test_is_not_said_and_a_fault_is(self):
+        for gone in (ConnectionResetError(54, "reset"), BrokenPipeError(32, "pipe"), ConnectionAbortedError(53, "aborted")):
+            self.assertEqual(self._say(gone), "", gone)
+        self.assertIn("Traceback", self._say(ValueError("a fault")))
+
+
 if __name__ == "__main__":
     unittest.main()
