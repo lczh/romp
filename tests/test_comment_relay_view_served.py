@@ -83,8 +83,9 @@ const openChat = async (theme) => {
   return { ctx, page, errs };
 };
 
-// the landed relay: the grey romp bubble of a user-row turn (never the queued copy) whose text is the record's lead
-const RELAY_SEL = ".turn.turn-user.romp > .romp-bubble";
+// the landed relay: the grey romp bubble of a user-row turn (never the queued copy, nor the echo the record replaces within
+// moments of the send, whose fold goes with it) whose text is the record's lead
+const RELAY_SEL = ".turn.turn-user.romp > .romp-bubble:not(.echo-bubble)";
 const findRelay = (sel) => Array.from(document.querySelectorAll(sel)).find((b) => (b.textContent || "").includes("I took a side discussion"));
 
 const readRelay = async (page, name) => {

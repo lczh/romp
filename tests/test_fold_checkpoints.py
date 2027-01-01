@@ -15,6 +15,8 @@ import io
 import json
 import os
 import tempfile
+import shutil
+import zlib
 import threading
 import time
 import sys
@@ -232,8 +234,275 @@ class GenericFold(Base):
         self.assertEqual(self.kinds[-1], "restore", "the fold state came from the checkpoint after a guard check on disk")
         self.assertEqual(em.checkpoint_stats()["restored"], 1)
         self.assertEqual(em.checkpoint_stats()["fallbacks"], {})
-        self.assertEqual(em.read_bytes_report()[self.p], os.stat(self.p).st_size + min(64, os.stat(self.p).st_size) + min(64, size0),
-                         "the whole file and its guard capture (the whole reader's) plus the restore's guard check")
+        size = os.stat(self.p).st_size
+        self.assertEqual(em.read_bytes_report()[self.p], size + min(64, size) + min(64, size0) + (size - size0),
+                         "the whole file and its guard capture (the whole reader's) plus the restore's guard check, and the appended "
+                         "part once more: the document's sum, gone on with over it, is the whole reader's")
+
+    # A resume of Claude Code moves the mtime of an up-to-date transcript and nothing else (2027-01-01): the checksum kept in the
+    # checkpoint says so, and nothing is folded again. Bytes decide, never the time.
+
+    def _touch(self):
+        st = os.stat(self.p); os.utime(self.p, (st.st_atime, st.st_mtime + 5))
+
+    def _edit(self, a=b'"n": 0', b=b'"n": 9'):
+        """One digit changed in place, far before the guard: the same length, the same inode, a new time."""
+        was = open(self.p, "rb").read()
+        with open(self.p, "rb+") as f:
+            f.write(was.replace(a, b, 1))
+        self._touch()
+
+    def _stood(self, others=()):
+        """A document over four records, written by a process that is gone, with a state for every fold named."""
+        _write(self.p, [{"n": i, "pad": "x" * 90} for i in range(4)])
+        self.cache.clear(); self.fresh_process(); self.fold()
+        for name in others:
+            self.fold(name, {})
+        self.assertTrue(em.checkpoint_write(self.p))
+        self.cache.clear(); self.fresh_process()
+
+    def _sum(self):
+        return em._entry_sum(em._JSONL_CACHE[self.p])
+
+    def _file_sum(self):
+        b = open(self.p, "rb").read()
+        return len(b), zlib.crc32(b)
+
+    def _no_whole_read(self):
+        return mock.patch.object(em, "_scan_whole", side_effect=AssertionError("read whole"))
+
+    def _next_boot(self, *names, truth=(0, 1, 2, 3)):
+        """The exit writes, and the next process restores every fold named and reads nothing whole."""
+        em.checkpoint_write_dirty_paths()
+        doc = self.doc(self.p); st = os.stat(self.p)
+        self.assertEqual((doc["size"], doc["mtime"], doc["crc"]), (st.st_size, st.st_mtime, list(self._file_sum())))
+        self.cache.clear(); self.fresh_process()
+        with self._no_whole_read(), mock.patch.object(em, "_held_crc", side_effect=AssertionError("summed")):
+            for name in names:
+                self.assertEqual((self.fold(name, {}), self.kinds[-1]), (list(truth), "restore"), name)
+
+    def test_a_restored_tail_has_the_checksum_of_the_whole_file_and_did_not_read_it(self):
+        self._stood()
+        _append(self.p, {"n": 4})
+        before = em._READ_BYTES.get(self.p, 0)
+        with self._no_whole_read():
+            self.assertEqual(self.fold(), [0, 1, 2, 3, 4])
+        self.assertEqual((em._JSONL_CACHE[self.p][5], self._sum()), (4, self._file_sum()))
+        self.assertLess(em._READ_BYTES[self.p] - before, 200, "the appended line and two guards")
+
+    def test_a_resume_that_moves_the_time_alone_refolds_nothing(self):
+        self._stood(); self.fold()
+        gen = em._JSONL_CACHE[self.p][6]
+        with self._no_whole_read():
+            self._touch()
+            self.assertEqual((self.fold(), self.kinds[-1], em._JSONL_CACHE[self.p][5:7]), ([0, 1, 2, 3], "hit", (4, gen)))
+            _append(self.p, {"n": 4}); self.fold()
+            self._touch()                                     # the appended part is in the sum
+            self.assertEqual((self.fold(), self.kinds[-1]), ([0, 1, 2, 3, 4], "hit"))
+
+    def test_an_edit_of_the_same_length_is_still_a_rewrite(self):
+        self._stood(); self.fold(); self._edit()
+        self.assertEqual((self.fold(), self.kinds[-1]), ([9, 1, 2, 3], "refold"))
+
+    def test_a_time_that_moved_while_no_process_ran(self):
+        self._stood(["other"]); self._touch()
+        with self._no_whole_read():
+            for name in ("t", "other"):
+                self.assertEqual((self.fold(name, {}), self.kinds[-1]), ([0, 1, 2, 3], "restore"))
+            self.assertEqual(self._sum(), self._file_sum())
+        self._next_boot("t", "other")
+        self.cache.clear(); self.fresh_process(); self._edit()
+        self.assertEqual((self.fold(), self.kinds[-1], dict(em._CKPT_STATS["fallbacks"])), ([9, 1, 2, 3], "refold", {"rewrite": 1}))
+
+    def test_an_edit_and_an_append_while_no_process_ran_are_seen_at_the_next_resume(self):
+        # the guard alone stands for the prefix of a file that grew, as ever; the checksum is the old bytes', so it tells
+        self._stood(); self._edit(); _append(self.p, {"n": 4})
+        self.fold(); self._touch()
+        self.assertEqual((self.fold(), self.kinds[-1]), ([9, 1, 2, 3, 4], "refold"))
+
+    def test_after_a_moved_time_the_next_boot_reads_nothing_whole(self):
+        # with the states of folds that did not run here, whoever meets the touch first, and before any fold ran (review)
+        whole = lambda: em._read_jsonl_incremental(self.p)
+        for name, steps in (("a fold meets it", (self.fold, self._touch, self.fold)), ("two resumes", (self.fold, self._touch, self.fold, self._touch, self.fold)),
+                            ("a whole reader meets it", (self.fold, self._touch, whole, self.fold)), ("held whole", (whole, self.fold, self._touch, self.fold)),
+                            ("before the first fold", (whole, self._touch, self.fold)), ("before it, a whole reader meets it", (whole, self._touch, whole, self.fold))):
+            with self.subTest(name):
+                self._stood(["other"])
+                for step in steps:
+                    step()
+                self.assertEqual(em.checkpoint_dirty(), [self.p])
+                self.assertEqual(self.fold(), [0, 1, 2, 3])
+                self._next_boot("t", "other")
+
+    def test_an_edited_file_carries_nothing_from_the_document_of_the_old_bytes(self):
+        for touches in (0, 1):                                # its guard stands, and its time may be one the entry has had
+            with self.subTest(touches_after_the_edit=touches):
+                self._stood(["other"]); self.fold(); self._touch(); self.fold(); self._edit()
+                self.assertEqual((self.fold(), self.kinds[-1]), ([9, 1, 2, 3], "refold"))
+                for _ in range(touches):
+                    self._touch(); self.assertEqual((self.fold(), self.kinds[-1]), ([9, 1, 2, 3], "hit"))
+                em.checkpoint_write(self.p)
+                self.assertEqual(sorted(self.doc(self.p)["folds"]), ["t"])
+
+    def test_an_edit_under_a_whole_read(self):
+        real = em._scan_whole
+        for name, first in (("the first read of a process", lambda: None), ("over a restored tail", self.fold), ("over a touched one", lambda: (self.fold(), self._touch()))):
+            with self.subTest(name):
+                self._stood(["other"]); first()
+                once = []
+                def scan(*a):
+                    if not once:
+                        once.append(1); self._edit()
+                    return real(*a)
+                with mock.patch.object(em, "_scan_whole", scan):
+                    em._read_jsonl_incremental(self.p)
+                for fold in ("t", "other", "t"):
+                    self.assertEqual(self.fold(fold, self.cache if fold == "t" else {}), [9, 1, 2, 3], fold)
+                em.checkpoint_write(self.p)
+                self.cache.clear(); self.fresh_process()
+                self.assertEqual((self.fold(), self.fold("other", {})), ([9, 1, 2, 3], [9, 1, 2, 3]))
+
+    def _cut(self):
+        """The assembly checkpoint's read: a tail from a cut of its own, earlier than the folds' (here the file's second record)."""
+        b = open(self.p, "rb").read(); off = b.index(b"\n") + 1
+        return em._read_jsonl_entry(self.p, tail_ok=True, tail_from=(off, 1, b[max(0, off - 64):off]))
+
+    def test_the_assemblys_cut_read_after_a_moved_time(self):
+        # first in a process, with the document's sum, and over a tail the folds stepped (review: both took an edited file)
+        for name, first in (("first in a process", lambda: None), ("over a tail", self.fold), ("over a resumed tail", lambda: (self.fold(), self._touch(), self.fold()))):
+            for change, want in ((self._touch, [0, 1, 2, 3]), (self._edit, [9, 1, 2, 3])):
+                with self.subTest(name, edited=change == self._edit):
+                    self._stood(["other"]); first()
+                    change() if change == self._touch else self._edit(b'"n": 1', b'"n": 9')
+                    want = [0, 1, 2, 3] if change == self._touch else [0, 9, 2, 3]
+                    with (self._no_whole_read() if change == self._touch else contextlib.nullcontext()):
+                        self._cut()
+                        self.assertEqual((self.fold(), self.fold("other", {})), (want, want))
+                    if change == self._touch:
+                        self._next_boot("t", "other")
+                        continue
+                    em.checkpoint_write_dirty_paths()         # an edited file's has no checksum yet; the next moved time brings one
+                    for _ in range(2):
+                        self.cache.clear(); self.fresh_process(); self._touch()
+                        self.assertEqual((self.fold(), self.fold("other", {})), (want, want))
+                        em.checkpoint_write_dirty_paths()
+                    self._next_boot("t", "other", truth=want)
+
+    def test_an_edit_and_an_append_met_by_a_reader_of_every_byte(self):
+        # its sum is of the new bytes: no state of the old ones joins it, whoever brings it (review), and only the appended part is
+        # read again to tell
+        whole = lambda: em._read_jsonl_incremental(self.p)
+        for name, first in (("a whole reader first", lambda: None), ("a whole reader over a tail", self.fold)):
+            for edited in (False, True):
+                with self.subTest(name, edited=edited):
+                    self._stood(["other"]); first()
+                    if edited:
+                        self._edit()
+                    _append(self.p, {"n": 4}); whole()
+                    before = em._READ_BYTES[self.p]
+                    want = [9 if edited else 0, 1, 2, 3, 4]
+                    self.assertEqual(self.fold(), want)
+                    if not edited:
+                        self.assertLess(em._READ_BYTES[self.p] - before, 200)
+                    em.checkpoint_write(self.p)               # "other" did not run here: carried, or left out
+                    self.assertEqual(sorted(self.doc(self.p)["folds"]), ["t"] if edited else ["other", "t"])
+                    self.cache.clear(); self.fresh_process()
+                    self.assertEqual((self.fold(), self.fold("other", {})), (want, want))
+
+    def test_states_taken_on_the_guard_alone_get_no_checksum(self):
+        # from a document written before 2027-01-01: over a file that was edited and grew they may be of other bytes, and the next
+        # moved time must still tell. After it every state is of the bytes the checksum is of.
+        whole = lambda: em._read_jsonl_incremental(self.p)
+        for name, first, folds in (("restored", whole, ("t", "other")), ("carried", whole, ("t",)), ("read whole after", lambda: (self.fold(), whole()), ("t", "other"))):
+            with self.subTest(name):
+                self._stood(["other"])
+                doc = self.doc(self.p); del doc["crc"]
+                if name == "carried":
+                    del doc["folds"]["t"]
+                em._ckpt_file(self.p).write_text(json.dumps(doc))
+                self._edit(); _append(self.p, {"n": 4}); first()
+                for fold in folds:
+                    self.fold(fold, self.cache if fold == "t" else {})
+                em.checkpoint_write(self.p)
+                self.assertEqual((sorted(self.doc(self.p)["folds"]), self.doc(self.p).get("crc")), (["other", "t"], None))
+                self.cache.clear(); self.fresh_process(); self._touch()
+                self.assertEqual((self.fold(), self.fold("other", {})), ([9, 1, 2, 3, 4], [9, 1, 2, 3, 4]))
+                self._next_boot("t", "other", truth=[9, 1, 2, 3, 4])
+
+    def test_no_state_is_carried_from_an_older_kernels_document_under_a_checksum(self):
+        # one written beside this process, without the field: its guard stands over an edited file that grew. The checksum stays, or
+        # one fold that no longer runs would keep every later document without it (review)
+        self._stood(["other"]); self.fold(); self._edit(); self.fold()
+        _append(self.p, {"n": 4}); self.assertEqual(self.fold(), [9, 1, 2, 3, 4])
+        self.assertEqual(self._sum(), self._file_sum())
+        doc = self.doc(self.p); del doc["crc"]; em._ckpt_file(self.p).write_text(json.dumps(doc))
+        em.checkpoint_write(self.p)
+        self.assertEqual((sorted(self.doc(self.p)["folds"]), self.doc(self.p).get("crc")), (["t"], list(self._file_sum())))
+        self.cache.clear(); self.fresh_process(); self._touch()
+        self.assertEqual((self.fold(), self.fold("other", {})), ([9, 1, 2, 3, 4], [9, 1, 2, 3, 4]))
+
+    def test_a_whole_read_over_states_on_the_guard_alone_has_no_checksum(self):
+        for name, first in (("held by a fold", lambda: (self.fold(), em._CKPT_PENDING.clear())), ("waiting to be restored", lambda: em._read_jsonl_entry(self.p, tail_ok=True))):
+            with self.subTest(name):
+                self._stood()
+                doc = self.doc(self.p); del doc["crc"]; em._ckpt_file(self.p).write_text(json.dumps(doc))
+                self._edit(); _append(self.p, {"n": 4}); first(); em._read_jsonl_incremental(self.p)
+                self.assertEqual((em._JSONL_CACHE[self.p][5], self._sum()), (0, None))
+                self.fold(); self._touch()
+                self.assertEqual(self.fold(), [9, 1, 2, 3, 4])
+
+    def test_an_older_kernels_document_costs_one_refold_whoever_reads_first(self):
+        # the assembly's cut read first, over a document without the field or none: the folds then read the file whole, and that
+        # read's checksum is theirs (review: it was withheld, in every life again)
+        for name, first in (("a fold", lambda: None), ("the assembly's cut", self._cut), ("a whole reader", lambda: em._read_jsonl_incremental(self.p))):
+            for gone in (False, True):
+                with self.subTest(name, document_gone=gone):
+                    self._stood(["other"])
+                    doc = self.doc(self.p); del doc["crc"]
+                    em._ckpt_file(self.p).unlink() if gone else em._ckpt_file(self.p).write_text(json.dumps(doc))
+                    self._touch(); first()
+                    self.assertEqual((self.fold(), self.fold("other", {})), ([0, 1, 2, 3], [0, 1, 2, 3]))
+                    self._next_boot("t", "other")
+                    self.cache.clear(); self.fresh_process(); self._touch(); first()
+                    self.fold(); self.assertEqual(self.kinds[-1], "restore")
+
+    def test_the_checksum_of_a_cut_before_the_end(self):
+        # a fold that lags puts the document's cut at its own count, and the assembly's cut lies where it likes: the checksum is
+        # the whole entry's, and the records between the two are read once
+        self._stood(["lags"])
+        self.fold(); self.fold("lags", {})
+        _append(self.p, {"n": 4}); self.fold()
+        em.checkpoint_write(self.p)
+        doc = self.doc(self.p)
+        self.assertLess(doc["offset"], doc["crc"][0])
+        _append(self.p, {"n": 5})
+        guard = open(self.p, "rb").read()[:doc["offset"]][-64:]
+        for name, kw, first in (("the document's", {}, False), ("the assembly's, first", {"tail_from": (doc["offset"], 4, guard)}, False),
+                                ("the assembly's, over a tail", {"tail_from": (0, 0, b"")}, True)):
+            with self.subTest(name):
+                self.cache.clear(); self.fresh_process()
+                if first:
+                    em._read_jsonl_entry(self.p, tail_ok=True)
+                with self._no_whole_read():
+                    ent = em._read_jsonl_entry(self.p, tail_ok=True, **kw)
+                self.assertEqual((em._entry_sum(ent), [r["n"] for r in ent[4]]), (self._file_sum(), list(range(ent[5], 6))))
+
+    def test_a_cut_past_the_checksums_end_has_none(self):
+        self._stood(); _append(self.p, {"n": 4})
+        b = open(self.p, "rb").read(); _append(self.p, {"n": 5})
+        self.assertIsNone(em._entry_sum(em._read_jsonl_entry(self.p, tail_ok=True, tail_from=(len(b), 5, b[-64:]))))
+
+    def test_a_document_without_a_checksum_proves_nothing_and_a_torn_one_is_refused(self):
+        for crc, kinds in ((None, ("restore", "refold")), ("7", ("refold", "hit")), ([1, 2], ("refold", "hit")), ([10 ** 9, 2], ("refold", "hit")), ([True, 2], ("refold", "hit"))):
+            with self.subTest(crc=crc):
+                self._stood()
+                doc = dict(self.doc(self.p), crc=crc)
+                if crc is None:
+                    del doc["crc"]                            # one written before 2027-01-01
+                em._ckpt_file(self.p).write_text(json.dumps(doc))
+                self.assertEqual((self.fold(), self.kinds[-1]), ([0, 1, 2, 3], kinds[0]))
+                self._touch()
+                self.assertEqual((self.fold(), self.kinds[-1]), ([0, 1, 2, 3], kinds[1]))
 
     def test_a_rewrite_under_the_guard_falls_back_loudly_and_equals_cold(self):
         _write(self.p, [{"n": i} for i in range(4)])
