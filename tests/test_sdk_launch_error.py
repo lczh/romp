@@ -797,9 +797,9 @@ class KernelSurfaces(unittest.TestCase):
     def test_the_chat_raises_a_card_for_a_launch_failure(self):
         self.assertIn("_lerr = _launch_error(sid)", self.kernel_src,
                       "the chat build must ask the backend why the session could not start")
-        self.assertIn('"This session\'s claude process could not start — %s" % _lerr["text"]',
+        self.assertIn('"This session\'s claude process could not start — %s" % le["text"]',
                       self.kernel_src)
-        self.assertIn('_lerr["text"] if _lerr.get("dep")', self.kernel_src,
+        self.assertIn('le["text"] if le.get("dep")', self.kernel_src,
                       "a missing dependency already reads as a sentence — don't wrap it in a second one")
 
     def test_a_usage_limit_launch_parks_the_queue_instead_of_erroring(self):

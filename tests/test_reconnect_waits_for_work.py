@@ -349,6 +349,7 @@ class APickWaitsForAQuietSession(_Harness):
         self._end_turn(c1)
         self._on_loop(s._subagent_start_hook({"agent_id": "a-review", "agent_type": "general-purpose"}, None, None))
         self.assertTrue(self.be.set_effort(SID, "high"))
+        self.assertEqual(self.be.picks_waiting(SID), {"effort": "1 subagent"}, "POST /new names it queued, not applied")
         self._settle()
         self.assertEqual(len(self._Client.instances), 1, "no relaunch while the subagent runs")
         snap = s.snapshot()
@@ -357,6 +358,7 @@ class APickWaitsForAQuietSession(_Harness):
         self._on_loop(s._subagent_stop_hook({"agent_id": "a-review"}, None, None))
         self._relaunched()
         self._wait(lambda: not s.snapshot()["effortPending"], "the effort applied at the connect")
+        self.assertEqual(self.be.picks_waiting(SID), {})
 
     def test_the_end_of_a_turn_re_checks_the_work_that_turn_launched(self):
         """The pick lands mid-turn and the turn starts a background task: its result is not the moment. Before the
@@ -382,6 +384,7 @@ class APickWaitsForAQuietSession(_Harness):
         s, c1 = self.s, self._first_turn()
         self._end_turn(c1)
         self.assertTrue(self.be.set_effort(SID, "high"))
+        self.assertEqual(self.be.picks_waiting(SID), {})
         self._relaunched()
         self.assertTrue(any("effort (web): the session is quiet — reconnecting now" in l for l in self.lines), self.lines)
 

@@ -309,7 +309,7 @@ test("render.ts: warnToast hands back its toast, and the refusals about a state 
   assert.match(RENDER, /^function ephemeralWarnToast\(msg: string\): void \{ warnToast\(msg\)\.dataset\.ephemeral = "1"; \}/m);
   assert.match(RENDER, /^function ephemeralNoteToast\(msg: string\): void \{ const t = warnToast\(msg\); t\.classList\.add\("note"\); t\.dataset\.ephemeral = "1"; \}/m,
     "the quiet twin (review 2026-09-14): the same toast dressed .note, marked the same way");
-  assert.equal((RENDER.match(/dataset\.ephemeral/g) || []).length, 2, "marked at the two ephemeral helpers and nowhere else");
+  assert.equal((RENDER.match(/dataset\.ephemeral/g) || []).length, 3, "marked at the two ephemeral helpers and the billing pop-up, and nowhere else");
   assert.equal((RENDER.match(/ephemeralWarnToast\("Can't send yet — the session isn't reachable\. They stay staged\."\);/g) || []).length, 2,
     "the staged sends' refusal at both of its sites (the strip's Send now and the empty send)");
   // the staging refusals (stageComposer) and the branch jump's: states the fresh page shows for itself or no longer has
@@ -361,4 +361,13 @@ test("render.ts keeps the notices on the core's hook alone, pagehide keeps the s
   assert.match(RENDER, /shipsInFlight: \[\] \}\);\n\s*\}\n\s*\}\n\} catch \{ \/\* ignore \*\/ \}\n(\/\/[^\n]*\n)*try \{ for \(const text of takeReloadNotices\(sessionStorage\)\) warnToast\(text\); \} catch \{ \/\* ignore \*\/ \}/);
   assert.equal((RENDER.match(/takeReloadNotices\(/g) || []).length, 1, "consumed once, at load");
   assert.equal((RENDER.match(/keepReloadNotices\(/g) || []).length, 1, "written from one place");
+});
+
+test("a billing switch pops up larger than a warning, one a session, and a failure stays (2026-12-31)", () => {
+  assert.match(RENDER, /else if \(m\.type === "billing" && typeof m\.text === "string" && m\.text\) billingToast\(/);
+  const f = RENDER.slice(RENDER.indexOf("function billingToast("), RENDER.indexOf("// Tail-windowing"));
+  assert.match(f, /dataset\.billing === sid\) old\.remove\(\)/, "the landing takes the place of the word that it was asked for");
+  assert.match(f, /t\.dataset\.ephemeral = "1"/, "the page after a reload reads the billing for itself");
+  assert.ok(f.indexOf('if (state === "failed") return;') < f.indexOf("setTimeout("), "a switch that did not happen is not faded away");
+  for (const s of ["wait", "done", "same", "failed"]) assert.match(RENDER, new RegExp(`BILLING_HEADS[^\\n]*\\b${s}: "`));
 });

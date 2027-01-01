@@ -396,10 +396,11 @@ INDEX_EFFORT_DEFAULT = "low"   # the index tier's cost lever on models that take
 # API key, the two `_judge_env` manages; on Bedrock/Vertex the CLI's default flips to NO and a bare
 # `sonnet` is Sonnet 4.5, neither modeled here.
 _EFFORT_FLOOR = {"fable": (5, 0), "mythos": (5, 0), "opus": (4, 6), "sonnet": (4, 6), "haiku": (4, 6)}
-#   family -> first (major, minor) the CLI treats as adaptive; below it is its denylist. The catalog knows
-#   no Haiku past 4.5, so haiku's floor marks where the denylist ends, not a version that exists.
-_ALIAS_HEAD = {"fable": (5, 1), "opus": (5, 0), "sonnet": (5, 0), "haiku": (4, 5)}   # the catalog's aliases block
-#   as read from the 2.1.257 / 2.1.258 binaries. 2.1.263 resolves alias targets at run time from a published
+#   family -> first (major, minor) the CLI treats as adaptive; below it is its denylist. Haiku's floor marks
+#   where the denylist ends (its next version is 5.5), not a version that exists.
+_ALIAS_HEAD = {"fable": (5, 1), "opus": (5, 0), "sonnet": (5, 6), "haiku": (5, 5)}   # the catalog's aliases block
+#   as read from the 2.1.257 / 2.1.258 binaries; sonnet and haiku as 2.1.354 serves them (its answers in the log,
+#   2026-12-31: Haiku 5.5 takes effort, so the first index call of a kernel's life carries it too). 2.1.263 resolves alias targets at run time from a published
 #   catalog, falling back to its compiled table, so this can go stale with no CLI upgrade: _note_served_model
 #   checks it against the id each call actually served, and _ALIAS_SERVED outranks it once a call has answered.
 _MODEL_FAMILIES = tuple(_EFFORT_FLOOR)
@@ -447,7 +448,7 @@ def _adaptive_thinking(model):
     """True when `model` runs adaptive thinking under CLI 2.1.257 / 2.1.258 — the models whose index-tier
     cost lever is `--effort` (_EFFORT_FLOOR: Fable and Mythos, every version; Opus >= 4.6; Sonnet >= 4.6;
     a bare alias is the version the CLI has been SEEN to serve for it this process — _ALIAS_SERVED, read off
-    the result envelopes — else the table's head, _ALIAS_HEAD: `haiku` is Haiku 4.5, so False).
+    the result envelopes — else the table's head, _ALIAS_HEAD: `haiku` is Haiku 5.5, so True).
     False is the CLI's denylist — Haiku 4.5 and older, Sonnet 4.5 and older, Opus 4.5 and older, every
     claude-3 — the models where MAX_THINKING_TOKENS=0 is honored and is the lever. An id this cannot
     place — no family it knows, or a family with no readable version — gets the CLI's own answer for an
@@ -473,7 +474,7 @@ def _adaptive_thinking(model):
 
 def _note_served_model(model, wrap):
     """After a successful claude-engine call: compare the id the CLI SERVED — the result envelope's
-    `modelUsage`, which the CLI keys by model id (a dated `claude-haiku-4-5-20251001`) — with what
+    `modelUsage`, which the CLI keys by model id (`claude-haiku-5-5`, or a dated one) — with what
     _ALIAS_HEAD assumes for a BARE family alias. The served version is recorded (_ALIAS_SERVED) so
     _adaptive_thinking follows the CLI from the next call, and a mismatch is announced once per (alias,
     served id): the table is a copy of the CLI's catalog, and the envelope is that catalog answering.
@@ -2508,9 +2509,9 @@ def _judge_run_impl(model, sys_prompt, user, effort=None, judge=None, tier="tria
     # adaptive thinking (Fable, Mythos, Opus 4.6+, Sonnet 4.6+, and any model the CLI does not place —
     # _adaptive_thinking) its cost lever IS effort — INDEX_EFFORT_DEFAULT unless the gear's Indexing
     # effort pick says otherwise — because the thinking-off env var is a no-op the CLI drops on Fable,
-    # Mythos and strangers (full-cost thinking, silently); a model without it (Haiku, Sonnet 4.5, Opus
+    # Mythos and strangers (full-cost thinking, silently); a model without it (Haiku 4.5, Sonnet 4.5, Opus
     # 4.5 and older) has thinking the env var _judge_env set does turn off, so that is its lever, and it
-    # keeps the no-flag default (Haiku and Sonnet 4.5 would have --effort deleted anyway; Opus 4.5 takes
+    # keeps the no-flag default (Haiku 4.5 and Sonnet 4.5 would have --effort deleted anyway; Opus 4.5 takes
     # it, and the gear pick is the knob for that).
     if effort is None:
         if tier == "index":
@@ -3398,6 +3399,13 @@ def parse_cache_paths():
     """The leaf paths of every cached parse, one per slot, newest last (the kernel's view iterates these)."""
     with _PARSE_CACHE_LOCK:
         return [_newest_of(trees)[2] for trees in _PARSE_CACHE.values() if trees]
+
+
+def parsed_trees():
+    """Every tree the store holds, override parses included: what a reader's own hold on a tree is judged by (the kernel's
+    _old_trees_let_go)."""
+    with _PARSE_CACHE_LOCK:
+        return [ent[1] for trees in _PARSE_CACHE.values() for ent in trees.values()]
 
 
 def parse_cache_drop(fsid):
@@ -4623,7 +4631,7 @@ def _captions_rows(fsid):
             except Exception:
                 continue
             if isinstance(o, dict):
-                rows.append(o)
+                rows.append(em.shared_keys(o))
     except OSError:
         return _CaptionRows()
     _CAPTIONS_STATS["parsed"] += 1

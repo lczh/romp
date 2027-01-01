@@ -1762,6 +1762,47 @@ class AFailedBuildIsNotARenderToTheBells(_Board):
         self.assertEqual(facts, {"fired on the failing build": [], "api card still remembered on disk": True,
                                  "fired when api recovers": []})
 
+    def test_a_machine_without_the_sdk_stops_no_session_that_never_tried(self):
+        # the backend says it of every session at once, with no stamp: each tab turned red, and each would have rung
+        missing = {"text": "the SDK is not installed: run romp-sdk-setup", "at": 0, "limit": False, "dep": True}
+        self.assertIsNone(km._launch_stop(missing))
+        self.assertEqual(km._launch_stop(dict(missing, at=NOW - 5))["at"], NOW - 5, "one that tried, and could not")
+
+    def test_a_session_that_could_not_start_is_on_the_board_and_rings_once(self):
+        # it read Ready and had no card while its login had expired (2026-12-24)
+        words, ghost = "This session's claude process could not start — Not logged in", "blocked:" + API
+        self._diff(self._build())                         # first boot: the board is seeded silently
+
+        def fails(at):
+            self.live[API] = dict(self._row(), launchStop={"text": words, "at": at})
+        fails(NOW - 50)
+        d, f = self._delta(self._build)
+        self.assertEqual((d["derived"], d["row_by"]), (1, {"stop": 1}), "the reason is in its session's key, and no other's")
+        card = self._cards(f)[self.G]
+        self.assertEqual((card["column"], card["blocked"]["launch"], card["blocked"]["what"]), ("needs_input", True, words))
+        self.assertNotIn(ghost, self._cards(f), "its open goal carries it")
+        self.assertEqual(len(self._diff(f)), 1, "it enters Needs you")
+        fails(NOW - 20)                                   # tried again, and failed again
+        self.assertEqual(self._diff(self._build()), [], "told once")
+        self.live[API] = self._row()
+        f = self._build()
+        self.assertEqual((self._cards(f)[self.G]["column"], self._cards(f)[self.G]["blocked"]), ("working", None), "it started")
+        self._complete(API)
+        self._diff(self._build())
+        fails(NOW - 10)                                   # with no open goal: a card of its own
+        f = self._build()
+        card = self._cards(f)[ghost]
+        self.assertEqual((card["column"], card["text"], card["t"], card["blocked"]["launch"]), ("needs_input", words, NOW - 10, True))
+        self.assertEqual(self._cards(f)[self.G]["column"], "completed")
+        self.assertTrue(card["provisional"], "a click opens the session, and there is nothing to clear or answer")
+        self.assertEqual(km._needs_you_count(f), 1, "but it counts")
+        with mock.patch.object(km, "_live_map", return_value=self.live):
+            self.assertEqual(km._notify_prompt(card), NOW - 10, "one stop is one sound, whichever card it holds (_card_buzz_claim)")
+        self.assertEqual(len(self._diff(f)), 1)
+        self.assertEqual(self._diff(self._build(NOW + 5)), [])
+        self.live[API] = self._row()
+        self.assertNotIn(ghost, self._cards(self._build()))
+
     def test_a_card_mute_survives_its_sessions_failed_build(self):
         self.assertEqual(self._diff(self._build()), [], "first boot: every card working, seeded silently")
         km._set_notify_card(self.G, False, API)           # the user mutes api's card

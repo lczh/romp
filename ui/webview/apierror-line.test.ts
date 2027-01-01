@@ -13,7 +13,7 @@ import * as assert from "node:assert/strict";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { apiCardLine, apiCardSays, apiCardOnYou, retryPausedText, API_CARD_STATUS_KEYS, REFUSAL_REMEDY, SPEND_CAP_REMEDY, SPEND_STILL_REMEDY,
-         MODEL_LIMIT_REMEDY, AUTH_REMEDY, SUPPRESSED_LINE, type ApiCardStatus, type RetryPause } from "./api-card-line";
+         MODEL_LIMIT_REMEDY, AUTH_REMEDY, LAUNCH_REMEDY, SUPPRESSED_LINE, type ApiCardStatus, type RetryPause } from "./api-card-line";
 import { apiErrorReason } from "./api-error-reason";
 
 const ROOT = path.resolve(process.cwd(), "..");
@@ -33,6 +33,7 @@ const ON_YOU: [string, ApiCardStatus, string][] = [
   ["a spent model allowance", { apiModelLimit: true }, MODEL_LIMIT_REMEDY],
   ["a dead credential", { apiAuthErr: true }, AUTH_REMEDY],
   ["a refusal", { apiRefusal: true }, REFUSAL_REMEDY],
+  ["a start that failed", { apiLaunch: true }, LAUNCH_REMEDY],
 ];
 
 test("each stop nothing retries names its OWN fix, in words the interface already has for it", () => {
@@ -45,7 +46,7 @@ test("each stop nothing retries names its OWN fix, in words the interface alread
   assert.equal(AUTH_REMEDY, "this session's sign-in or API key isn't working — fix the login (claude /login) or the key, or switch which one it bills");
   const KERNEL = fs.readFileSync(path.join(ROOT, "kernel", "kernel.py"), "utf8");
   assert.ok(KERNEL.includes(`else "${AUTH_REMEDY}" if aerr.get("authErr")`), "the feed card's sentence for a dead credential, word for word (the kernel's `what`)");
-  assert.equal(new Set(ON_YOU.map(([, , line]) => line)).size, 4, "four stops, four lines");
+  assert.equal(new Set(ON_YOU.map(([, , line]) => line)).size, 5, "five stops, five lines");
 });
 
 test("a card nothing retries keeps its remedy whatever the global pause does: engaged, lifted, or never on", () => {

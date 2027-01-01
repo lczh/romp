@@ -826,6 +826,8 @@ class SetAuth(_Keyed):
             # reaches the machine-default writer, as a scoped "login" does, and never the per-session pick path
             calls = []
             class Recorder:
+                billing_ask_words = lambda self, sid: ("wait", "")          # the pop-ups' words
+                billing_default_words = lambda self: ("done", "")
                 def set_auth_default(self, v): calls.append(("default", v)); return True
                 def set_auth(self, sid, v): calls.append(("session", v)); return True
             km.Sessions.backend_for = staticmethod(lambda sid: Recorder())
@@ -833,7 +835,7 @@ class SetAuth(_Keyed):
             km._drive({"type": "setAuth", "id": "11111111-2222-3333-4444-555555555555", "value": "login:0123456789ab", "scope": "machine"}, client)
             self.assertEqual(calls, [("default", "login:0123456789ab")],
                              "the stored login is written as the machine default, and never reaches the per-session setter")
-            self.assertEqual(len(sent), n_before, "no toast: the writer took it")
+            self.assertEqual(len(sent), n_before, "no warning: the writer took it, and the pop-up goes to every chat page")
             # a scoped value that is no billing choice at all is still said, never dropped, and reaches no writer
             calls.clear()
             km._drive({"type": "setAuth", "id": "11111111-2222-3333-4444-555555555555", "value": "credit-card", "scope": "machine"}, client)

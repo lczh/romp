@@ -394,6 +394,11 @@ impl World<'_> {
         Ok(Value::Null)
     }
 
+    /// kernel._stopped_on: the API error, or the start that failed, which the live row says.
+    pub fn stopped(&self) -> Result<bool, String> {
+        Ok(truthy(get(self.live, "launchStop")) || truthy(&self.api_error()?))
+    }
+
     /// kernel._cap_switch_offer, over the API error above.
     pub fn cap_switch_offer(&self) -> Answer {
         let err = self.api_error()?;

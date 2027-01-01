@@ -86,6 +86,8 @@ record! {
         auth_login_live: Option<String> = "authLoginLive",
         /// That login's display label.
         auth_label: Option<String> = "authLabel",
+        /// Why the session could not start, {text, at} (kernel._launch_stop).
+        launch_stop: serde_json::Value = "launchStop",
     }
 }
 

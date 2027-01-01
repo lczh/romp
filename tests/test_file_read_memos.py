@@ -228,6 +228,12 @@ class CaptionAnswers(_Memo):
                 for _ in range(2):
                     self.assertEqual(self._three(), self.direct(), (seed, step))
 
+    def test_the_rows_share_their_field_names(self):
+        self.append(*CaptionsMemo.ROWS)
+        names = [k for r in jd._captions_rows(SID) for k in r]
+        self.assertLess(len(set(names)), len(names))
+        self.assertEqual(len({id(k) for k in names}), len(set(names)), "one string a name, not one a row (2026-12-31)")
+
     def test_each_answer_is_worked_out_once_per_version_of_the_file(self):
         self.append(*CaptionsMemo.ROWS)
         ids, live = jd.captioned_ids(SID), jd._live_natoms(SID)

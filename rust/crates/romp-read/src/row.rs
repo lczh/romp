@@ -199,7 +199,7 @@ impl<'a> Row<'a, '_> {
     }
 
     /// kernel._session_awaiting past what runs and what a hook said: a command of a blocked card, and unless the session is stopped
-    /// on an API error, the judge's word and work handed on.
+    /// (an API error, a start that failed), the judge's word and work handed on.
     fn judged(&self) -> Res<Value> {
         let Some(both) = self.w.store else { return Ok(Value::Null) };
         let none = OMap::default();
@@ -209,7 +209,7 @@ impl<'a> Row<'a, '_> {
         {
             return Ok(obj(vec![("kind", s("task")), ("why", s(&why)), ("since", Value::Null), ("count", Value::Int(1)), ("items", Value::Array(vec![]))]));
         }
-        if truthy(&self.w.api_error()?) {
+        if self.w.stopped()? {
             return Ok(Value::Null);
         }
         let peers = |ids: &[Value]| Value::Array(ids.iter().map(|d| {
@@ -326,7 +326,7 @@ pub fn row(w: &World, ask: &Value, naps: &[(Num, Num)]) -> Res<Value> {
             "compacting"
         } else if w.interrupting()? == Value::Bool(true) {
             "interrupting"
-        } else if !open && !truthy(&wait) && truthy(&w.api_error()?) {
+        } else if !open && !truthy(&wait) && w.stopped()? {
             "blocked"
         } else if matches!(st, "permission" | "picker") {
             "needsInput"

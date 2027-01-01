@@ -42,5 +42,5 @@ test("the kernel lifts the launch error's noRetry onto the status; only the brac
   assert.match(CONTRACT, /`noRetry`/, "the contract names the optional key");
   const ends = BACKEND.match(/"limit": False, "noRetry": True\}/g) || [];
   assert.equal(ends.length, 3, "three writers cover the bracket's loud ends: the status handler (systemError and notLoaded), the pump's client-death arm, and the registry load's restart end (a compaction whose outcome the new kernel cannot learn, 2026-09-21); no turn-failure writer carries it");
-  assert.match(BACKEND, /"text": "codex %s rejected: %s" % \(e\.operation, e\),\n\s+"at": time\.time\(\), "limit": False\}/, "a failed turn's notice keeps its Retry");
+  assert.match(BACKEND, /"text": "codex %s rejected: %s" % \(e\.operation, e\),\n\s+"at": time\.time\(\), "limit": False, "stands": s\.stuck_since\}/, "a failed turn's notice keeps its Retry");
 });

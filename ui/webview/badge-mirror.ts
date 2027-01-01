@@ -25,7 +25,7 @@ export interface BadgeItem {
   nudgeFailed?: boolean;
   retrying?: { since?: number | null; count?: number; max?: number | null; status?: number | string | null; networkDown?: boolean | null; rateLimitType?: string | null } | null;
   warns?: { kind: string; t: number; msg: string }[] | null;
-  blocked?: { state: string; status?: number; text?: string; tooLong?: boolean; spendLimit?: boolean; modelLimit?: boolean; refusal?: boolean } | null;
+  blocked?: { state: string; status?: number; text?: string; tooLong?: boolean; spendLimit?: boolean; modelLimit?: boolean; refusal?: boolean; launch?: boolean } | null;
 }
 // sid + itemId ride along so a bell entry can JUMP back to the card it was minted from (the user
 // 2026-07-28): the shell posts them back as {romp:'revealCard'} and the feed scrolls + pulses the card.
@@ -137,7 +137,7 @@ export function badgeNotices(items: BadgeItem[], seen: Set<string>): { notices: 
       // same card (a refusal often replaces a transient error mid-storm and must still mint its own entry).
       const onYou = b.spendLimit || b.tooLong || b.modelLimit || b.refusal;
       const what = apiErrorReason(b) || "API error" + (b.status ? " " + b.status : "");
-      add("e|" + it.itemId + "|" + (b.status || "") + "|" + (b.spendLimit ? "sl" : b.tooLong ? "tl" : b.modelLimit ? "ml" : b.refusal ? "rf" : ""),
+      add("e|" + it.itemId + "|" + (b.status || "") + "|" + (b.spendLimit ? "sl" : b.tooLong ? "tl" : b.modelLimit ? "ml" : b.refusal ? "rf" : b.launch ? "la" : ""),
         "apierror", it.name + " — " + (b.status && !onYou ? "API error " + b.status + ": " : "") + what);
     }
   }

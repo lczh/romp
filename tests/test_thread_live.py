@@ -403,7 +403,7 @@ class FrameChip(unittest.TestCase):
                    "apiModelLimit": "You've reached your model limit. Run /usage-credits to continue or switch models with /model",
                    "apiAuthErr": "Not logged in",
                    "apiRefusal": "The model's safeguards flagged this message"}
-        flags = ("apiSpendLimit", "apiModelLimit", "apiAuthErr", "apiRefusal", "apiNoRetry", "retrySuppressed")
+        flags = ("apiSpendLimit", "apiModelLimit", "apiAuthErr", "apiRefusal", "apiNoRetry", "apiLaunch", "retrySuppressed")
         for flag, text in classes.items():
             line = err_line(self.now - 380, "ce1", "cu1")
             line["message"]["content"][0]["text"] = text

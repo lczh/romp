@@ -3209,8 +3209,18 @@ print("\x1f".join([r.get("parentIgnored") or "", "existing" if r.get("existing")
             fi
         fi
         if [[ -n "$model_arg$effort_arg$speed_arg$_noenv$_tagask" || ${#env_args[@]} -gt 0 ]]; then
-            _applied="$(python3 -c 'import json,sys; r=json.loads(sys.argv[1]); parts=["%s %s" % (k, r[k]) for k in ("model","effort","speed") if r.get(k)]; e=r.get("env"); e is None or parts.append("env " + (",".join("%s=%s" % kv for kv in sorted(e.items())) or "cleared")); t=r.get("tags"); t is None or not (t or sys.argv[2] != "0") or parts.append("tags " + (", ".join(t) or "none")); print(", ".join(parts))' "$_resp" "${#in_args[@]}" 2>/dev/null || true)"
-            [[ -n "$_applied" ]] && echo "romp new: applied $_applied"
+            # a pick the kernel names in `waits` (2026-12-31) was taken but not applied yet: the session is busy, and the
+            # line used to say "applied" for a change that landed minutes later. An older kernel sends no `waits`.
+            python3 -c 'import json,sys
+r = json.loads(sys.argv[1]); waits = r.get("waits") or {}
+said = [(k, "%s %s" % (k, r[k])) for k in ("model", "effort", "speed") if r.get(k)]
+e = r.get("env"); t = r.get("tags")
+if e is not None: said.append(("env", "env " + (",".join("%s=%s" % kv for kv in sorted(e.items())) or "cleared")))
+if t is not None and (t or sys.argv[2] != "0"): said.append(("tags", "tags " + (", ".join(t) or "none")))
+now = [words for k, words in said if k not in waits]
+if now: print("romp new: applied " + ", ".join(now))
+for k, words in said:
+    if k in waits: print("romp new: queued: %s, applies %s" % (words, waits[k]))' "$_resp" "${#in_args[@]}" 2>/dev/null || true
             # a `refused` echo is the kernel's ANSWER to --effort (a level the session's backend or its
             # Codex catalog does not offer, in the setter's own words): say it as a refusal with its
             # reason, never as an unacknowledged ask, so --effort stays out of the dropped check below

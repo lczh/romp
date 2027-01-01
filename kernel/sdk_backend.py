@@ -7412,6 +7412,7 @@ class SdkSession:
         # WHICH login a login pick bills (T346): a stored login's record id (logins.py), "" for the
         # machine's own. Read only beside auth == "login"; a junk value reads as the machine's login.
         self.auth_login = SdkBackend.reg_login(reg) if self.auth == "login" else ""
+        self._billing_word = None    # [side, stored login id] as this session's CLI last named what it bills (SdkBackend._billing_heard)
         self._auth_pending = ""      # target while the applying reconnect is in flight (auth is
         #   connect-time env, no runtime control) — mirrors _effort_pending's dots + notice
         self._fast_pending = ""      # "on" while the first fast-mode opt-in waits for its relaunch: the fast badge's dots
@@ -10094,7 +10095,14 @@ class SdkSession:
                 parts.append("the turn for %d finished background task%s" % (n, "" if n == 1 else "s"))
         if self._ask_parked():
             parts.append("its question to you" if cut else "your answer to its question")
-        lock = getattr(self, "_sub_lock", None)
+        parts += self.beside_the_turn()
+        if len(parts) > 1:
+            return ", ".join(parts[:-1]) + " and " + parts[-1]
+        return parts[0] if parts else ""
+
+    def beside_the_turn(self) -> list:
+        """The work a relaunch waits for beside a turn, in words: "1 subagent", "2 background tasks"."""
+        parts, lock = [], getattr(self, "_sub_lock", None)
         if lock is not None:
             with lock:
                 subs = set(getattr(self, "_subagents", None) or ())
@@ -10103,9 +10111,7 @@ class SdkSession:
                 parts.append("%d subagent%s" % (len(subs), "" if len(subs) == 1 else "s"))
             if tasks:
                 parts.append("%d background task%s" % (len(tasks), "" if len(tasks) == 1 else "s"))
-        if len(parts) > 1:
-            return ", ".join(parts[:-1]) + " and " + parts[-1]
-        return parts[0] if parts else ""
+        return parts
 
     def _busy_words(self, running: bool = False) -> str:
         """What holds a relaunch, in words. `running`: the words end in "running" (the waiting line's), said after the
@@ -11043,6 +11049,10 @@ class SdkSession:
         v = str(info.get("claude_code_version") or "")
         if v:
             self._cli_version_seen = v
+        # …and the account it signed in with: here, for no init comes before the session's next turn
+        acct = info.get("account")
+        if isinstance(acct, dict) and acct:
+            self.backend._billing_heard(self, acct.get("apiKeySource"))
         self._fast_support_connect = None if v else _mf.support_from_payload(info)
         told = self._learn_fast_support(info, cli=v or getattr(self, "_cli_version_seen", "") or "")
         # …and which model VERSIONS this CLI offers (resolvedModel per option): the pickers' catalog grows from it on a
@@ -19260,6 +19270,7 @@ class SdkBackend:
                           % (sess.name, "the API key" if meant_key else "the login", source,
                              "API key" if keyed else "login", remedy), problem=True)
         sess.auth_live = "key" if keyed else "login"   # the CLI's own report, for the Billing row
+        self._billing_heard(sess, source)
         if keyed == sess.api_key_auth:
             return
         sess.api_key_auth = keyed
@@ -19270,6 +19281,83 @@ class SdkBackend:
         self._log("auth (%s): apiKeySource=%r — %s" % (sess.name, source,
                   "this session bills an API key: its usage polls and rate-limit events are ignored"
                   if keyed else "subscription auth: this session's usage polls resume"))
+
+    def _account_words(self, side: str, login_id: str = "") -> str:
+        """An account as the billing pop-ups name it."""
+        return "the API key" if side == "key" else "the %s login" % self.login_display(login_id) if login_id else "the Claude login"
+
+    def _billing_want(self, reg: dict, s=None) -> list:
+        """[side, stored login id] a session is set to bill, Automatic resolved."""
+        side, lid = self.billing_pick(reg)
+        return [side or (s.effective_auth() if s else self.default_auth(reg)), lid]
+
+    def _ask_billing(self, sid: str, s=None) -> None:
+        """A switch no running CLI carries yet: none runs, or the one that does is still starting, and nothing says on what. The
+        next word heard answers it (_billing_heard), unless the session was heard on that very account already."""
+        reg = read_reg(self.state_dir, sid) or {}
+        ask = reg.get("billingHeard") != self._billing_want(reg, s)
+        if s and ask:
+            s._billing_word = None
+        if bool(reg.get("billingAsked")) != ask:
+            self._update_reg(sid, billingAsked=ask)
+
+    def _billing_heard(self, sess, source) -> None:
+        """The CLI named the account it uses: at a connect, in its answer to the handshake, and in each turn's init. When it is not
+        the one last heard for this session, the switch has landed, and every chat page pops up with it (the user 2026-12-31, who
+        could not tell whether a switch had worked). A switch that was asked for and landed on another account is said too, as a
+        failure. In the CLI's word, never the launch's intent; the first word ever heard is only noted, and while a switch still
+        waits the old CLI's word says nothing new."""
+        if getattr(sess, "_auth_pending", ""):
+            return
+        keyed = bool(source) and str(source).strip().lower() != "none"
+        now = ["key", ""] if keyed else ["login", getattr(sess, "_launched_login", "") or ""]
+        if getattr(sess, "_billing_word", None) == now:
+            return
+        reg = read_reg(self.state_dir, sess.sid) or {}
+        sess._billing_word = now
+        before, asked = reg.get("billingHeard"), reg.get("billingAsked")
+        if before == now and not asked:
+            return
+        self._update_reg(sess.sid, billingHeard=now, billingAsked=False)
+        if reg.get("threadOf") or before is None and not asked:
+            return
+        if self.billing_pick(reg)[0] and self._billing_want(reg) != now:
+            state, text = "failed", self._billing_missed(sess.name, self._billing_want(reg), now)
+        else:
+            state, text = "done", "%s now bills %s." % (sess.name, self._account_words(*now))
+        self._log("billing (%s): %s" % (sess.name, text), problem=state == "failed")
+        self._notify("chat", {"type": "billing", "sid": sess.sid, "state": state, "text": text})
+
+    def _billing_missed(self, name, want, now) -> str:
+        return "%s is set to bill %s, but Claude is using %s." % (name, self._account_words(*want), self._account_words(*now))
+
+    def billing_ask_words(self, sid: str) -> tuple:
+        """(state, words) for the pop-up that answers a billing pick at once: what happens now, before it has landed. That nothing
+        changes is said only where the CLI itself has named that account (billingHeard)."""
+        reg, s = read_reg(self.state_dir, sid) or {}, self.sessions.get(sid)
+        name, want, heard = reg.get("name") or sid[:8], self._billing_want(reg, s), reg.get("billingHeard")
+        to = self._account_words(*want)
+        if s and s._auth_pending:
+            waits = s.relaunch_waits()
+            return "wait", ("%s switches to %s after %s." % (name, to, waits)) if waits else "Switching %s to %s…" % (name, to)
+        if heard == want:
+            return "same", "%s already bills %s." % (name, to)
+        if not self._serving(sid, s):
+            return "wait", "%s bills %s from its next start." % (name, to)
+        if heard is None or not isinstance(getattr(s, "_cli_launch", None), dict):
+            return "wait", "%s is starting, and will bill %s." % (name, to)
+        return "failed", self._billing_missed(name, want, heard) + " Restart the session to try again."
+
+    def billing_default_words(self) -> tuple:
+        """The same for the machine's default billing, with how many running sessions move with it: those that wait for their
+        relaunch, and those still starting."""
+        side = self._explicit_default()
+        with self._lock:
+            live = [s for s in self.sessions.values() if s.auth not in ("login", "key")]
+        n = sum(1 for s in live if s._auth_pending or self._serving(s.sid, s) and not isinstance(s._cli_launch, dict))
+        to = self._account_words(*side) if side[0] else "automatic (%s)" % self._account_words(self.default_auth())
+        return "wait" if n else "done", "This machine's default billing is now %s.%s" % (
+            to, " %d running session%s, once nothing would be cut." % (n, " that follows it switches" if n == 1 else "s that follow it switch") if n else "")
 
     def _record_usage_snapshot(self, r, heard_at=None):
         """Fold a get_usage control-request snapshot into usage.json — EXACT utilization for every window,
@@ -22233,6 +22321,17 @@ class SdkBackend:
         reg = read_reg(self.state_dir, sid)
         return {"modelFallback": self.fallback_row_for_reg(reg)} if reg else {}
 
+    def picks_waiting(self, sid: str) -> dict:
+        """{pick (PICK_LAUNCH_KEYS): what the relaunch that carries it waits for (relaunch_waits)}, {} when none waits."""
+        s = self.sessions.get(sid)
+        words = s.relaunch_waits() if s else ""
+        wait = (read_reg(self.state_dir, sid) or {}).get("relaunchWait") if words else None
+        return {pick: words for pick in (wait or {}).get("picks") or {}}
+
+    def beside_the_turn(self, sid: str) -> list:
+        s = self.sessions.get(sid)
+        return s.beside_the_turn() if s else []
+
     def rename(self, sid: str, new_name: str) -> bool:
         reg = read_reg(self.state_dir, sid)
         if not reg:
@@ -23775,8 +23874,10 @@ class SdkBackend:
                 s.auth_live = ""                   # nothing serves it: the next launch's init reports afresh
                 s.auth_switched_at = float(fields["authSwitchedAt"])
             self._retarget_billing(s)
-        elif reg.get("authPending") and not serving:
-            self._update_reg(sid, authPending=False)   # nothing serves it: its next launch carries the billing it reads
+        else:
+            if reg.get("authPending") and not serving:
+                self._update_reg(sid, authPending=False)   # nothing serves it: its next launch carries the billing it reads
+            self._ask_billing(sid)
         self._log("auth (%s): %s" % (reg.get("name") or sid[:8],
                                      "follows the machine default again" if follow else
                                      "bills %s from now on" % (self.login_display(login_id) or side)))
@@ -23806,19 +23907,22 @@ class SdkBackend:
         if not self._serving(s.sid, s):
             s._auth_pending = ""
             self._drop_pick_wait(s, "billing", authPending=False)
+            self._ask_billing(s.sid, s)
             return
         have = getattr(s, "_cli_launch", None)
         if not isinstance(have, dict):
+            self._ask_billing(s.sid, s)
             return
         if (have.get("auth") or "", have.get("authLogin") or "") == want:
             if s._auth_pending or (read_reg(self.state_dir, s.sid) or {}).get("authPending"):
                 s._auth_pending = ""
-                self._drop_pick_wait(s, "billing", authPending=False)
+                self._drop_pick_wait(s, "billing", authPending=False, billingAsked=False)
                 self._wake_push()
             s._schedule_on_loop(s._drop_carried_ask)
             return
         s._auth_pending = want[0] or s.effective_auth()
-        self._update_reg(s.sid, authPending=True)
+        self._update_reg(s.sid, authPending=True, billingAsked=True)   # asked: the landing answers, right or wrong (_billing_heard)
+        s._billing_word = None
         self._note_pick_waits(s, "billing", why)
         s.request_reconnect(why=why)   # once the session is quiet (request_reconnect): authPending waits with it
         self._wake_push()
@@ -23940,6 +24044,7 @@ class SdkBackend:
                     s._auth_pending = ""
                     s.auth_live = ""                      # nothing serves it: the next launch's init reports afresh
                     s.auth_switched_at = landed
+                self._ask_billing(sid, s)
             except Exception as e:
                 self._log("auth (%s): the machine default's switch could not land: %s"
                           % (reg.get("name") or sid[:8], e), problem=True)
@@ -24428,7 +24533,7 @@ class SdkBackend:
         so live_sessions can guard it PER SESSION (one bad row must not hide the other sessions)."""
         s = self.sessions.get(sid)
         if s and s.thread.is_alive():
-            return s.snapshot(retry_on=retry_on)
+            return dict(s.snapshot(retry_on=retry_on), launchError=self.launch_error(sid))
         ls = last_state(self.state_dir, sid)
         st = ls.get("state") or "waiting"
         # A NOT-running (dormant, resumable) SDK session can't actually be mid-turn: after a kernel
@@ -24445,6 +24550,7 @@ class SdkBackend:
         _dl = self.default_login(reg)   # once per row: the stored login the reg names, or the explicit default's (2026-09-14)
         return {"state": st,
                     "since": str(ls.get("t") or ""),
+                    "launchError": self.launch_error(sid),   # beside the snapshot's too: why its CLI could not start
                     # not running (e.g. post-restart): prefer the last LIVE model we persisted
                     # (liveModel), else the chosen alias — so the badge isn't blank while dormant.
                     "model": model_label(reg.get("liveModel") or "", reg.get("model") or ""),

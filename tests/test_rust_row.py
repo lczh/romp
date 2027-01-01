@@ -101,6 +101,7 @@ class Rows(ts.MessagesNotYetOnDisk):
                 self.say(sid, 4, type="assistant", isApiErrorMessage=True, message={"role": "assistant", "model": "<synthetic>", "stop_reason": "stop_sequence", "content": [{"type": "text", "text": "API Error: 529 overloaded"}]})
             t = NOW - r.choice((10, 100, 4000))
             tm = self.live[sid] = dict(self.live[sid], model=r.choice(("claude-opus-5-6", "Fable 5.2", "sonnet", "haiku-4", "odd", "")), effort=r.choice(("high", " Ultracode", "max", "", "odd")),
+                                       launchStop=r.choice((None,) * 5 + ({"text": "codex turn failed: boom", "at": NOW - 50},)),
                                        context=r.choice((None, 0, 12, 69.9, 70, 88, 140)), modelFallback=r.choice((None, "opus")), subagents=r.choice((None, [], [{"agentId": "a" + "1" * 16, "type": "Explore", "since": t}])),
                                        state=r.choice(("idle", "idle", "working", "picker", "permission", "retrying", "compacting")), since=r.choice((t, t, None, float(t))))
             quiet = scene is not None or r.random() < 0.2                       # nothing runs and no hook spoke: what the cards say decides
@@ -253,6 +254,9 @@ class Rows(ts.MessagesNotYetOnDisk):
                      message={"role": "assistant", "model": "m", "stop_reason": "end_turn", "content": [{"type": "text", "text": "Prompt is too long"}]})
             states.append(look(state="idle")[0])
         self.assertEqual(states, ["awaitingBg", "blocked"])
+        self.tpath[sid].write_text(body); asks(60, "and the plot?")
+        self.say(sid, 50, type="assistant", message={"role": "assistant", "model": "m", "stop_reason": "end_turn", "content": [{"type": "text", "text": "Done."}]})
+        self.assertEqual(look(state="idle", launchStop={"text": "codex turn failed: boom", "at": NOW - 9})[::2], ("blocked", "needs_input"), "a start that failed is a stop too")
         g = {"blocked": True, "blockWhy": "which one?", "mt": NOW - 100}
         columns = []
         for start in (90, 110):                            # the letter that opened the turn: after the question, and before it
@@ -270,7 +274,7 @@ class Rows(ts.MessagesNotYetOnDisk):
         self.say(sid, 50, type="attachment", attachment={"type": "queued_command", "prompt": "keep the second"}); calls(45)
         self.assertEqual(look(state="working")[2], "working")
         n = self.sh.n
-        self.assertEqual((n["row same"], n["row diff"], n["entry diff"], n["tree diff"]), (7, 0, 0, 0), self.sh.report())
+        self.assertEqual((n["row same"], n["row diff"], n["entry diff"], n["tree diff"]), (8, 0, 0, 0), self.sh.report())
         self.assertGreaterEqual(n["entry same"], 6, self.sh.report())
 
     def test_a_click_or_a_compaction_that_comes_meanwhile_is_no_difference(self):

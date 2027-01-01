@@ -1779,14 +1779,17 @@ def _boundary(t, uuid, parent):
 
 
 class _RowIndex:
-    """A stand-in LazyIndex whose rows ARE the atoms: build hands the row back, so a slot's first read is a build and
+    """A stand-in LazyIndex over the atoms themselves: build hands atom k back, so a slot's first read is a build and
     every later one a resident read, the shape a restored lane's closed turns have (em._pre_turns_of)."""
 
-    def build(self, row):
-        return row
+    def __init__(self, atoms):
+        self.atoms = atoms
 
-    def uuid_of(self, row):
-        return row.get("uuid")
+    def build(self, k):
+        return self.atoms[k]
+
+    def uuid_of(self, k):
+        return self.atoms[k].get("uuid")
 
 
 class _CountingAtoms(km.em.LazyAtoms):
@@ -2462,7 +2465,7 @@ class PrefixMemo(LaneMemoBase):
         out = []
         for turn in session["turns"][:-1]:
             rows = list(turn["atoms"])
-            turn["atoms"] = _CountingAtoms(_RowIndex(), rows)
+            turn["atoms"] = _CountingAtoms(_RowIndex(rows), range(len(rows)))
             turn["pre"], turn["uuids"] = True, [a.get("uuid") for a in rows]
             out.append(turn["atoms"])
         _CountingAtoms.reads = 0

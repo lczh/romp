@@ -26,7 +26,7 @@ Auxiliary inputs the file adapter may read (same category as the transcript):
                                transcript lost to an API-errored try; judge parse only)
   timeline/messages.jsonl   -> peer rompUuid for a postal atom (join on the msg id)
 """
-import array, bisect, collections, copy, functools, gzip, json, os, re, sys, time, hashlib, threading, traceback, weakref, zlib
+import array, bisect, collections, copy, functools, gzip, itertools, json, marshal, os, re, sys, time, hashlib, threading, traceback, weakref, zlib
 from datetime import datetime
 from pathlib import Path
 
@@ -2764,6 +2764,12 @@ def checkpoint_stats():
     return out
 
 
+def shared_keys(row):
+    """A decoded row of a table read line by line, its field names the one string of each name: json.loads makes them anew at
+    every call, and in a table of small rows they were most of it (28,450 judge-usage rows, 28 MB, 2026-12-31)."""
+    return {sys.intern(k): v for k, v in row.items()} if type(row) is dict else row
+
+
 def _scan_jsonl_bytes(data, base_offset, offsets=None):
     """(records, consumed) for a bytes blob of jsonl starting at base_offset: parsed objects of every
     COMPLETE line, and the byte offset just past the last complete line (a trailing partial is left).
@@ -2878,7 +2884,7 @@ def _scan_jsonl_stream(fh, base_offset, offsets=None, limit=None, crc=None):
             if not piece_s:
                 continue
             try:
-                records.append(json.loads(piece_s.decode("utf-8", "replace")))
+                records.append(shared_keys(json.loads(piece_s.decode("utf-8", "replace"))))
             except Exception:
                 continue
             if offsets is not None:
@@ -7804,8 +7810,8 @@ class _Unmaterialized:
 
 _UNMAT = _Unmaterialized()
 _USER_FACTS_CAP = 8192                # light facts cached PER INDEX for the interrupt-marks tally: user rows only, the cache cleared whole
-#                                       past this (about 447 bytes a row measured; the parse cache holds up to 256 indexes, so the theoretical
-#                                       worst is about 937 MB); the gauge asmIndex.userFacts sums the live indexes' caches at report time
+#                                       past this (about 490 bytes a row measured; the parse cache holds up to 256 indexes, so the theoretical
+#                                       worst is about 1 GB); the gauge asmIndex.userFacts sums the live indexes' caches at report time
 _LIVE_INDEXES = weakref.WeakSet()     # every LazyIndex alive (the parse cache's and any caller's): what the userFacts gauge sums; a dropped
 #                                       index leaves the set with its cache, so the gauge falls with it (round three medium)
 _IR_TRUE, _IR_FALSE = {"ir": True}, {"ir": False}   # the light facts' lazy header, shared and never mutated (is_interrupt_record reads ir)
@@ -7878,10 +7884,56 @@ def passing(atoms):
     return iter(atoms) if peek is None else map(peek, range(len(atoms)))
 
 
+_row_decode = json.JSONDecoder().raw_decode   # json.loads without its guess at the encoding and its two looks for spaces round the row
+
+
+class _Packed:
+    """Rows of a restored document as one run of bytes and an array of where each begins, read by number as the list it stands
+    for (2026-12-31). An object for each row cost more than the rows said: 430 bytes a record row and 42 an atom row beside 160
+    bytes of text, for 424,000 rows of a live kernel."""
+    __slots__ = ("buf", "at")
+
+    def __init__(self, rows):
+        rows = list(rows)
+        self.buf = b"".join(rows)
+        self.at = array.array("I", itertools.accumulate(map(len, rows), initial=0))
+
+    def __len__(self):
+        return len(self.at) - 1
+
+    def __getitem__(self, k):
+        at = self.at
+        return self.buf[at[k]:at[k + 1]]
+
+    def __setitem__(self, k, b):
+        """A run with row k replaced: the restore's summary patch, a few rows before any reader holds the index."""
+        i, j = self.at[k], self.at[k + 1]
+        self.at = self.at[:k + 1] + array.array("I", (x + len(b) - (j - i) for x in self.at[k + 1:]))
+        self.buf = self.buf[:i] + b + self.buf[j:]
+
+    def same_run(self, other):
+        """Take the other's run when it holds the same rows, so two trees of one document hold them once."""
+        if self.buf == other.buf and self.at == other.at:
+            self.buf, self.at = other.buf, other.at
+
+
+class _PackedRecords(_Packed):
+    """The record rows, a list of ten each: marshal, for this process only, reads one back in half the time of json. In its version
+    2, which writes equal rows alike: later ones also say how a string was held, and two trees of one document did not share."""
+    __slots__ = ()
+
+    def __init__(self, rows):
+        super().__init__(marshal.dumps(r, 2) for r in rows)
+
+    def __getitem__(self, k):
+        at = self.at
+        return marshal.loads(self.buf[at[k]:at[k + 1]])
+
+
 class LazyIndex:
     """One restored session's pre-cut rows (T323 stage 4c): the document's atom rows kept as BYTES, decoded one at a time
     when a consumer reaches for an atom, through a process-wide LRU (_MAT_CAP). The record rows (identity, time, file,
-    parent) stay decoded: they are small and every materialization reads one. The LRU holds the index's atom lists weakly
+    parent) are packed beside them (_Packed); every materialization decodes one. The LRU holds the index's atom lists weakly
     and the index knows the lists it minted (_minted), so a dropped assembly entry can give the memo back at once
     (release) and a tree nobody holds takes nothing to the LRU but entries that expire (measured 2026-09-15, see _MAT_LRU)."""
 
@@ -7893,12 +7945,8 @@ class LazyIndex:
         self._minted = []                                 # weakref.ref to every LazyAtoms minted over this index (LazyAtoms.__init__ adds
         #                                                   under _MAT_LOCK; release() walks and prunes them): plain refs, no WeakSet, since
         #                                                   a LazyAtoms is unhashable and a ref callback may fire under the lock
-        self.rowb = [r.encode("utf-8") for r in doc["atoms"]]   # v6: the document's rows are JSON strings already (T401 (4))
-        self.row_bytes = sum(map(len, self.rowb))         # the rows' encoded bytes, summed here and kept by the one writer of rowb,
-        #                                                   the restore's summary patch before any reader holds the index
-        #                                                   (_asm_patch_pre_cut_summaries), so the heap block's estimate reads a
-        #                                                   number, never the rows (restored_index_estimate)
-        self.records = doc["records"]
+        self.rowb = _Packed(r.encode("utf-8") for r in doc["atoms"])   # v6: the document's rows are JSON strings already (T401 (4))
+        self.records = _PackedRecords(doc["records"])
         self.fsids = list(doc.get("fsids") or [])
         files = doc.get("files")
         self.source_files = None if files is None else _source_files(files)   # the held view's own document, not the last
@@ -7909,7 +7957,10 @@ class LazyIndex:
         #                                                   the heap block's live atoms, where the LRU's length also counts the dead slots of
         #                                                   collected lists until they expire
         with _MAT_LOCK:                                   # the add under the lock the userFacts gauge sums under: an add beside the sum raised
+            twins = [ix for ix in _LIVE_INDEXES if ix.leaf == self.leaf]
             _LIVE_INDEXES.add(self)                       #  "set changed size during iteration" and /perf answered 500 (1597 low 1)
+        for ix in twins:                                  # a second restore of the same document, while a reader holds the first tree
+            self.rowb.same_run(ix.rowb); self.records.same_run(ix.records)
 
     def _row(self, k):
         """The one row decode every accessor uses (build, text_flags, uuid_of, user_facts, tool_ids; uuids through uuid_of): a
@@ -7920,8 +7971,9 @@ class LazyIndex:
         with _MAT_LOCK:
             _ASM_INDEX_STATS["rowDecodes"] += 1
         try:
-            row = json.loads(self.rowb[k])
-            if not isinstance(row, dict):
+            text = self.rowb[k].decode("utf-8")
+            row, end = _row_decode(text)
+            if end != len(text) or not isinstance(row, dict):
                 raise ValueError("row is not a JSON object")
             return row
         except (IndexError, ValueError) as e:
@@ -8018,11 +8070,11 @@ class LazyIndex:
         row = self._row(k)                             # a broken row refuses the document and raises here: the tally never answers
         ri = row.get("r"); sc = row.get("s") or {}     #  from one row fewer than the whole parse (1610 round three, medium 2)
         tname = {"u": "user", "a": "assistant", "s": "system"}
-        typ = sc.get("type") or (tname.get(self.records[ri][2], "user") if ri is not None else None)
+        rr = self.records[ri] if ri is not None else None
+        typ = sc.get("type") or (tname.get(rr[2], "user") if rr else None)
         if typ != "user":
             self._not_user[k] = 1
             return None
-        rr = self.records[ri] if ri is not None else None
         lz = row.get("lz")
         facts = {"type": "user", "uuid": rr[0] if rr else None, "t": rr[5] if rr else 0,
                  "lazy": _IR_TRUE if (lz or {}).get("ir") else _IR_FALSE, "_light": k,
@@ -8075,7 +8127,7 @@ class LazyAtoms(list):
     def __init__(self, index, rows):
         list.__init__(self, [_UNMAT] * len(rows))
         self._index = index
-        self._rows = list(rows)
+        self._rows = array.array("I", rows)
         with _MAT_LOCK:                                   # release() walks and prunes the list under this lock, in place:
             minted = getattr(index, "_minted", None)      #  the read and the append sit under it too, so a list minted while
             if minted is not None:                        #  a release runs is never appended to a list the release replaced
@@ -8137,7 +8189,7 @@ class LazyAtoms(list):
         miss, and used to decode every row of the turn and of the segment each time (measured on a synthetic restored turn
         of 2,002 atoms in one segment: 4,004 row decodes and 9 to 14 ms a hit over three runs; kept, no decode and 0.03 ms).
         A broken row raises here, as every row decode does (_row), and nothing is kept. Two threads computing it at once
-        store equal tuples. The tuple holds the record rows' own uuid strings, a pointer a row."""
+        store equal tuples. A restored turn's list has it from the start, the turn's own strings (_pre_turns_of)."""
         got = self.__dict__.get("_uuids")
         if got is None:
             got = self._uuids = tuple(self._index.uuid_of(r) for r in self._rows)
@@ -8338,15 +8390,19 @@ class PreTurn(dict):
 
 
 def _pre_turns_of(doc, index):
-    """The pre-cut turns of a version-4 document as PreTurns over the index (no atom built)."""
-    out = []
+    """The pre-cut turns of a version-4 document as PreTurns over the index (no atom built). A uuid stands in the document three
+    times and was three strings of 85 bytes: the turns take the record rows' own, which the adapter's seed holds anyway. A tool's
+    name stands there once a call."""
+    out, own = [], {r[0]: r[0] for r in doc["records"]}
     for td in doc["turns"]:
         at = td.get("triggerAt")
-        pt = PreTurn(id=td["id"], trigger=({"uuid": td["uuids"][at]} if at is not None else None), t=td["t"], end=td["end"],
-                     ended=bool(td["ended"]), atoms=LazyAtoms(index, td["atoms"]),
-                     pre=True, uuids=list(td["uuids"]), lastT=td.get("lastT"), maxT=td.get("maxT"), lastModel=td.get("lastModel"),
-                     tools=[tuple(x) for x in td.get("tools") or []], segs=[list(s) for s in td["segs"]],
-                     pcs={u: n for u, n in td.get("pcs") or []}, hT=td.get("hT"))
+        uuids, atoms = [own.get(u, u) for u in td["uuids"]], LazyAtoms(index, td["atoms"])
+        atoms._uuids = tuple(uuids)                       # known here, so no row is decoded for them (_uuid_tuple)
+        pt = PreTurn(id=td["id"], trigger=({"uuid": uuids[at]} if at is not None else None), t=td["t"], end=td["end"],
+                     ended=bool(td["ended"]), atoms=atoms,
+                     pre=True, uuids=uuids, lastT=td.get("lastT"), maxT=td.get("maxT"), lastModel=td.get("lastModel"),
+                     tools=[(i, own.setdefault(n, n)) for i, n in td.get("tools") or []], segs=[list(s) for s in td["segs"]],
+                     pcs={own.get(u, u): n for u, n in td.get("pcs") or []}, hT=td.get("hT"))
         out.append(pt)
     return out
 
@@ -8401,9 +8457,7 @@ def _asm_patch_pre_cut_summaries(desired, rows_of, index, prefix):
                 continue
             sc["summary"] = want
             row["s"] = sc
-            b = json.dumps(row, separators=(",", ":")).encode("utf-8")
-            index.row_bytes += len(b) - len(index.rowb[k])
-            index.rowb[k] = b
+            index.rowb[k] = json.dumps(row, separators=(",", ":")).encode("utf-8")
             patched += 1
         elif 0 <= k < len(prefix) and prefix[k].get("uuid") == u and prefix[k].get("summary") != want:
             prefix[k]["summary"] = want
@@ -8714,12 +8768,7 @@ MAT_SLOT_BYTES = 220                  # what one LRU entry weighs once its list 
 #                                       old end): its key and value tuples, the id's int and its share of the ordered dict's tables
 #                                       (218.6 by tracemalloc over 20,000 entries of 50-atom lists collected without a release, 234.1
 #                                       with 500-atom lists, whose slot numbers past 256 are ints of their own; Python 3.12, 2026-10-01)
-INDEX_ROW_OVERHEAD_BYTES = 42         # beyond its encoded bytes, what one atom row costs a LazyIndex: the bytes object's header and its
-#                                       list slot (41.7 by tracemalloc over 20,000 rows of a synthetic document, Python 3.12, 2026-10-01)
-INDEX_RECORD_ROW_BYTES = 430          # one decoded record row of a document, a list of ten (two uuids, a seq, a stamp, small codes) and
-#                                       its slot in the records list (429.4 by tracemalloc over 20,000 rows, the same probe); structural,
-#                                       so a synthetic document measures it as a real one would
-USER_FACT_BYTES = 447                 # one cached light fact (about 447 bytes a row measured, _USER_FACTS_CAP)
+USER_FACT_BYTES = 490                 # one cached light fact with its uuid (492 a row by tracemalloc over 114,491 of real transcripts, 2026-12-31)
 
 
 def built_atoms_estimate() -> dict:
@@ -8744,26 +8793,22 @@ def built_atoms_estimate() -> dict:
 
 def restored_index_estimate() -> dict:
     """The live lazy indexes for /perf's heap block (a restored session's pre-cut rows, T323 stage 4c): `indexes`, `rows` and
-    `rowBytes` (the atom rows' encoded bytes, which each index summed once when it was built), `records` (the document's record
-    rows, counted once per list: indexes restored from one memoized document share its list) and `userFacts` (the light facts
-    cached), and `bytes`: rowBytes plus rows x INDEX_ROW_OVERHEAD_BYTES plus records x INDEX_RECORD_ROW_BYTES plus userFacts x
-    USER_FACT_BYTES, an estimate. The record rows are the decoded document's own, so while the assembly document memo holds
-    that document (asmCheckpoint.asmDocMemo) the two gauges both count them. O(live indexes): lengths and the stored sum,
-    never a walk over rows."""
+    `rowBytes` (the atom rows as they lie packed, their offsets with them), `records` and `recordBytes` (the document's record
+    rows likewise), each run counted once however many indexes share it (_Packed.same_run), `userFacts` (the light facts
+    cached), and `bytes`: the two runs plus userFacts x USER_FACT_BYTES. The uuids, which the turns and the adapter's seed
+    hold, are not in it. O(live indexes): lengths, never a walk over rows."""
     with _MAT_LOCK:                                   # the WeakSet is read under the lock its adds take (the userFacts gauge's rule)
         live = list(_LIVE_INDEXES)
-    out = {"indexes": len(live), "rows": 0, "rowBytes": 0, "records": 0, "userFacts": 0}
-    seen = set()                                      # the record lists already counted, by identity (every list is alive here: the
+    out = {"indexes": len(live), "rows": 0, "rowBytes": 0, "records": 0, "recordBytes": 0, "userFacts": 0}
+    seen = set()                                      # the runs already counted, by identity (every run is alive here: the
     for ix in live:                                   #  indexes in `live` hold them, so no id is reused during the loop)
-        out["rows"] += len(ix.rowb)                   # each index encodes its own rows, so those count per index
-        out["rowBytes"] += int(getattr(ix, "row_bytes", 0) or 0)
-        recs = ix.records
-        if recs is not None and id(recs) not in seen:
-            seen.add(id(recs))
-            out["records"] += len(recs)
+        for n, b, run in (("rows", "rowBytes", ix.rowb), ("records", "recordBytes", ix.records)):
+            if id(run.buf) not in seen:
+                seen.add(id(run.buf))
+                out[n] += len(run)
+                out[b] += len(run.buf) + len(run.at) * run.at.itemsize
         out["userFacts"] += len(ix._user_facts)
-    out["bytes"] = (out["rowBytes"] + out["rows"] * INDEX_ROW_OVERHEAD_BYTES + out["records"] * INDEX_RECORD_ROW_BYTES
-                    + out["userFacts"] * USER_FACT_BYTES)
+    out["bytes"] = out["rowBytes"] + out["recordBytes"] + out["userFacts"] * USER_FACT_BYTES
     return out
 
 
@@ -11201,12 +11246,13 @@ def _seed_from_doc(doc):
             "skill_use_ids": set(doc["gates"]["skill_use_ids"]), "src_tool_links": set(doc["gates"]["src_tool_links"]),
             "dangling": set(doc["gates"]["dangling"]), "seq_ts": doc.get("seqTs"), "last_ts": doc.get("lastTs"), "cuts": {},
             "file_ends": {fsid: (f.get("first"), f.get("last")) for fsid, f in doc["files"].items()}}
-    landed = set()
+    landed, kinds = set(), {}                             # kinds: one tuple a kind of record, not one a record
     seed["att_parent"] = {}                               # an attachment row's raw parent: the summary-owner walk crosses the
     for row in doc["records"]:                            #  cut through them (FileAdapter._summary_owner, 2026-11-12)
         u, v, tc, sub = row[0], row[1], row[2], row[3]
         seed["verdicts"][u] = verdict_of.get(v, "broken")
-        seed["types"][u] = (type_of.get(tc), sub)
+        kind = (type_of.get(tc), sub)
+        seed["types"][u] = kinds.setdefault(kind, kind)
         if tc == "t":
             seed["att_parent"][u] = row[9]
         if row[8]:

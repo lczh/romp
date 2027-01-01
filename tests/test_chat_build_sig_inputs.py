@@ -117,6 +117,7 @@ CENSUS = {
     "_idle_faded": ("sig", "clock", "the faded boolean, from the row's since and now"),
     "_interrupt_settle": ("pure", "over the events and an atom"),
     "_launch_error": ("sig", "backend"),
+    "_launch_error_words": ("pure", "over _launch_error's record and the session's backend"),
     "_limit_hold": ("sig", "limit", "folded as its value while the tab can render a queued bubble (a queue, parked ops, or a non-forwarding backend's in-flight echo); None otherwise, when the build never reads it"),
     "_merge_live_atoms": ("sig", "live", "the backend's tail by revision; the transcript-side sets are pure over the parse"),
     "_chat_wm": ("sig", "live", "the frame's watermark (2026-09-22): the parse key the tree was served under (the transcript facet's own key) and the live revision read before the merge, both already folded by the signature"),
