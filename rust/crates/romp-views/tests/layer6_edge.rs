@@ -190,14 +190,15 @@ fn the_case_tables_are_pythons_on_every_code_point() {
 #[test]
 fn the_line_trace_misses_only_lines_no_admitted_input_reaches() {
     // _closure_done's absent node and _block_check_floor's memo hit (every caller passes a node of the tree, each
-    // visited once), and the parse reads inside the two placeholders' try (the replay serves the same tree as ps)
+    // visited once), the card of a session that could not start (its row's launch error, which no case has), and the parse
+    // reads inside the two placeholders' try (the replay serves the same tree as ps)
     let f = fixture();
     let lc = &f["lineCoverage"];
     let missed = lc["missed"].as_object().expect("missed");
     let count = |k: &str| missed.get(k).and_then(J::as_array).map_or(0, Vec::len);
-    assert_eq!(count("kernel._feed_session_entry"), 3);
+    assert_eq!(count("kernel._feed_session_entry"), 4);
     assert_eq!(count("kernel._blocked_placeholder"), 2);
     assert_eq!(count("kernel._awaiting_card"), 2);
     assert_eq!(count("kernel._card_warn_rows"), 0);
-    assert_eq!(lc["lines"].as_u64().unwrap() - lc["ran"].as_u64().unwrap(), 7);
+    assert_eq!(lc["lines"].as_u64().unwrap() - lc["ran"].as_u64().unwrap(), 8);
 }

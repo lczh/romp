@@ -215,7 +215,7 @@ fn each_plant_is_caught_on_the_cases_built_for_it() {
 #[test]
 fn the_line_trace_missed_only_lines_an_admitted_world_cannot_run_in_a_fresh_replay() {
     // build_feed's memo and key arms (a held entry, a hit, a raise served from the memo, the live map read when the
-    // caller passes none, the subagent reads), the fold's kept-record path, the maildir stat that raises (an id past
+    // caller passes none, the subagent reads, the whole frame handed to this side to compare), the fold's kept-record path, the maildir stat that raises (an id past
     // the filesystem's name limit raises OSError 63, file name too long; the loader refuses ids over kernel._safe_id's
     // 128 characters), and _notice_rows' absent, memoized, unreadable, blank and undecodable lines (a decoded snapshot
     // holds none)
@@ -224,12 +224,12 @@ fn the_line_trace_missed_only_lines_an_admitted_world_cannot_run_in_a_fresh_repl
     let counts: Vec<(String, usize)> =
         missed.iter().map(|(k, v)| (k.clone(), v.as_array().expect("lines").len())).collect();
     assert_eq!(counts, [
-        ("kernel.build_feed".to_string(), 10),
+        ("kernel.build_feed".to_string(), 14),
         ("kernel._feed_fold_session".to_string(), 20),
         ("kernel._parked_handoffs".to_string(), 2),
         ("kernel._notice_rows".to_string(), 11),
     ]);
-    assert_eq!((f["lineCoverage"]["ran"].as_u64(), f["lineCoverage"]["lines"].as_u64()), (Some(371), Some(414)));
+    assert_eq!((f["lineCoverage"]["ran"].as_u64(), f["lineCoverage"]["lines"].as_u64()), (Some(392), Some(439)));
 }
 
 #[test]
