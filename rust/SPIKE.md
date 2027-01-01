@@ -4704,4 +4704,6 @@ The first version was no faster, and on the Codex chats two to four times slower
 - One letter in the log with a reason that is no text refused every page of every chat. It refuses those that show it.
 - A link still pending on a page was forgotten where the comparison's second build found the file there.
 
+A third reader went over these answers alone: some 10,000 pages more, and storms of four threads with planted differences; no wrong page shown or kept. A page is stored before it is compared now, so that a click on it meanwhile is served, and a difference lets go of kept pages only where some were made there.
+
 One way the two part is left: a record that says "No response requested." and then something else, with a file's name in it, after a stop that a restart explains. Python's first look gives the second text no links, which is its own fault; no record here does that.

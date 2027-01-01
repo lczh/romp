@@ -888,7 +888,8 @@ class Shadow:
             self.chats, self.chat_over = False, True
             self.why = "a difference was found in a page of older chat turns: Python makes them until the setting is written again"
             self.log(sid, {"chat": "diff"}, where)
-            self.km._pages_let_go()
+            if self.n["chat page made"]:                    # since the kernel began, under whatever word: else every kept page is Python's own
+                self.km._pages_let_go()
 
     def timeline_begin(self):
         """Whether it is time to have the timeline's whole frame made by the other side too: build_timeline then notes what it reads."""

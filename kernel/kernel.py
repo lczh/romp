@@ -69052,19 +69052,16 @@ def _chat_history_page(sid, lo, hi, now, sess=None, live_map=None, sig=None, sta
         page = build_session(sid, now, live_map, page=(lo, hi), drawn="draw" if due == "draw" else "")
         notes = _page_dep_scope.rec
         evs, theirs = (page or {}).get("events") or [], (page or {}).get("bytes")      # `theirs`: the Rust side made it, and said how long it is
-        # Before the comparison makes the page once more: what is pending of a link is read off a cache that build may settle
         rec = _page_live_record(sid, evs, notes, _nrev) if sig is not None else None
         # before the lock: a page of a megabyte would hold every other reader. The size that came along is near enough: the prompts twice, and
         # without what was added here
         nbytes = theirs or len(json.dumps(evs)) if sig is not None else 0
-        if due == "check":
-            _page_both_ways(sid, now, live_map, (lo, hi), page)
     finally:
         _chat_dep_scope.deps = None
         _page_dep_scope.rec = None
     with _page_lock:
         _PAGE_STATS["renderMs"] += (time.monotonic() - t0) * 1000
-        if theirs and not _rust_shadow().chats:
+        if theirs and not (_rust_shadow().chats and _rust_shadow().chat_right):
             sig = None                                        # a difference was found meanwhile: shown this once, and not kept
         if sig is not None:
             old = _PAGE_CACHE.pop(key, None)              # a concurrent same-key miss: the old entry's bytes leave with it
@@ -69097,6 +69094,11 @@ def _chat_history_page(sid, lo, hi, now, sess=None, live_map=None, sig=None, sta
                 for _k in [k for k in _PAGE_DEPS if k not in _PAGE_CACHE]:
                     del _PAGE_DEPS[_k]
             _PAGE_STATS["pages"] = len(_PAGE_CACHE)
+    if due == "check":                                        # once it is kept: a click on it meanwhile is served
+        try:
+            _page_both_ways(sid, now, live_map, (lo, hi), page)
+        finally:
+            _chat_dep_scope.deps = None
     return evs
 
 

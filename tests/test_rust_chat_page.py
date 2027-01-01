@@ -250,6 +250,7 @@ class Pages(cf.Finished):
         self.assertEqual(n(), {}, "a reader's page is Python's, and not held up")
         self.sh.distrust = True; page(); self.assertEqual(n(), {}, "nor is one compared where the feed has found a difference"); self.sh.distrust = False
         self.assertEqual(json.dumps(page()), json.dumps(want)); self.assertEqual(n(), {"page same": 1}, self.sh.report())
+        self.assertIsNone(km._chat_dep_scope.deps, "a build later on this thread notes nothing into the page's")
         page(); self.assertEqual(n(), {"page same": 1})
         self.sh.chatted[1] -= 61
         page(); self.assertEqual(n(), {"page same": 2})
@@ -277,10 +278,10 @@ class Pages(cf.Finished):
         page, n = self.asked("serve chat", CHAT_EVERY=0)
         real, want = self.sh.chat_page, page()
         self.assertEqual(n(), {"page same": 1})
-        page(warm=False, lo=1); page(warm=False, lo=1); self.assertEqual(n()["page made"], 2); self.sh.n["chat page made"] = 0
+        page(warm=False, lo=1); page(warm=False, lo=1); self.assertEqual(n()["page made"], 2)
         kept = dict(km._PAGE_CACHE); self.assertTrue(kept)
         put = lambda: km._PAGE_CACHE.update({("another", *k[1:]): v for k, v in kept.items()})      # noqa: E731
-        n_ = n; n = lambda: {k: v for k, v in n_().items() if v}      # noqa: E731
+        n_ = n; n = lambda: {k: v for k, v in n_().items() if k != "page made"}      # noqa: E731
 
         def other(*a, **k):
             rows, size = real(*a, **k); rows[1]["secret words"] = 1; return rows, size
@@ -392,6 +393,65 @@ class Pages(cf.Finished):
         self.assertEqual((waits[-1].gone, waits[-1].done.is_set(), waits[-1].answer), (True, False, None), "the question nobody waits for is not put"); self.assertEqual(self.sh.chat_page_due(fm.SIDS[0], False), "draw", "and no rest for it")
         self.sh.holds = frozenset()
         self.assertEqual(self.sh.chat_page_due(fm.SIDS[0], True), "", "nor of a session it would have to read first")
+
+    def test_what_a_verdict_settles(self):
+        page, n = self.asked("serve chat"); sh, sid = self.sh, fm.SIDS[0]; due = lambda warm=False: sh.chat_page_due(sid, warm)      # noqa: E731
+        sh.chat_paged("raced"); self.assertEqual((sh.chat_right, due(), due(True)), (False, "", "check"), "what moved is no proof")
+        sh.chat_paged("unheld"); self.assertEqual((sh.chat_right, due()), (False, ""))
+        sh.chat_paged("same"); self.assertEqual((sh.chat_right, sh.chat_raced, due(), due(True)), (True, 0, "draw", "draw"))
+        for _ in range(rsh.CHAT_EVERY):
+            sh.chat_paged("made")
+        self.assertEqual((due(), due(True)), ("draw", "check")); sh.chat_paged("raced"); self.assertEqual(due(True), "draw", "the count begins again")
+        for _ in range(rsh.RACED_MOST - 2):
+            sh.chat_paged("raced")
+        sh.chat_paged("same"); sh.chat_paged("raced"); self.assertEqual((sh.chat_raced, sh.chats), (1, True), "in a row, they were not")
+
+    def test_a_comparison_that_breaks_or_takes_long_costs_no_one_the_page(self):
+        page, n = self.asked("serve"); want, build = page(warm=False), km.build_session; seen = []
+
+        def breaks(*a, **k):
+            if k.get("drawn") == "only":
+                seen.append(len(km._PAGE_CACHE)); raise RuntimeError("x")
+            return build(*a, **k)
+        with mock.patch.object(km, "build_session", breaks):
+            self.assertEqual(json.dumps(page()), json.dumps(want))
+        self.assertEqual((n(), seen, len(km._PAGE_CACHE), len(km._PAGE_DEPS)), ({"page unheld": 1}, [1], 1, 1), "it is kept before it is compared")
+        self.assertIsNone(km._chat_dep_scope.deps); self.assertIsNone(km._page_dep_scope.rec)
+
+    def test_a_difference_where_none_was_made_there_lets_go_of_nothing(self):
+        page, n = self.asked("serve"); page(warm=False); kept = dict(km._PAGE_CACHE); self.sh.chat_paged("diff"); self.assertEqual(km._PAGE_CACHE, kept)
+        km._WARM_RENDERED[("a", 0, 1)] = km._PAGE_WARMED["b"] = km._PAGE_DEPS["c"] = 1; self.sh.n["chat page made"] += 1
+        self.sh.chat_paged("diff"); self.assertEqual((km._PAGE_CACHE, km._PAGE_DEPS, km._PAGE_WARMED, km._WARM_RENDERED, km._PAGE_STATS["pages"], km._PAGE_STATS["bytes"]), ({}, {}, {}, {}, 0, 0))
+
+    def test_no_page_is_kept_that_was_under_way_as_a_difference_was_found_and_the_word_written_again(self):
+        page, n = self.asked("serve chat"); page(); real = self.sh.chat_page
+
+        def found(*a, **k):
+            got = real(*a, **k); self.sh.chat_paged("diff"); self.word("serve chat"); self.sh.look(); return got
+        with mock.patch.object(self.sh, "chat_page", found):
+            page(warm=False)
+        self.assertEqual((self.sh.chats, self.sh.chat_right, km._PAGE_CACHE), (True, False, {}))
+
+    def test_no_answer_is_a_late_one_and_a_raced_one_is_not(self):
+        page, n = self.asked("serve chat"); page(); sh, sid = self.sh, fm.SIDS[0]
+        for answer, rests, alone in ((None, True, False), ({"entry": "raced"}, False, False), ({"entry": "refused", "why": "no such thing"}, False, True)):
+            def put(item, answer=answer):
+                item[4].answer = answer; item[4].begun.set(); item[4].done.set()
+            with mock.patch.object(sh.q, "put_nowait", put):
+                page(warm=False)
+            self.assertEqual((sh.chat_rest[0] > 0, sid in sh.chat_unfit), (rests, alone), answer); sh.chat_afresh(); sh.chat_right = True
+
+    def test_while_a_question_is_under_way_it_is_known_since_when(self):
+        self.asked("serve"); sh = self.sh; self.assertTrue(until(lambda: sh.q.empty() and not sh.busy)); held, real = threading.Event(), sh.take_made
+        with mock.patch.object(sh, "take_made", lambda *a: held.wait(20)):
+            t = time.monotonic(); sh.q.put_nowait((1, "", None, json.dumps({"id": 1}), rsh._Made("rows", "")))
+            self.assertTrue(until(lambda: sh.busy)); self.assertTrue(t <= sh.busy_since <= time.monotonic()); held.set()
+        self.assertTrue(until(lambda: not sh.busy))
+
+    def test_a_pages_rows_are_not_asked_about_as_well(self):
+        page, n = self.asked("serve", ROWS_S=-1.0); asked = []
+        with mock.patch.object(self.sh, "rows", lambda *a: asked.append(1)):
+            page(); self.assertEqual(asked, []); km.build_session(fm.SIDS[0], NOW, self.live); self.assertEqual(asked, [1], "a tab's are")
 
 
 if __name__ == "__main__":
