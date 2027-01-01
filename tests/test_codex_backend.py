@@ -1203,6 +1203,83 @@ class Lifecycle(unittest.TestCase):
         with s.lock:
             self.assertEqual(s.echoes, [])
 
+    LETTER = "look at this\n<!-- romp-msg-id: m1 -->"
+    NOTICE = "are you stuck?\n<!-- romp-injected -->"
+
+    def _after(self, be, sid, *texts):
+        """turn_end once the turn these texts open, queued together, is over."""
+        was = be.turn_end(sid)
+        be._ensure_worker = lambda s: None
+        for t in texts:
+            be.send(sid, t)
+        del be._ensure_worker
+        be.wake(sid)
+        self.assertTrue(until(lambda: not be.busy(sid) and not be.pending_queued(sid)))
+        return was, be.turn_end(sid)
+
+    def test_a_turns_end_says_when_and_whose_it_was(self):
+        # nothing of a Codex turn's end was on record, and no phone was ever told of one (2027-01-01)
+        be, fake, tmp = build()
+        sid = be.spawn("web", "/TESTDIR")
+        self.assertEqual((be.turn_end(sid), be.turn_end("no-such")), ({}, {}))
+        with mock.patch.object(cb.time, "time", lambda: 5000.7):
+            _, end = self._after(be, sid, "do it")
+        self.assertEqual(end, {"lastStopAt": 5000, "lastTurnOpener": "human", "lastHumanStopAt": 5000})
+        for t, texts, opener, human in ((5010, [self.LETTER], "injected", 5000), (5020, [self.NOTICE], "injected", 5000), (5030, ["mine", "twice"], "human", 5030)):
+            with mock.patch.object(cb.time, "time", lambda t=t: float(t)):
+                _, end = self._after(be, sid, *texts)
+            self.assertEqual(end, {"lastStopAt": t, "lastTurnOpener": opener, "lastHumanStopAt": human}, texts)
+        again = cb.CodexBackend(tmp, client_factory=lambda: fake)
+        self.assertEqual(again.turn_end(sid), end, "and after a restart: an end told of is not told again")
+
+    def test_a_turn_that_was_stopped_or_failed_is_no_finished_one(self):
+        be, fake, _ = build()
+        sid = be.spawn("web", "/TESTDIR")
+        said = ("item/completed", {"threadId": "T-1", "turnId": "t-1", "completedAtMs": 1781100000000,
+                                   "item": {"type": "userMessage", "id": "u-1", "content": [{"type": "text", "text": "go"}]}})
+        for status in ("interrupted", "failed"):
+            fake.scripts = [[said, ("turn/completed", {"threadId": "T-1", "turn": {"id": "t", "items": [], "status": status,
+                                                                                   "error": {"message": "x"} if status == "failed" else None}})]]
+            self.assertEqual(self._after(be, sid, "go"), ({}, {}), status)
+            be._session(sid).launch_error = None
+
+    def test_what_the_user_says_during_a_letters_turn_makes_it_theirs(self):
+        for text, opener in (("wait, do this too", "human"), (self.NOTICE, "injected")):
+            with self.subTest(opener):
+                be, fake, _ = build()
+                fake.hold_open = True
+                fake.scripts = [[("item/completed", {"threadId": "T-1", "turnId": "t-1", "completedAtMs": 1781100000000,
+                                                     "item": {"type": "userMessage", "id": "u-1", "content": [{"type": "text", "text": self.LETTER}]}})]]
+                sid = be.spawn("web", "/TESTDIR")
+                be.send(sid, self.LETTER)
+                self.assertTrue(until(lambda: be._session(sid).turn_id))
+                be.send(sid, text)
+                self.assertTrue(until(lambda: fake.called("turn_steer")))
+                fake.turn_queues["t-1"].put(note("item/completed", {"threadId": "T-1", "turnId": "t-1", "completedAtMs": 1781100001000,
+                                                                    "item": {"type": "userMessage", "id": "u-2", "clientId": fake.steer_ids[0],
+                                                                             "content": [{"type": "text", "text": text}]}}))
+                fake.turn_queues["t-1"].put(note("turn/completed", {"threadId": "T-1", "turn": {"id": "t-1", "items": [], "status": "completed"}}))
+                self.assertTrue(until(lambda: be.turn_end(sid)))
+                self.assertEqual(be.turn_end(sid)["lastTurnOpener"], opener)
+
+    def test_what_codex_never_read_of_the_user_is_the_next_turns(self):
+        be, fake, _ = build()
+        fake.hold_open = True
+        fake.scripts = [[("item/completed", {"threadId": "T-1", "turnId": "t-1", "completedAtMs": 1781100000000,
+                                             "item": {"type": "userMessage", "id": "u-1", "content": [{"type": "text", "text": self.LETTER}]}})]]
+        sid = be.spawn("web", "/TESTDIR")
+        be.send(sid, self.LETTER)
+        self.assertTrue(until(lambda: be._session(sid).turn_id))
+        be.send(sid, "too late")
+        self.assertTrue(until(lambda: fake.called("turn_steer")))
+        seen = []
+        real = be._save_registry
+        be._save_registry = lambda s, **k: (seen.append(dict(s.turn_end or {})) if "turnEnd" in k.get("fields", ()) else None, real(s, **k))[1]
+        fake.hold_open = False
+        fake.turn_queues["t-1"].put(note("turn/completed", {"threadId": "T-1", "turn": {"id": "t-1", "items": [], "status": "completed"}}))
+        self.assertTrue(until(lambda: len(seen) == 2))
+        self.assertEqual([e["opener"] for e in seen], ["injected", "human"], "the letter's turn, then the one the text opened")
+
     def test_send_during_open_turn_steers(self):
         be, fake, _ = build()
         fake.hold_open = True

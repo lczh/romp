@@ -492,7 +492,9 @@ The opener is persisted in the registry (`turnOpener`) at each open, so a sessio
 (a kernel restart under a hosted CLI) reads it back. The Stop hook stamps `lastTurnOpener` beside
 `lastStopAt` ("unknown" when no open was ever seen), and the kernel buzzes only for "human": anything
 else on an SDK registry is silent. A session with no SDK registry is a Codex session, whose every turn
-is a send through romp; its turn ends still read as the human's.
+is a send through romp. Since 2027-01-01 its backend keeps the newest turn that ran to its own end and who
+had a part in it, in the same words (`CodexBackend.turn_end`), and the same rule holds; before, it had no
+turn end on record at all, and none was announced.
 
 One-time cost at the deploy that brought this in: a turn already running when the kernel restarted
 onto it has no saved opener (the registry's `turnOpener` did not exist yet), so its end is stamped
@@ -547,8 +549,6 @@ Old and new kernels meet during an update, so both legs exist for now, and each 
   entered while no kernel was watching"). A kernel pulling from it counts it into the restart's summary
   (a gap event, since 2026-10-14). The origin's own devices could follow once the first build is known to
   fall within the catch-up: the feed is built only while a client rides it.
-- **A send romp injects into a Codex session reads as the human's**: Codex has no Stop-hook stamp, and
-  every Codex turn is a send through romp.
 
 - **Card buzzes need an open socket on the origin.** The card diff runs on the origin's feed builds,
   and the pusher builds the feed only while a client rides it (any dashboard socket to that kernel,

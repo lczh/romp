@@ -732,6 +732,9 @@ class _Session:
                                       # acknowledgement to its end (2026-09-22): a row still naming one at load is a
                                       # turn a kernel exit may have cut (_settle_restart_turn); `after` is the file's
                                       # last uuid when the turn was accepted, where its records begin
+        self.turn_typed = set()       # the ids of what the user wrote into the running turn, to open it or during it
+        self.turn_end = None          # the newest turn that ran to its own end: {at, opener, typedAt (the newest the user
+                                      # wrote into)}, whole seconds, in the registry row too (CodexBackend.turn_end)
         self.clearing = False         # the clear bracket (CodexBackend.clear, 2026-09-19): latched before
                                       # thread/start, dropped when the new tid is durable or the attempt raises
         self.compacting = False       # the compaction bracket (CodexBackend.compact, 2026-09-19): latched before
@@ -890,6 +893,7 @@ class CodexBackend:
                 s.queue_ids = [entry["id"] for entry in queue_entries]
                 s.steered = r.get("steered") or []
                 s.context = r.get("context")
+                s.turn_end = r.get("turnEnd") if isinstance(r.get("turnEnd"), dict) else None
                 s.note = r.get("note", "")
                 s.launch_error = r.get("launchError") if isinstance(r.get("launchError"), dict) else None
                 s.stuck_since = (s.launch_error or {}).get("stands")   # the same stop, not a new one to ring for
@@ -1128,7 +1132,8 @@ class CodexBackend:
                     # the accepted turn, from its acknowledgement to its end (2026-09-22): a row still naming one at
                     # load is settled against the transcript (_settle_restart_turn)
                     "turn": dict(s.turn_mark) if s.turn_mark else None,
-                    "steered": list(s.steered), "context": s.context}
+                    "steered": list(s.steered), "context": s.context,
+                    "turnEnd": dict(s.turn_end) if s.turn_end else None}
 
     def _registry_rows_for_update(self):
         try:
@@ -1183,7 +1188,7 @@ class CodexBackend:
         order. Snapshotting still happens before the registry lock, so no reverse lock edge exists.
         """
         allowed = {"tid", "name", "cwd", "model", "effort", "mode", "dead", "note", "color",
-                   "launchError", "compacting", "turn", "steered", "context"}
+                   "launchError", "compacting", "turn", "steered", "context", "turnEnd"}
         fields = set(fields)
         unknown = fields - allowed
         if unknown:
@@ -2048,6 +2053,8 @@ class CodexBackend:
                 # come first (_Session.steered)
                 steer = {"id": entry_id, "text": text, "at": int(time.time() * 1000)}
                 s.steered.append(steer)
+                if _speaker(text) == "typed":
+                    s.turn_typed.add(entry_id)                # asked during it, and answered in it
                 self._save_steered_locked(s)
                 if s.behind:
                     s.behind.append(steer)     # the worker is handing over what was sent before it, and takes it along
@@ -2063,7 +2070,7 @@ class CodexBackend:
         with s.lock:
             if turn_id:
                 if steer in s.steered:
-                    s.steered.remove(steer)
+                    s.steered.remove(steer); s.turn_typed.discard(entry_id)
                 elif not s.dead or _speaker(text) == "letter":
                     return True            # the turn ended under the request and has put it back on the queue
             if s.dead:
@@ -3472,6 +3479,7 @@ class CodexBackend:
         turn_id = started.turn.id
         ack_persisted = False
         stream_failed = False
+        ended = ""                                         # the turn's own status, once it has one
         bracket_ended = None
         # The ones not to send again when the turn ends (_requeue_steered_locked). The texts that opened it are sent again only
         # if it was stopped, or its stream died: a turn that ran to its end without them would come round for ever
@@ -3524,6 +3532,7 @@ class CodexBackend:
                 # the row names the accepted turn in the same write that takes its prompt off the queue (2026-09-22):
                 # a kernel exit from here to the turn's end leaves the mark, which the next load settles
                 s.turn_mark = {"id": turn_id, "tid": tid, "at": s.since, "after": anchor}
+                s.turn_typed = {e["id"] for e in handed if _speaker(e["text"]) == "typed"}   # behind a letter too: it joins
                 killed_during_start = s.dead
                 try:
                     # compacting: a bracket this turn ended, in the row (2026-09-21)
@@ -3586,7 +3595,8 @@ class CodexBackend:
                     self.poke()
                     self.push_session(s.sid)
                 if method == "turn/completed":
-                    if (p.get("turn") or {}).get("status") == "interrupted":
+                    ended = (p.get("turn") or {}).get("status")
+                    if ended == "interrupted":
                         read = set()
                     break
         except Exception as exc:
@@ -3646,18 +3656,33 @@ class CodexBackend:
                 s.turn_ended = True        # _run_turn pokes and pushes once the turn lock is released (see there)
                 s.turn_mark = None
                 s.context = norm.context
+                if ended == "completed":   # not one that was stopped, failed, or lost with the app-server: no answer came
+                    at, was = int(s.since), s.turn_end or {}
+                    typed = s.turn_typed - {e["id"] for e in s.steered if e["id"] not in read}   # not what goes to the next turn
+                    s.turn_end = {"at": at, "opener": "human" if typed else "injected", "typedAt": at if typed else was.get("typedAt") or 0}
                 if ack_persisted:
                     # the turn is over, its end written above: the row stops naming it (2026-09-22), one more
                     # registry write per turn. A failed clear leaves a stale mark, which the next load drops once
                     # the transcript shows the turn ended (_settle_restart_turn)
                     try:
-                        self._requeue_steered_locked(s, read, fields=("turn", "context"))
+                        self._requeue_steered_locked(s, read, fields=("turn", "context", "turnEnd"))
                     except Exception:
                         end_save_err = traceback.format_exc()
             if end_save_err:
                 self.log("turn end registry save (%s): the row still names the ended turn until the next load "
                          "drops it: %s" % (s.name, end_save_err))
         return True
+
+    def turn_end(self, sid):
+        """The session's newest turn that ran to its own end, in the words an SDK session's Stop hook leaves in its registry
+        entry (kernel._turn_notify_tick): when, whose turn it was, and when the newest the user had a part in ended; {} before
+        the first. A Codex session has no such entry and no states log, so none of its turns was ever announced (2027-01-01)."""
+        s = self._session(sid)
+        if not s:
+            return {}
+        with s.lock:
+            e = dict(s.turn_end or {})
+        return {"lastStopAt": e["at"], "lastTurnOpener": e.get("opener"), "lastHumanStopAt": e.get("typedAt") or 0} if e.get("at") else {}
 
     # ── chat tail ────────────────────────────────────────────────────────────────────────────────
     def pending_queued(self, sid):
