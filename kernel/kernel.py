@@ -18518,9 +18518,10 @@ def _launch_stop(le, codex=False):
     """The live row's `launchStop`, {text, at}: the session is stopped because it could not start (an expired login, a CLI
     that does not start), or None. Not a usage limit (nothing is broken, the queue waits for the reset), nor a notice
     nothing retries (noRetry: a compaction that ended loudly, on a session that is fine), nor a Codex failure its worker may be
-    over in a moment (`stands`: since when it is not, CodexBackend's stuck_since). On the row, so the chip, the lane and the card
+    over in a moment (`stands`: since when it is not, CodexBackend's stuck_since), nor a machine without the SDK, which is said of
+    every session at once with no stamp, those at rest among them: one missing package would ring for each. On the row, so the chip, the lane and the card
     read one fact, the Rust reader's included; the backend's record clears when the session starts."""
-    if not le or le.get("limit") or le.get("noRetry") or codex and not le.get("stands"):
+    if not le or le.get("limit") or le.get("noRetry") or not le.get("stands" if codex else "at"):
         return None
     return {"text": _launch_error_words(le, codex), "at": int(le.get("stands") or le.get("at") or 0)}
 

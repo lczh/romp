@@ -7918,11 +7918,12 @@ class _Packed:
 
 
 class _PackedRecords(_Packed):
-    """The record rows, a list of ten each: marshal, for this process only, reads one back in half the time of json."""
+    """The record rows, a list of ten each: marshal, for this process only, reads one back in half the time of json. In its version
+    2, which writes equal rows alike: later ones also say how a string was held, and two trees of one document did not share."""
     __slots__ = ()
 
     def __init__(self, rows):
-        super().__init__(map(marshal.dumps, rows))
+        super().__init__(marshal.dumps(r, 2) for r in rows)
 
     def __getitem__(self, k):
         at = self.at

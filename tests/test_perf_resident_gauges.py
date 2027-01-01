@@ -860,7 +860,9 @@ class RestoredIndexes(Base):
         _collect_leftovers()
         h0 = _heap()["restoredIndexes"]
         a = em.LazyIndex(doc, SID % 8, str(self.proj / "web.jsonl"))
-        b = em.LazyIndex(json.loads(json.dumps(doc)), SID % 8, str(self.proj / "web.jsonl"))
+        held = json.loads(json.dumps(recs))                # the same rows, their strings held otherwise: marshal's later versions write that too
+        keep = [[sys.intern(x) if isinstance(x, str) else x for x in r] for r in held]
+        b = em.LazyIndex(dict(json.loads(json.dumps(doc)), records=keep), SID % 8, str(self.proj / "web.jsonl"))
         self.assertTrue(a.records.buf is b.records.buf and a.rowb.buf is b.rowb.buf, "both indexes hold the document's rows once")
         other = em.LazyIndex(dict(doc, atoms=rows[:4]), SID % 8, str(self.proj / "web.jsonl"))
         self.assertIsNot(other.rowb.buf, a.rowb.buf, "another document's rows are its own")

@@ -309,7 +309,7 @@ test("render.ts: warnToast hands back its toast, and the refusals about a state 
   assert.match(RENDER, /^function ephemeralWarnToast\(msg: string\): void \{ warnToast\(msg\)\.dataset\.ephemeral = "1"; \}/m);
   assert.match(RENDER, /^function ephemeralNoteToast\(msg: string\): void \{ const t = warnToast\(msg\); t\.classList\.add\("note"\); t\.dataset\.ephemeral = "1"; \}/m,
     "the quiet twin (review 2026-09-14): the same toast dressed .note, marked the same way");
-  assert.equal((RENDER.match(/dataset\.ephemeral/g) || []).length, 2, "marked at the two ephemeral helpers and nowhere else");
+  assert.equal((RENDER.match(/dataset\.ephemeral/g) || []).length, 3, "marked at the two ephemeral helpers and the billing pop-up, and nowhere else");
   assert.equal((RENDER.match(/ephemeralWarnToast\("Can't send yet — the session isn't reachable\. They stay staged\."\);/g) || []).length, 2,
     "the staged sends' refusal at both of its sites (the strip's Send now and the empty send)");
   // the staging refusals (stageComposer) and the branch jump's: states the fresh page shows for itself or no longer has

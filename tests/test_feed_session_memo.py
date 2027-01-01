@@ -1762,6 +1762,12 @@ class AFailedBuildIsNotARenderToTheBells(_Board):
         self.assertEqual(facts, {"fired on the failing build": [], "api card still remembered on disk": True,
                                  "fired when api recovers": []})
 
+    def test_a_machine_without_the_sdk_stops_no_session_that_never_tried(self):
+        # the backend says it of every session at once, with no stamp: each tab turned red, and each would have rung
+        missing = {"text": "the SDK is not installed: run romp-sdk-setup", "at": 0, "limit": False, "dep": True}
+        self.assertIsNone(km._launch_stop(missing))
+        self.assertEqual(km._launch_stop(dict(missing, at=NOW - 5))["at"], NOW - 5, "one that tried, and could not")
+
     def test_a_session_that_could_not_start_is_on_the_board_and_rings_once(self):
         # it read Ready and had no card while its login had expired (2026-12-24)
         words, ghost = "This session's claude process could not start — Not logged in", "blocked:" + API

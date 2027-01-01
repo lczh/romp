@@ -80,9 +80,9 @@ test("a refusal block names the refusal and the remedy — never a bare \"API er
   assert.doesNotMatch(rf400.text, /API error 400/);
 });
 
-test("a session that could not start is said so, not called an API error", () => {
+test("a session that cannot run is said so, not called an API error", () => {
   const la = badgeNotices([base({ blocked: { state: "apiError", launch: true, text: "claude: not found" } })], new Set()).notices[0];
-  assert.match(la.text, /could not start/);
+  assert.match(la.text, /cannot run/);
   assert.doesNotMatch(la.text, /API error/);
 });
 
