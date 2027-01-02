@@ -7637,6 +7637,7 @@ class SdkSession:
         # landing scan starts at, _transcript_mark), plus the scan's own cursor keys}.
         self._last_taken = None        # the fed text whose turn the CLI last started, until that turn's result (_on_prompt_dropped)
         self._prompts_dropped: list = []       # the words of each prompt the CLI dropped, off the raw records as they came (HostTransport._note_prompt)
+        self._prompt_notes = None              # what the records said of the prompts so far (HostTransport._note_prompt), across connections
         self._mail_returned: set = set()       # the letters that went back to the mail server, or to the queue, when the connection was lost; until the next result
         self._untaken = None
         # Does THIS connection's CLI write command_lifecycle frames romp can read? None until it says: True at its first
@@ -16713,6 +16714,8 @@ class SdkBackend:
     def _new_host_transport(self, sess, sock, offset):
         ht = _ht()
         sess._prompts_dropped = dropped = []         # each connection's own: a line the last one never read would answer for another
+        if getattr(sess, "_prompt_notes", None) is None:
+            sess._prompt_notes = {"asked": {}, "canceled": None}      # …and these the session's: the cancel may come on one and the line on the next
         return ht.HostTransport(str(sock), kernel=self._kernel_identity(), ack=offset,
                                 end_grace=sess._host_end_grace or ht.sh.END_GRACE_DEFAULT_S,
                                 on_ack=lambda off, s=sess: self._write_host_ack(s),
@@ -16721,7 +16724,7 @@ class SdkBackend:
                                 on_exit=lambda ex, s=sess: self._host_ended(s, ex),
                                 on_reexec=lambda f, s=sess: self._on_host_reexec_now(s),
                                 on_lost=lambda t, s=sess: self._on_host_socket_lost(s, t),
-                                on_prompt_dropped=dropped.append,
+                                on_prompt_dropped=dropped.append, prompt_notes=sess._prompt_notes,
                                 on_fault=lambda f, s=sess: self._on_host_fault(s, f),
                                 alive=lambda s=sess: self._host_alive_why(s.sid))
 
