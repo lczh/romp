@@ -97707,10 +97707,10 @@ def main():
     threading.Thread(target=_ensure_postal_bus, daemon=True).start()   # a sessionless machine still needs its bus
     threading.Thread(target=_tunnel_supervisor, daemon=True).start()   # keep ssh tunnels alive + poll host↔sid map
     srv = _LoopbackServer((BIND, PORT), Handler)      # no reverse lookup at the bind (the class's docstring)
-    threading.Thread(target=_login_loop, daemon=True).start()          # the logins only the user can renew (`romp watch-login`); once the port is ours: two
-    #                                                                    kernels at once would each give the notice and the word that it is back
     _persist_serve_port(srv.server_address[1])     # the port record the Obsidian panel posts to, written
     #                                                once the bind SUCCEEDED (a failed bind leaves no lie)
+    threading.Thread(target=_login_loop, daemon=True).start()          # the logins only the user can renew (`romp watch-login`); once the port is ours: two
+    #                                                                    kernels at once would each give the notice and the word that it is back
     url = "http://127.0.0.1:%d" % PORT
     sys.stderr.write("romp-kernel: serving the ported UI at %s  (Ctrl-C to stop)\n" % url)
     sys.stderr.write("romp-kernel: records under %s ; bundles from %s\n" % (jd.STATE, DIST))

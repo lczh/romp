@@ -18196,12 +18196,13 @@ def _answered_elsewhere(fsid, path, asks, now):
     if lifted:
         rollup_status(store, _session_settled(fsid, path, own, store))
     told = _answers_write(fsid, news) if news else None      # before the store: a status check must not go out between the two
+    saved = False
     try:
         save_goals(fsid, store)
-    except BaseException:
-        if told:
+        saved = True
+    finally:
+        if told and not saved:
             told.unlink(missing_ok=True)
-        raise
     return lifted
 
 
