@@ -6,11 +6,13 @@ watch is a PREDICATE COMMAND the kernel runs on a cadence — exit 0 = the condi
 notice (the standing watcher rule's other end); a first-run exec failure (127/126) retires loudly
 at once. Persisted (watches.json), boot re-armed, the pr-watch pump's discipline end to end.
 Synthetic only; hermetic state; predicates are stubbed at _watch_run."""
+import io
 import json
 import os
 import shutil
 import tempfile
 import unittest
+from contextlib import redirect_stderr
 from romp_load import load_source
 from pathlib import Path
 
@@ -238,6 +240,7 @@ class Repeat(_Watches):
     def test_the_gap_between_mails_holds_and_what_still_holds_after_it_is_told(self):
         self.add(gap_s=300)
         self.assertEqual([self.at(1, 0), self.at(61, 1), self.at(121, 0), self.at(181), self.at(241), self.at(301)], [1, 0, 0, 0, 0, 1])
+        self.assertEqual(self.runs, 3, "not asked while no mail could go")
         self.assertEqual([self.at(361, 1), self.at(421, 0), self.at(481, 1), self.at(661, 1)], [0, 0, 0, 0])      # came and went inside it
 
     def test_it_lives_a_week_unless_told_otherwise_and_says_its_end(self):
@@ -267,7 +270,7 @@ class Repeat(_Watches):
     def test_a_check_that_says_nothing_is_neither(self):
         self.add()
         self.assertEqual(self.at(1, 0), 1)
-        for nothing in (None, 75, 255):
+        for nothing in (None, 75, 255, -15, 143):
             km._watch_run = lambda cmd: (nothing, "ran past 45s")
             self.now = getattr(self, "now", 640) + 60
             self.assertEqual(self.at(self.now), 0)
@@ -277,7 +280,7 @@ class Repeat(_Watches):
     def test_one_that_cannot_run_says_so_at_once_and_one_that_breaks_later_after_three_looks(self):
         self.add()
         self.assertEqual((self.at(1, 127, "no such command"), km.list_watches()), (1, []))
-        self.assertIn("could not run at all", self.mails[-1][1])
+        self.assertIn("could not run at all", self.mails[-1][1]); self.assertIn("`romp watch --repeat`", self.mails[-1][1])
         self.add()
         self.assertEqual([self.at(1, 1), self.at(61, 127), self.at(121, 1), self.at(181, 126), self.at(241), self.at(301)], [0, 0, 0, 0, 0, 1])
         self.assertIn("can no longer run its check", self.mails[-1][1])
@@ -306,8 +309,58 @@ class Repeat(_Watches):
         self.assertEqual(set(one), set(km._WATCH_KEYS))
         self.assertEqual(set(rep), set(km._WATCH_KEYS + km._WATCH_REPEAT_KEYS))
 
+    def test_each_exit_0_is_news_and_none_is_lost(self):
+        """A check that tells each thing once, as a manager's GPU script does: a second job's alert in the very next look is a mail too."""
+        row = self.add(each=True, gap_s=300, every=60)
+        self.assertEqual([self.at(1, 0, "job A"), self.at(61, 0), self.at(121, 0), self.at(301, 0, "job B"), self.at(661, 0, "job C"), self.at(1000, 1)], [1, 0, 0, 1, 1, 0])
+        self.assertEqual(self.runs, 4, "not asked inside the gap: it would say its news to nobody")
+        self.assertIn("has something NEW: a job waits too long. This watch stays: it mails each time its check exits 0, at most once in 5m", self.mails[0][1])
+        self.assertEqual(["job " + x in m for x, (_s, m) in zip("ABC", self.mails)], [True] * 3)
+        take, km._pr_watch_deliver = km._pr_watch_deliver, lambda sid, text: False
+        self.assertEqual(self.at(1400, 0, "job D"), 0)
+        with km._watch_lock:                                                    # …nor when the mail is not taken and romp restarts
+            km._watches[:] = []
+        km._watches_load()
+        km._pr_watch_deliver = take
+        self.assertEqual([self.at(1460, 1), self.at(1900, 1)], [1, 0])
+        self.assertIn("job D", self.mails[-1][1])
+        self.assertEqual(km.list_watches()[0]["fired"], 4)
+        self.assertIn(row["id"], self.mails[-1][1])
+
+    def test_no_second_mail_while_the_first_waits_to_be_taken(self):
+        for each in (False, True):
+            row = self.add(each=each, gap_s=60)
+            self.addCleanup(km._pending_ops.pop, SID, None)
+            self.assertEqual(self.at(1, 0), 1)
+            km._pending_ops[SID] = [("send", self.mails[-1][1], None)]          # parked: a compaction, a usage limit
+            self.assertEqual([self.at(t, t % 2) for t in (100, 201, 300, 401, 500)], [0] * 5)
+            del km._pending_ops[SID]
+            self.assertEqual(self.at(600, 0), 1)
+            km.cancel_watch(row["id"])
+
+    def test_a_week_it_could_not_see_is_said_at_its_end(self):
+        self.add(every=3600)
+        self.at(1, 1)
+        km._watch_run = lambda cmd: (255, "")
+        for h in range(1, 168):
+            self.at(1 + h * 3600)
+        self.assertEqual(self.at(7 * 86400 + 60), 1)
+        self.assertIn("It mailed you never. Its check has not been able to tell for the last 168h", self.mails[-1][1])
+
+    def test_an_end_mail_not_taken_is_tried_for_an_hour_from_the_first_try(self):
+        self.add()
+        km._pr_watch_deliver = lambda sid, text: False
+        late = 9 * 86400
+        self.at(late, 1)
+        self.assertEqual(len(km.list_watches()), 1)
+        with redirect_stderr(io.StringIO()) as err:
+            self.at(late + 3601)
+        self.assertEqual(km.list_watches(), [])
+        self.assertIn("would not deliver", err.getvalue())
+
     def test_the_gap_has_a_floor_and_a_word_is_no_number(self):
-        self.assertEqual(self.add(gap_s=5)["gapS"], km.WATCH_REPEAT_MIN_GAP)
+        self.assertEqual([self.add(gap_s=g)["gapS"] for g in (0, 5, None)], [km.WATCH_REPEAT_MIN_GAP, km.WATCH_REPEAT_MIN_GAP, km.WATCH_REPEAT_GAP])
+        self.assertEqual(self.add(timeout_s=int("9" * 400))["timeoutS"], km.WATCH_REPEAT_MAX)
         self.assertIn("gap", km.add_watch("x", SID, repeat=True, gap_s="soon")[1])
 
 

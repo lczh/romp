@@ -31447,15 +31447,17 @@ WATCH_MAX = 200               # registration cap — a runaway loop's backstop, 
 _watches = []                 # [{id, cmd, every, timeoutS, sid, note, at} + runtime {_next, _ran}]
 _watch_lock = threading.Lock()
 _WATCH_KEYS = ("id", "cmd", "every", "timeoutS", "sid", "note", "at", "soft")
-# A REPEATING watch (`romp watch --repeat`, the user 2027-01-01: a manager armed the same watch by hand six times in a day): it stays after
-# its mail. One mail each time its check goes from not holding to holding, quiet while it goes on holding, for a week unless told
-# otherwise. Nobody waits for it, so it is no part of what a session awaits (_watch_awaiting): a session that only keeps one is Ready.
+# A REPEATING watch (the user 2027-01-01: a manager armed the same watch by hand six times in a day): it stays after its mail, for a week
+# unless told otherwise. Two kinds, for two kinds of check. `--repeat`: the check says whether a condition HOLDS; one mail each time it
+# comes to hold, quiet while it goes on holding. `--each`: the check says whether there is NEWS, each piece once (a script that keeps what
+# it has told); every exit 0 is a mail, and it is not run while no mail could go, or the news would be lost. Nobody waits for it, so it is no part of what a session awaits (_watch_awaiting): a session that only keeps one is Ready.
 WATCH_REPEAT_TIMEOUT = 7 * 24 * 3600
 WATCH_REPEAT_GAP = 600        # between two of its mails, at least: each wakes the session
 WATCH_REPEAT_MIN_GAP = 60
 WATCH_REPEAT_BAD = 3          # looks in a row at which its command could not run at all: it says so and ends, never silently blind for a week
-WATCH_CANT_TELL = (75, 255)   # a check's own "not now", and ssh's for a host it could not reach: neither holding nor cleared, so a login that ended makes no mail
-_WATCH_REPEAT_KEYS = ("repeat", "gapS", "held", "mailedAt", "fired")      # a one-shot row is written without them, as ever
+WATCH_REPEAT_MAX = 366 * 24 * 3600
+WATCH_CANT_TELL = 75          # a check's own "I cannot tell now"; so are a signal's codes and ssh's 255 (_watch_repeat_look)
+_WATCH_REPEAT_KEYS = ("repeat", "each", "gapS", "held", "mailedAt", "fired", "saidAt", "owed")      # a one-shot row is written without them, as ever
 
 
 def _watches_load():
@@ -32831,9 +32833,10 @@ def _deliver_text(sid, text, plain=False):
     return True, "", bool(res)
 
 
-def add_watch(cmd, sid, every=None, timeout_s=None, note="", now=None, repeat=False, gap_s=None):
+def add_watch(cmd, sid, every=None, timeout_s=None, note="", now=None, repeat=False, gap_s=None, each=False):
     """Register a generic watch. Returns (row, error): the persisted row on success, else a
-    human-readable refusal — loud, never a silent drop. `repeat`: it stays after its mail (WATCH_REPEAT_TIMEOUT above)."""
+    human-readable refusal — loud, never a silent drop. `repeat`, `each`: it stays after its mail (WATCH_REPEAT_TIMEOUT above)."""
+    repeat = repeat or each
     cmd = str(cmd or "").strip()
     if not cmd:
         return None, "a watch needs a command (the predicate: exit 0 = condition met)"
@@ -32845,10 +32848,11 @@ def add_watch(cmd, sid, every=None, timeout_s=None, note="", now=None, repeat=Fa
         return None, "every must be seconds (a number)"
     try:
         timeout_s = max(every, int(timeout_s)) if timeout_s else WATCH_REPEAT_TIMEOUT if repeat else WATCH_DEFAULT_TIMEOUT
+        timeout_s = min(timeout_s, WATCH_REPEAT_MAX) if repeat else timeout_s
     except Exception:
         return None, "timeout must be seconds (a number)"
     try:
-        gap_s = max(WATCH_REPEAT_MIN_GAP, int(gap_s)) if gap_s else WATCH_REPEAT_GAP
+        gap_s = max(WATCH_REPEAT_MIN_GAP, int(gap_s)) if gap_s is not None else WATCH_REPEAT_GAP
     except Exception:
         return None, "the gap between mails must be seconds (a number)"
     with _watch_lock:
@@ -32860,7 +32864,7 @@ def add_watch(cmd, sid, every=None, timeout_s=None, note="", now=None, repeat=Fa
                "at": int(now if now is not None else time.time()),
                "soft": False, "_next": 0, "_ran": False}
         if repeat:
-            row.update(repeat=True, gapS=gap_s, held=False, mailedAt=0, fired=0)
+            row.update(repeat=True, each=bool(each), gapS=gap_s, held=False, mailedAt=0, fired=0, saidAt=0, owed=None)
         _watches.append(row)
     _watches_save()
     return _watch_row(row), None
@@ -32943,8 +32947,10 @@ def _watch_notice(kind, row, detail=""):
     if kind == "met":
         body = ("[romp] The condition you asked romp to watch now HOLDS: %s. This watch is done."
                 % what) if not again else \
-               ("[romp] The condition you asked romp to watch now HOLDS: %s. This watch stays: it mails again once the condition has "
-                "cleared and holds anew, at most once in %s, for another %s. `romp watch --cancel %s` ends it."
+               (("[romp] The check you asked romp to keep running has something NEW: %s. This watch stays: it mails each time its check "
+                 "exits 0, at most once in %s, for another %s. `romp watch --cancel %s` ends it." if row.get("each") else
+                 "[romp] The condition you asked romp to watch now HOLDS: %s. This watch stays: it mails again once the condition has "
+                 "cleared and holds anew, at most once in %s, for another %s. `romp watch --cancel %s` ends it.")
                 % (what, _fmt_span_s(int(row.get("gapS") or 0)), _fmt_span_s(max(0, int(detail[1]))), row.get("id") or "?"))
         detail = detail[0] if again else detail
         tail = (detail or "").strip()
@@ -32952,8 +32958,11 @@ def _watch_notice(kind, row, detail=""):
             body += "\n\nThe check's last output:\n" + tail[:800]
     elif kind == "end":     # a repeating watch's time is up
         gist = "a standing watch has come to its end"
-        body = ("[romp] The standing watch on %s has come to its end after %s. It mailed you %s. Register it again with `romp watch "
-                "--repeat` if you still want it." % (what, _fmt_span_s(int(row.get("timeoutS") or 0)), {0: "never", 1: "once"}.get(int(row.get("fired") or 0), "%d times" % int(row.get("fired") or 0))))
+        fired, blind = int(row.get("fired") or 0), int(detail or 0) - max(int(row.get("saidAt") or 0), int(row.get("at") or 0))
+        body = "[romp] The standing watch on %s has come to its end after %s. It mailed you %s." % (what, _fmt_span_s(int(row.get("timeoutS") or 0)), {0: "never", 1: "once"}.get(fired, "%d times" % fired))
+        if blind >= 86400:
+            body += " Its check has not been able to tell for the last %s." % _fmt_span_s(blind)
+        body += " Register it again with `romp watch %s` if you still want it." % ("--each" if row.get("each") else "--repeat")
     elif kind == "broken":
         gist = "a standing watch can no longer run"
         body = ("[romp] The standing watch on %s can no longer run its check (%s), so it has ended. Fix the command and register it again."
@@ -32970,8 +32979,8 @@ def _watch_notice(kind, row, detail=""):
                    _fmt_span_s(WATCH_DEFAULT_TIMEOUT), row.get("id") or "?"))
     else:   # execfail — the first run could not even execute
         body = ("[romp] The watch command could not run at all (%s): %s. This watch was dropped — "
-                "fix the command and re-register with `romp watch`."
-                % (detail or "exec failed", what))
+                "fix the command and re-register with `romp watch%s`."
+                % (detail or "exec failed", what, " --each" if row.get("each") else " --repeat" if again else ""))
     # same marker discipline as the pr-watch notice above (T130); the gist closes the prose line, the tail stays last
     body += _romp_gist(gist)
     return body + "\n\n<!-- romp-injected --><!-- romp-system --><!-- romp-tag: watch -->"
@@ -33030,33 +33039,50 @@ def _watch_run(cmd):
 
 
 def _watch_repeat_look(r, now):
-    """One look at a repeating watch: True when it is over. A check that ran too long or could not run says nothing of its condition."""
+    """One look at a repeating watch: True when it is over."""
     every, left = int(r.get("every") or WATCH_DEFAULT_EVERY), int(r.get("at") or 0) + int(r.get("timeoutS") or WATCH_REPEAT_TIMEOUT) - now
     r["_next"] = now + every
     if left <= 0:
-        return _pr_watch_deliver(r["sid"], _watch_notice("end", r)) or left < -3600
+        if _pr_watch_deliver(r["sid"], _watch_notice("end", r, now)):
+            return True
+        if now - r.setdefault("_endAt", now) < 3600:         # an hour of tries from the first
+            return False
+        sys.stderr.write("romp-kernel: watch %s dropped — its notices would not deliver\n" % r.get("id"))
+        return True
     if _pr_watch_end_marker(r["sid"]) is True:
         sys.stderr.write("romp-kernel: watch %s dropped — its session has ended\n" % r.get("id"))
         return True
+    if r.get("owed"):                                        # news its check will not give twice, in a mail that was not taken
+        if _pr_watch_deliver(r["sid"], r["owed"]):
+            r["owed"] = None
+            _watches_save()
+        return False
+    if not r.get("held") and ((r.get("mailedAt") and 0 <= now - r["mailedAt"] < int(r.get("gapS") or WATCH_REPEAT_GAP))
+                              or any("--cancel %s`" % r.get("id") in str(op[1:2]) for op in list(_pending_ops.get(str(r["sid"])) or ()))):
+        return False                                         # no mail could go now (the gap, or its last still waits to be taken): a check that tells a thing once is not asked
     code, out = _watch_run(r["cmd"])
     first, r["_ran"] = not r.get("_ran"), True
     with _watch_lock:
         if r not in _watches:
-            return True                                  # cancelled while its check ran
+            return True                                      # cancelled while its check ran
     if code in (126, 127):
         r["_bad"] = r.get("_bad", 0) + 1
         return (first or r["_bad"] >= WATCH_REPEAT_BAD) and _pr_watch_deliver(r["sid"], _watch_notice("execfail" if first else "broken", r, out or ("exit %s" % code)))
-    if code is None or code in WATCH_CANT_TELL:
-        return False
+    if code is None or code < 0 or code > 128 or code == WATCH_CANT_TELL:
+        return False                                         # it ran too long, was killed, could not reach its host (ssh: 255) or says it cannot tell: what it said last stands
     r["_bad"] = 0
+    save = now - (r.get("saidAt") or 0) >= 3600              # kept to the hour: the end mail says so when its check has been blind
+    r["saidAt"] = int(now) if save else r["saidAt"]
     if code != 0:
-        if r.get("held"):
-            r["held"] = False
-            _watches_save()
-    elif not r.get("held") and (not r.get("mailedAt") or now - r["mailedAt"] >= int(r.get("gapS") or WATCH_REPEAT_GAP)):
-        if _pr_watch_deliver(r["sid"], _watch_notice("met", r, (out, left))):        # refused: the next look tries again
-            r.update(held=True, mailedAt=int(now), fired=int(r.get("fired") or 0) + 1)
-            _watches_save()                              # at once: a restart must not repeat the mail
+        save, r["held"] = save or bool(r.get("held")), False
+    elif not r.get("held"):
+        text = _watch_notice("met", r, (out, left))
+        taken = _pr_watch_deliver(r["sid"], text)
+        if taken or r.get("each"):
+            r.update(held=not r.get("each"), mailedAt=int(now), fired=int(r.get("fired") or 0) + 1, owed=None if taken else text)
+            save = True                                      # at once: a restart must not repeat the mail
+    if save:
+        _watches_save()
     return False
 
 
@@ -94013,7 +94039,7 @@ class Handler(BaseHTTPRequestHandler):
                 # cadence; exit 0 = the condition holds → one [romp] mail to the session and the
                 # watch retires; a timeout mails the giving-up notice (never a silent dead loop).
                 # Body: {"cmd": "...", "id"|"name": <session>, "every"?: s, "timeoutS"?: s,
-                # "note"?: "...", "repeat"?: true (it stays after its mail), "gapS"?: s between two of its mails}
+                # "note"?: "...", "repeat"?: true (it stays after its mail), "each"?: true (so too, every exit 0 a mail), "gapS"?: s between two of its mails}
                 # — or {"cancel": <watch id>} to retire one early.
                 b, berr = _json_object_body(raw_body)
                 if berr:
@@ -94033,8 +94059,9 @@ class Handler(BaseHTTPRequestHandler):
                     return self._send(200, json.dumps({"ok": False, "error":
                         'no session answers to "%s"' % who}), "application/json")
                 again, err = _as_bool(b.get("repeat"), "repeat")
+                each, err = (None, err) if err else _as_bool(b.get("each"), "each")
                 row, err = (None, err) if err else add_watch(b.get("cmd"), tsid, every=b.get("every"), timeout_s=b.get("timeoutS"),
-                                                             note=b.get("note"), repeat=again, gap_s=b.get("gapS"))
+                                                             note=b.get("note"), repeat=again, gap_s=b.get("gapS"), each=each)
                 if err:
                     return self._send(200, json.dumps({"ok": False, "error": err}), "application/json")
                 resp = {"ok": True, "watch": row}

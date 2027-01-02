@@ -83,7 +83,7 @@ EOF
     _romp_cmd "romp tag [<name>] [--add ...]" -         "Session tags: bare lists them; <name> with --add/--remove/--color/--delete merges one (a tagged session leaves the no-tags view); --host <kernel> edits an attached kernel's tag; --rename renames"
     _romp_cmd "romp watch-pr <n> [--repo o/r]" -        "One mail here when the PR lands or fails — the kernel owns the watch, so it survives restarts (replaces the mortal shell loop)"
     _romp_cmd "romp login add|list|remove|link|unlink <label>" - "The stored Claude logins a session can be billed to beside the machine's own: add records a COMMAND that prints the login's setup-token on demand (--cmd '<shell line>'; how the token is kept is the user's); list and remove print labels only, never a token; link --same-as <host> records that a login is the same Claude account as that machine's sign-in (copied from its kernel; --on <host> when the login is on another connected kernel; unlink takes it back)"
-    _romp_cmd "romp watch --cmd '<pred>' [...]" -       "One mail when the command exits 0 (or the timeout passes; --repeat: one each time it comes to exit 0, for a week) — kernel-owned like watch-pr, for ANY background wait (--every Ns --timeout Ns --note '...' | --list | --cancel <id>)"
+    _romp_cmd "romp watch --cmd '<pred>' [...]" -       "One mail when the command exits 0 (or the timeout passes; --repeat: one each time it comes to hold, --each: one for every exit 0, for a week) — kernel-owned like watch-pr, for ANY background wait (--every Ns --timeout Ns --note '...' | --list | --cancel <id>)"
     _romp_cmd "romp board define|list|show|remove <id>" - "The card boards a producer or you can make (plans/card-boards.md): define <id> --from <file> | --json <text> writes a board's definition (categories, sort, bell, badge); list and show read them; remove takes one away once no card stands on it"
     _romp_cmd "romp pane define|list|show|remove <id>" - "The dashboard panes as data (plans/panes-as-data.md): define <id> --from <file>|--json <text> (id, title, source, on, experimental, protocol), list, show, remove; a shipped pane's id is refused."
     _romp_cmd "romp card -t <title> [-m <text>] [-k <key>] [-s <session> | --no-session] [-b <board>] [-c <category>]" - "Post a NOTICE CARD to the feed (no judge): with no session (none named outside one, or --no-session inside one) it shows at the TOP under Notes; -k names the card (a second post under it revises it; absent, a key is minted and printed); romp card \"title\" \"text\" is the shorthand; --body-file, --attach <path>, --needs-you, --expires <s>, --producer; the card moves only on your dismissal, a new revision or its expiry; a home shows at most fifty live cards besides the cards of messages held for your approval (a --producer postal card with no session counts as one), the oldest superseded past that"
@@ -1176,10 +1176,10 @@ fi
 # resolve CLIENT-side so the kernel route stays explicit.
 if [[ "${1:-}" == "watch" ]]; then
     shift
-    _w_usage="usage: romp watch --cmd '<predicate>' [--every <s>] [--timeout <s>] [--note '<what>'] [--session <name>] [--repeat [--min-gap <s>]]
+    _w_usage="usage: romp watch --cmd '<predicate>' [--every <s>] [--timeout <s>] [--note '<what>'] [--session <name>] [--repeat | --each] [--min-gap <s>]
        romp watch --list
        romp watch --cancel <id>"
-    _w_cmd=""; _w_every=""; _w_timeout=""; _w_note=""; _w_sess=""; _w_list=0; _w_cancel=""; _w_repeat=""; _w_gap=""
+    _w_cmd=""; _w_every=""; _w_timeout=""; _w_note=""; _w_sess=""; _w_list=0; _w_cancel=""; _w_repeat=""; _w_each=""; _w_gap=""
     while [[ $# -gt 0 ]]; do
         case "$1" in
             --cmd)     shift; [[ $# -eq 0 || -z "$1" ]] && { echo "$_w_usage" >&2; exit 2; }; _w_cmd="$1"; shift ;;
@@ -1190,6 +1190,7 @@ if [[ "${1:-}" == "watch" ]]; then
             --list)    _w_list=1; shift ;;
             --cancel)  shift; [[ $# -eq 0 || -z "$1" ]] && { echo "$_w_usage" >&2; exit 2; }; _w_cancel="$1"; shift ;;
             --repeat)  _w_repeat=1; shift ;;
+            --each)    _w_repeat=1; _w_each=1; shift ;;
             --min-gap) shift; [[ $# -eq 0 || ! "$1" =~ ^[0-9]+$ ]] && { echo "$_w_usage" >&2; exit 2; }; _w_gap="$1"; shift ;;
             *)         echo "$_w_usage" >&2; exit 2 ;;
         esac
@@ -1234,16 +1235,20 @@ if sys.argv[5]: b["timeoutS"] = int(sys.argv[5])
 if sys.argv[6]: b["note"] = sys.argv[6]
 if sys.argv[7]: b["repeat"] = True
 if sys.argv[8]: b["gapS"] = int(sys.argv[8])
-print(json.dumps(b))' "$_w_cmd" "$_w_key" "$_w_who" "$_w_every" "$_w_timeout" "$_w_note" "$_w_repeat" "$_w_gap")"
+if sys.argv[9]: b["each"] = True
+print(json.dumps(b))' "$_w_cmd" "$_w_key" "$_w_who" "$_w_every" "$_w_timeout" "$_w_note" "$_w_repeat" "$_w_gap" "$_w_each")"
     _resp="$(_romp_post "romp watch" 15 /watch "$_payload")" || exit 1
     if [[ "$_resp" == *'"ok": true'* || "$_resp" == *'"ok":true'* ]]; then
         _wid="$(python3 -c 'import json,sys; print(json.loads(sys.argv[1])["watch"]["id"])' "$_resp" 2>/dev/null || true)"
         if [[ -z "$_w_repeat" ]]; then
             echo "romp watch: registered${_wid:+ ($_wid)} — one mail here when the condition holds or the timeout passes"
         elif [[ "$_resp" == *'"repeat": true'* ]]; then
-            echo "romp watch: registered${_wid:+ ($_wid)}, repeating — a mail here each time the condition comes to hold; romp watch --cancel ${_wid:-<id>} ends it"
+            _w_gap="$(python3 -c 'import json,sys; print(json.loads(sys.argv[1])["watch"]["gapS"])' "$_resp" 2>/dev/null || true)"
+            _w_when="each time the condition comes to hold"; [[ -n "$_w_each" ]] && _w_when="each time the check exits 0"
+            echo "romp watch: registered${_wid:+ ($_wid)}, repeating — a mail here $_w_when${_w_gap:+, at most one in ${_w_gap}s}; romp watch --cancel ${_wid:-<id>} ends it"
         else    # a kernel from before --repeat took it for an ordinary watch: one mail, and it would be gone
-            _romp_post "romp watch" 15 /watch "{\"cancel\": \"$_wid\"}" >/dev/null || true
+            _w_gone=""; [[ -n "$_wid" ]] && _w_gone="$(_romp_post "romp watch" 15 /watch "{\"cancel\": \"$_wid\"}" 2>/dev/null || true)"
+            [[ "$_w_gone" == *'"ok": true'* ]] || echo "romp watch: an ordinary watch may still stand, see romp watch --list" >&2
             echo "romp watch: refused — the running romp does not know --repeat yet; update and restart it" >&2
             exit 1
         fi
