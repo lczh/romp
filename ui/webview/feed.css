@@ -407,6 +407,7 @@ body { color-scheme: var(--color-scheme); }
      widened to side-by-side — an empty column with no caret to reopen it (the caret is stacked-only).
      Scoped, the side-by-side layout always shows every card; the persisted fold re-applies the moment
      the feed narrows back to one column. */
+  .feed-col.col-collapsed .feed-older { display: none; }
   .feed-col.col-collapsed .feed-col-list { display: none; }   /* folded: the header (chip + count) stands in */
   /* stacked, the columns read TOP-DOWN as Completed → Blocked (needs you) → Working by default (the
      user 2026-07-30, moving Completed up from the middle; supersedes the 2026-07-08 Blocked-first
@@ -548,6 +549,10 @@ body { color-scheme: var(--color-scheme); }
 .feed-sess-fold { flex: none; padding: 0 5px; margin-left: -2px; color: var(--dim); background: transparent;
   border: 0; font: inherit; font-weight: 400; line-height: 1; cursor: pointer; transition: color 0.12s ease; }
 .feed-sess-fold:hover, .feed-sess-fold:focus-visible { color: var(--fg); }
+/* the line the OLD finished cards stand behind (feed-older.ts): the fold's caret with its words, the whole width to tap, dim until wanted */
+.feed-older { display: block; width: 100%; padding: 5px 2px 6px; text-align: left; color: var(--dim); background: transparent; border: 0;
+  font: inherit; font-size: 0.86em; line-height: 1.3; cursor: pointer; transition: color 0.12s ease; }
+.feed-older:hover, .feed-older:focus-visible { color: var(--fg); }
 /* what the folded row stands in for. The header's other label size (0.74em) and dim, so the name stays the
    thing you read; drawn only while folded — expanded, the cards speak for themselves. */
 .feed-sess-foldn { flex: none; font-weight: 400; font-size: 0.72em; color: var(--dim); }
