@@ -18217,6 +18217,8 @@ def run_unblock(now=None, sessions_cap=PLAN_SESSIONS, concurrency=None, verbose=
                 asks = _asks_about(fsid, others)
                 if asks:
                     futs[ex.submit(_answered_elsewhere, fsid, str(path), asks, now)] = fsid
+            except OSError:
+                continue                                 # a store that does not read: the stage above has said so
             except Exception as e:
                 _log_judge_error("unblocker", fsid, "pass-crash", note="elsewhere: %r" % e)
         for fut in as_completed(futs):

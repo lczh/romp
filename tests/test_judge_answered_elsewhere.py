@@ -5,10 +5,14 @@ typed in the named session since the question counts, one look per new message, 
 Model stubbed; all fixtures synthetic."""
 import json
 import os
+import tempfile
 import unittest
 from unittest import mock
 
 from romp_load import load_source
+
+os.environ["XDG_STATE_HOME"] = tempfile.mkdtemp()
+os.environ.pop("ROMP_STATE_DIR", None)
 
 tb = load_source("unblocker_tests_for_elsewhere", os.path.join(os.path.dirname(os.path.realpath(__file__)), "test_judge_unblocker.py"))
 jd, NOW, T0, SID = tb.jd, tb.NOW, tb.T0, tb.SID
@@ -199,7 +203,7 @@ class Elsewhere(tb.UnblockerBase):
         real = jd._asks_about
         def some(fsid, others):
             if fsid == OTHER:
-                raise OSError("no such store")
+                raise ValueError("odd")
             return real(fsid, others)
         with mock.patch.object(jd, "_asks_about", some), mock.patch.object(jd, "_log_judge_error") as err:
             self.assertEqual(self.look(), 1)
