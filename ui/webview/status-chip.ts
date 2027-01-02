@@ -15,8 +15,9 @@ import { hostPartsNodes } from "./host-prefix";
 /** The kernel's chip states (its shared _session_chip derivation; render.ts imports the union from here since T322b, so
  *  the labels below are checked exhaustive over it at compile time). needsInput = a live permission/picker prompt (on
  *  YOU), renamed from the legacy "awaiting" (2026-08-15), which stays accepted for OLDER REMOTE KERNELS across
- *  federation; awaitingBg = idle main thread waiting on background work it dispatched (the user 2026-07-13). */
-export type ChipState = "working" | "ready" | "needsInput" | "awaiting" | "awaitingBg" | "idle" | "closed" | "compacting" | "clearing" | "blocked" | "retrying" | "interrupting" | "opening";
+ *  federation; awaitingBg = idle main thread waiting on background work it dispatched (the user 2026-07-13); needsLogin = idle
+ *  since a command of its was refused by a host whose login only the user can renew (kernel/login_watch.py, 2027-01-01). */
+export type ChipState = "working" | "ready" | "needsInput" | "awaiting" | "awaitingBg" | "idle" | "closed" | "compacting" | "clearing" | "blocked" | "retrying" | "interrupting" | "opening" | "needsLogin";
 
 /** The state words, sentence case (the user 2026-07-03: never ALL CAPS), one per chip state: a state added to the union
  *  without a word here fails to compile (the exhaustiveness main's render.ts map had, kept). */
@@ -27,6 +28,7 @@ export const CHIP_LABEL = {
   idle: "Idle", closed: "Closed", compacting: "Compacting", clearing: "Clearing", blocked: "API error",
   retrying: "API retrying…",   // a live session stalled on an API rate-limit/overload auto-retry (api 2026-06-23)
   interrupting: "Interrupting…",   // stop sent, turn not yet settled (the user 2026-07-02) — clears to READY on its own
+  needsLogin: "Waiting for your login",   // one word for why it does not move, and that it is on the user (2027-01-01)
   opening: "Opening…",             // spawned, transcript not on disk yet — the first record clears it (the user 2026-08-05)
 } satisfies Record<ChipState, string>;
 

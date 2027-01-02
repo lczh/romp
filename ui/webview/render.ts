@@ -6837,6 +6837,7 @@ function showTabTip(tab: HTMLElement, s: Session): void {
   // association learned on the footer is reproduced and the two cannot drift. Model and effort carry the colormap
   // rank; the permission mode is untinted on the footer too, and the backend carries no tone, so they stay plain.
   const rows: Array<[string, string, string?]> = [];
+  if (s.status.state === "needsLogin") rows.push([CHIP_LABEL.needsLogin, ""]);   // the ring's reason when no card has one
   if (s.status.needsYou) {   // the Needs-you count's phrase, reachable on hover in BOTH modes: the badge dot's own title is inert (pointer-events none), and ring mode shows no number at all
     const nc = typeof s.status.needsYouCount === "number" ? s.status.needsYouCount : 0;
     // the key already says the state, so the value drops the redundant "need you" and inherits the tip's foreground
@@ -7377,7 +7378,7 @@ function makeSkeletonTab(id: string): HTMLElement {
   // a cold tab draws the badge (appendTabAfterWidgets) but registers no hover tip, so the Needs-you phrase would
   // otherwise live in the badge's aria-label alone in badge mode and nowhere in ring mode; carry it in the native
   // title too, when the status needs you, from the one helper the badge dot and the rich-tip row read.
-  tab.title = (status && status.needsYou ? needsYouPhrase(typeof status.needsYouCount === "number" ? status.needsYouCount : 0) + ". " : "") + "Not loaded yet, click to load";
+  tab.title = (status && status.needsYou ? needsYouPhrase(typeof status.needsYouCount === "number" ? status.needsYouCount : 0) + ". " : "") + (status?.state === "needsLogin" ? CHIP_LABEL.needsLogin + ". " : "") + "Not loaded yet, click to load";
   const closeBtn = el("span", "tab-close");
   closeBtn.textContent = "×";
   // a live session: its ✕ routes through the same End-session confirm as a loaded tab; a DEAD one (the kernel's

@@ -45,6 +45,7 @@ test("needsInput maps to Needs you, and the legacy 'awaiting' name (an older rem
   for (const state of ["permission", "needsInput", "awaiting"]) assert.deepEqual(badgeFor({ state, live: true }), { label: "Needs you", bg: "#d946ef", fg: "#2a0a2a" }, state);   // a live lane: a dead one wears no badge
   assert.deepEqual(badgeFor({ state: "blocked", live: true }), { label: "API error", bg: "#C0392B", fg: "#ffffff" }, "the hard stop keeps the red");
   assert.equal(badgeFor({ state: "needsInput" }), null, "a lane that is not live wears no badge");
+  assert.equal(badgeFor({ state: "needsLogin", live: true, awaitingBg: "a command" }).label, "Waiting for your login", "on the user before what it dispatched");
 });
 
 test("an idle awaitingBg lane draws a full-thickness FADED stretch (0.4 alpha), not a thin dash (the user 2026-07-13)", () => {

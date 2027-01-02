@@ -604,7 +604,7 @@ class Shadow:
         settles them) and what its backend says of a compaction or a clear."""
         km = self.km
         return {"since": time.time(), "clicked": km._compact_clicked.get(sid), "interrupt": km._interrupt_clicked.get(sid),
-                "word": km._compacting_word(sid), "clearing": km._clearing_now(sid)}
+                "word": km._compacting_word(sid), "clearing": km._clearing_now(sid), "login": km._login_waits(sid) is not None}
 
     def launched(self, sid, tm):
         """The segment each command the backend lists was last seen started in (kernel._task_seg_cache): one whose launch has left the
@@ -616,17 +616,17 @@ class Shadow:
         """The question for a session's row, or a word for why there is none."""
         km, jd = self.km, self.jd
         clicks = (km._compact_clicked.get(sid), note["clicked"]), (km._interrupt_clicked.get(sid), note["interrupt"])
-        if (km._compacting_word(sid), km._clearing_now(sid)) != (note["word"], note["clearing"]) or any(a is not None and a != b for a, b in clicks):
+        if (km._compacting_word(sid), km._clearing_now(sid), km._login_waits(sid) is not None) != (note["word"], note["clearing"], note["login"]) or any(a is not None and a != b for a, b in clicks):
             return "raced"                                  # it came while the row was made: a click that is gone was settled by the row
         msg = self.tree(sid, str(path or ""), ps)
         if isinstance(msg, str):
             return msg
         full, _tops, handed = km._session_stamp_read(sid) if tm is not None else ((None,) * 4 + ((),), (), ())
         return dict(msg, want=None, ask=True, own=self.files(note["since"]),
-                    mem={"clicked": note["interrupt"], "state": str(jd.STATE), "launched": self.launched(sid, tm), "watches": [dict(w) for w in list(km._watches) if str(w.get("sid")) == sid],
+                    mem={"clicked": note["interrupt"], "state": str(jd.STATE), "launched": self.launched(sid, tm), "watches": km._watches_awaited(sid),
                          "prWatches": [dict(w) for w in list(km._pr_watches) if str(w.get("sid")) == sid]},
                     row={"now": now, "cmap": cmap, "naps": len(km._downtime), "live": tm, "lastT": last_t, "clicked": note["clicked"], "word": note["word"],
-                         "clearing": note["clearing"], "identities": {p: km._peer_identity(p) for p in {*full[4], *handed}}, "keys": list(row),
+                         "clearing": note["clearing"], "login": note["login"], "identities": {p: km._peer_identity(p) for p in {*full[4], *handed}}, "keys": list(row),
                          "row": {k: v for k, v in row.items() if k in ROW_GIVEN}})
 
     def row(self, note, sid, path, ps, tm, now, cmap, last_t, row):
@@ -1082,7 +1082,7 @@ class Shadow:
         # what the helpers know that no file says (helpers.rs)
         msg["mem"] = {"clicked": rec.clicked, "interrupting": bool(ctx["interrupting"]), "ask": json.loads(ctx["ask"]) if ctx["ask"] else None, "boot": km._STARTED, "closerOn": bool(jd.CLOSER_ON), "keyPresent": bool(km._auth_key_present()),
                       "usage": str(jd.STATE / "usage.json"), "state": str(jd.STATE), "launched": self.launched(sid, ctx["live_map"].get(sid)),
-                      "watches": [dict(w) for w in list(km._watches) if str(w.get("sid")) == sid],
+                      "watches": km._watches_awaited(sid),
                       "prWatches": [dict(w) for w in list(km._pr_watches) if str(w.get("sid")) == sid]}
         ids = [i for nd in (ctx["store"].get("nodes") or {}).values() if (i := nd.get("id")) in km._node_anchor_last]
         msg["mem"]["anchors"] = {i: rec.anchors[i] for i in ids if i in rec.anchors}

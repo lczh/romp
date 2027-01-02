@@ -105,6 +105,8 @@ test("executed: the spoken label says the chip's words whenever the row wears on
 test("executed: the pip and the state word follow tab-state.ts: on-you red, transient amber, closed struck, idle none", () => {
   assert.deepEqual(rowState({ state: "blocked", apiTooLong: true }), { pip: "blocked", state: "needs you: stopped on an API error", needsYou: true, waiting: false, closed: false });
   assert.equal(rowState({ state: "blocked" }).pip, "retrying", "a transient API error is the tab's amber, not red");
+  assert.deepEqual(rowState({ state: "needsLogin" }), { pip: "awaiting", state: "needs you: waiting for your login", needsYou: true, waiting: false, closed: false });
+  assert.equal(snapshotRow("web", { name: "web", status: { state: "needsLogin" } }, { needsInput: true }).chip?.text, "Waiting for your login", "the word for why, with a card filed or none");
   assert.deepEqual(rowState({ state: "retrying" }), { pip: "retrying", state: "API error, retrying on its own", needsYou: false, waiting: false, closed: false });
   assert.equal(rowState({ state: "awaiting" }).pip, "awaiting", "the legacy name an older remote kernel sends");
   assert.deepEqual(rowState({ state: "compacting" }), { pip: "compacting", state: "compacting", needsYou: false, waiting: false, closed: false });

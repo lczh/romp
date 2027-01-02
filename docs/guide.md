@@ -125,6 +125,10 @@ Cards sit in three columns:
 - <span class="romp-chip romp-chip-completed">Completed</span>: done, ready
   for you to review and clear.
 
+Finished cards you never cleared fold away after a week: one line under the
+**Completed** header says how many, and a click shows them. They are not cleared,
+and the column's number still counts them.
+
 ![The feed's three columns, with the cues on a card](assets/guide/feed-annotated.png){ width="100%" }
 
 <span class="romp-btn">Background</span> is why the agent is taking the action,

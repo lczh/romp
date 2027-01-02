@@ -81,6 +81,8 @@ test("executed: tabRingId: the magenta ring for the feed's needs-you verdict in 
   assert.equal(tabRingId({ state: "idle", needsYou: true }), "ring-waiting-on-you");
   // …and the case the ask is for: it asked and went ON WORKING (or waits on background work) — the ring shows anyway
   assert.equal(tabRingId({ state: "working", needsYou: true }), "ring-waiting-on-you", "working does not hide an ask");
+  assert.equal(tabRingId({ state: "needsLogin" }), "ring-waiting-on-you", "waiting for the user's login needs them with no card filed");
+  assert.equal(sectionPip([{ state: "ready" }, { state: "needsLogin" }]), "ask", "…and a folded group says so");
   assert.equal(tabRingId({ state: "awaitingBg", needsYou: true }), "ring-waiting-on-you", "nor does awaiting background work");
   assert.equal(tabRingId({ state: "compacting", needsYou: true }), "ring-waiting-on-you", "nor a context operation in flight");
   // the amber retrying ring gives way to the ask (the ask is on you; the retry is not): the order, not the CSS
@@ -138,11 +140,11 @@ test("executed: sectionPip: a hidden member's card that needs you is magenta, be
   assert.equal(sectionPip([{ state: "retrying" }], off("ring-retrying")), null, "the only lit ring switched off: null");
   assert.equal(sectionPip([{ state: "working", needsYou: true }], off("ring-waiting-on-you")), "working", "magenta off: the working dot is the state's, not a ring's, and stays");
   assert.equal(sectionPip([{ state: "working" }], off("ring-needs-you", "ring-waiting-on-you", "ring-retrying")), "working");
-  assert.match(SECTION_PIP_TITLE.ask, /a card that needs you/);
-  assert.equal(SECTION_PIP_TITLE_MANY.ask(2), "2 sessions in this group have a card that needs you");
+  assert.match(SECTION_PIP_TITLE.ask, /needs you/);
+  assert.equal(SECTION_PIP_TITLE_MANY.ask(2), "2 sessions in this group need you");
   assert.doesNotMatch(SECTION_PIP_TITLE_MANY.ask(2), /\ba session\b| is | has /, "the counted phrase is plural throughout");
-  assert.equal(sectionPipTitle("ask", ["api"]), "a session in this group has a card that needs you: api");
-  assert.equal(sectionPipTitle("ask", ["api", "web"]), "2 sessions in this group have a card that needs you: api, web");
+  assert.equal(sectionPipTitle("ask", ["api"]), "a session in this group needs you: api");
+  assert.equal(sectionPipTitle("ask", ["api", "web"]), "2 sessions in this group need you: api, web");
 });
 
 test("executed: the pip's tooltip names the members by the ring their tab wears under the switches — a working session with an ask is named under both kinds", () => {

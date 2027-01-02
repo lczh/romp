@@ -44,7 +44,7 @@ const OPEN_TOP = "Wire the notes-api health route";
 // well as in the typecheck (RESTART_INTERRUPTS is `satisfies Record<ChipState, boolean>`).
 const CHIP_STATES = (fs.readFileSync(path.join(UI, "status-chip.ts"), "utf8").match(/export type ChipState = ([^;]+);/) || ["", ""])[1]
   .split("|").map((t) => t.trim().replace(/^"|"$/g, "")).filter(Boolean);
-const COSTS = ["working", "compacting", "needsInput", "awaiting", "retrying", "awaitingBg"];
+const COSTS = ["working", "compacting", "needsInput", "awaiting", "retrying", "awaitingBg", "needsLogin"];
 const FREE = ["interrupting", "clearing", "blocked", "ready", "idle", "closed", "opening"];
 
 test("every chip state has a decided answer, and a restart interrupts exactly the ones with a turn in flight (working, compacting, paused on a prompt, riding an API retry) or background work it dispatched", () => {

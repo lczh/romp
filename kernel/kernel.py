@@ -56,6 +56,7 @@ cm = load_source("romp_colormap", HERE / "colormap.py")  # age → recency tint
 pal = load_source("romp_palette", HERE / "palette.py")  # session-identity palettes (selectable)
 sb = load_source("romp_session_backend", HERE / "session_backend.py")  # the SessionBackend ABC
 lg = load_source("romp_logins", HERE / "logins.py")  # stored Claude logins (T346): the registry beside the machine's own login
+lgw = load_source("romp_login_watch", HERE / "login_watch.py")   # the logins only the user can renew, and who waits for one
 rsh = load_source("romp_rust_shadow", HERE / "rust_shadow.py")   # the Rust read side's shadow (STATE/rust-shadow, off by default)
 rtr = load_source("romp_rust_tree", HERE / "rust_tree.py")   # the parsed transcript from there, compared (STATE/rust-tree, off by default)
 gcf = load_source("romp_gc_freeze", HERE / "gc_freeze.py")  # Road B for #1735: freeze the loaded decoded heap out of the collector's walk
@@ -13647,7 +13648,7 @@ def _auto_resume_session_retry(now, live_map):
         if _last_human_msg_t(session["turns"]) <= floor:
             continue                                      # user hasn't re-engaged since the stop → still hands-off
         chip = _session_chip(sid, path, session, live_map.get(sid), now)
-        if chip in ("ready", "idle", "needsInput", "awaitingBg", "closed"):   # re-engaged turn settled clean → the message went through
+        if chip in ("ready", "idle", "needsInput", "needsLogin", "awaitingBg", "closed"):   # re-engaged turn settled clean → the message went through
             if _clear_session_retry_suppress(sid):
                 changed = True
                 sys.stderr.write("retry-suppress: re-armed session %s — a successful turn landed\n" % sid)
@@ -19350,6 +19351,8 @@ def _auto_nudge_session(s, now, live_map, nudged, waitfor, alive_ids=None, wake_
     # ("nudge got called after compact" — the user 2026-07-06).
     if st in _NEEDS_INPUT_STATES or st == "compacting" or _compacting_now(sid):
         return "needs-input"
+    if _login_waits(sid):                            # stopped until the user logs in to a host again: a nudge would only be refused there too
+        return "needs-login"
     if _answers_owed(sid):                           # the user's answer is on its way to it (_answers_tick): a check now would ask about what is settled
         return "answer-owed"
     if _api_error(s["path"]):                        # stopped on an API error → not orphaned
@@ -31550,6 +31553,17 @@ WATCH_MAX = 200               # registration cap — a runaway loop's backstop, 
 _watches = []                 # [{id, cmd, every, timeoutS, sid, note, at} + runtime {_next, _ran}]
 _watch_lock = threading.Lock()
 _WATCH_KEYS = ("id", "cmd", "every", "timeoutS", "sid", "note", "at", "soft")
+# A REPEATING watch (the user 2027-01-01: a manager armed the same watch by hand six times in a day): it stays after its mail, for a week
+# unless told otherwise. Two kinds, for two kinds of check. `--repeat`: the check says whether a condition HOLDS; one mail each time it
+# comes to hold, quiet while it goes on holding. `--each`: the check says whether there is NEWS, each piece once (a script that keeps what
+# it has told); every exit 0 is a mail, and it is not run while no mail could go, or the news would be lost. Nobody waits for it, so it is no part of what a session awaits (_watch_awaiting): a session that only keeps one is Ready.
+WATCH_REPEAT_TIMEOUT = 7 * 24 * 3600
+WATCH_REPEAT_GAP = 600        # between two of its mails, at least: each wakes the session
+WATCH_REPEAT_MIN_GAP = 60
+WATCH_REPEAT_BAD = 3          # looks in a row at which its command could not run at all: it says so and ends, never silently blind for a week
+WATCH_REPEAT_MAX = 366 * 24 * 3600
+WATCH_CANT_TELL = 75          # a check's own "I cannot tell now"; so are a signal's codes and ssh's 255 (_watch_repeat_look)
+_WATCH_REPEAT_KEYS = ("repeat", "each", "gapS", "held", "mailedAt", "fired", "saidAt", "owed")      # a one-shot row is written without them, as ever
 
 
 def _watches_load():
@@ -31573,13 +31587,17 @@ def _watches_load():
         sys.stderr.write("romp-kernel: re-armed %d generic watch(es)\n" % len(_watches))
 
 
+def _watch_row(r):
+    """A watch as it is written and listed."""
+    return {k: r.get(k) for k in _WATCH_KEYS + (_WATCH_REPEAT_KEYS if r.get("repeat") else ())}
+
+
 def _watches_save():
-    with _watch_lock:
-        rows = [{k: r.get(k) for k in _WATCH_KEYS} for r in _watches]
-    try:
-        _atomic_write(WATCH_FILE, json.dumps(rows))
-    except Exception:
-        sys.stderr.write("watches save: %s\n" % traceback.format_exc())
+    with _watch_lock:                             # written under it: two saves landing in the other order brought a cancelled watch back at the next start
+        try:
+            _atomic_write(WATCH_FILE, json.dumps([_watch_row(r) for r in _watches]))
+        except Exception:
+            sys.stderr.write("watches save: %s\n" % traceback.format_exc())
 
 
 # ── NOTICE CARDS (T370, plans/notice-cards.md; issue #1750) ──────────────────────────────────────────────────────────
@@ -32921,9 +32939,10 @@ def _deliver_text(sid, text, plain=False):
     return True, "", bool(res)
 
 
-def add_watch(cmd, sid, every=None, timeout_s=None, note="", now=None):
+def add_watch(cmd, sid, every=None, timeout_s=None, note="", now=None, repeat=False, gap_s=None, each=False):
     """Register a generic watch. Returns (row, error): the persisted row on success, else a
-    human-readable refusal — loud, never a silent drop."""
+    human-readable refusal — loud, never a silent drop. `repeat`, `each`: it stays after its mail (WATCH_REPEAT_TIMEOUT above)."""
+    repeat = repeat or each
     cmd = str(cmd or "").strip()
     if not cmd:
         return None, "a watch needs a command (the predicate: exit 0 = condition met)"
@@ -32934,9 +32953,14 @@ def add_watch(cmd, sid, every=None, timeout_s=None, note="", now=None):
     except Exception:
         return None, "every must be seconds (a number)"
     try:
-        timeout_s = max(every, int(timeout_s)) if timeout_s else WATCH_DEFAULT_TIMEOUT
+        timeout_s = max(every, int(timeout_s)) if timeout_s else WATCH_REPEAT_TIMEOUT if repeat else WATCH_DEFAULT_TIMEOUT
+        timeout_s = min(timeout_s, WATCH_REPEAT_MAX) if repeat else timeout_s
     except Exception:
         return None, "timeout must be seconds (a number)"
+    try:
+        gap_s = max(WATCH_REPEAT_MIN_GAP, int(gap_s)) if gap_s is not None else WATCH_REPEAT_GAP
+    except Exception:
+        return None, "the gap between mails must be seconds (a number)"
     with _watch_lock:
         if len(_watches) >= WATCH_MAX:
             return None, "too many watches are registered (%d) — cancel some first" % WATCH_MAX
@@ -32945,9 +32969,11 @@ def add_watch(cmd, sid, every=None, timeout_s=None, note="", now=None):
                "sid": str(sid), "note": str(note or "")[:200],
                "at": int(now if now is not None else time.time()),
                "soft": False, "_next": 0, "_ran": False}
+        if repeat:
+            row.update(repeat=True, each=bool(each), gapS=gap_s, held=False, mailedAt=0, fired=0, saidAt=0, owed=None)
         _watches.append(row)
     _watches_save()
-    return {k: row[k] for k in _WATCH_KEYS}, None
+    return _watch_row(row), None
 
 
 def cancel_watch(wid):
@@ -32962,7 +32988,13 @@ def cancel_watch(wid):
 
 def list_watches():
     with _watch_lock:
-        return [{k: r.get(k) for k in _WATCH_KEYS} for r in _watches]
+        return [_watch_row(r) for r in _watches]
+
+
+def _watches_awaited(sid):
+    """The watches this session waits for: a repeating one is nobody's wait."""
+    with _watch_lock:
+        return [dict(r) for r in _watches if str(r.get("sid")) == str(sid) and not r.get("repeat")]
 
 
 def _watch_awaiting(sid):
@@ -32979,8 +33011,7 @@ def _watch_awaiting(sid):
     predicate as `detail`; a PR watch has no cancel path (nothing retires a pr-watch early today), so
     it carries no watchId and the box offers no button for it."""
     sid = str(sid)
-    with _watch_lock:
-        rows = [dict(r) for r in _watches if str(r.get("sid")) == sid]
+    rows = _watches_awaited(sid)
     prs = [dict(r) for r in _pr_watches if str(r.get("sid")) == sid]   # tick-thread idiom: copy, no lock
     descs, items = [], []
     for r in rows:
@@ -33016,14 +33047,32 @@ def _watch_notice(kind, row, detail=""):
     watch service, like the pr-watch and restart notices). PURE for the voice test. The session's
     own `note` leads when present — the user's words for what they were waiting on."""
     what = row.get("note") or ("`%s`" % str(row.get("cmd") or "")[:120])
+    again = bool(row.get("repeat"))
     gist = {"met": "the condition it was watching now holds", "timeout": "a watch timed out without holding",
             "soft": "still watching past the requested bound"}.get(kind, "a watch command could not run")
     if kind == "met":
         body = ("[romp] The condition you asked romp to watch now HOLDS: %s. This watch is done."
-                % what)
+                % what) if not again else \
+               (("[romp] The check you asked romp to keep running has something NEW: %s. This watch stays: it mails each time its check "
+                 "exits 0, at most once in %s, for another %s. `romp watch --cancel %s` ends it." if row.get("each") else
+                 "[romp] The condition you asked romp to watch now HOLDS: %s. This watch stays: it mails again once the condition has "
+                 "cleared and holds anew, at most once in %s, for another %s. `romp watch --cancel %s` ends it.")
+                % (what, _fmt_span_s(int(row.get("gapS") or 0)), _fmt_span_s(max(0, int(detail[1]))), row.get("id") or "?"))
+        detail = detail[0] if again else detail
         tail = (detail or "").strip()
         if tail:
             body += "\n\nThe check's last output:\n" + tail[:800]
+    elif kind == "end":     # a repeating watch's time is up
+        gist = "a standing watch has come to its end"
+        fired, blind = int(row.get("fired") or 0), int(detail or 0) - max(int(row.get("saidAt") or 0), int(row.get("at") or 0))
+        body = "[romp] The standing watch on %s has come to its end after %s. It mailed you %s." % (what, _fmt_span_s(int(row.get("timeoutS") or 0)), {0: "never", 1: "once"}.get(fired, "%d times" % fired))
+        if blind >= 86400:
+            body += " Its check has not been able to tell for the last %s." % _fmt_span_s(blind)
+        body += " Register it again with `romp watch %s` if you still want it." % ("--each" if row.get("each") else "--repeat")
+    elif kind == "broken":
+        gist = "a standing watch can no longer run"
+        body = ("[romp] The standing watch on %s can no longer run its check (%s), so it has ended. Fix the command and register it again."
+                % (what, detail or "exec failed"))
     elif kind == "timeout":
         body = ("[romp] romp gave up watching after %s: %s never held (the check kept saying not-yet). "
                 "This watch is done — re-register with `romp watch` if you still need it."
@@ -33036,11 +33085,93 @@ def _watch_notice(kind, row, detail=""):
                    _fmt_span_s(WATCH_DEFAULT_TIMEOUT), row.get("id") or "?"))
     else:   # execfail — the first run could not even execute
         body = ("[romp] The watch command could not run at all (%s): %s. This watch was dropped — "
-                "fix the command and re-register with `romp watch`."
-                % (detail or "exec failed", what))
+                "fix the command and re-register with `romp watch%s`."
+                % (detail or "exec failed", what, " --each" if row.get("each") else " --repeat" if again else ""))
     # same marker discipline as the pr-watch notice above (T130); the gist closes the prose line, the tail stays last
     body += _romp_gist(gist)
     return body + "\n\n<!-- romp-injected --><!-- romp-system --><!-- romp-tag: watch -->"
+
+
+LOGIN_PASS_S = 15
+_login_watch = [None]          # the one LoginWatch, over the state root it was made for
+_login_watch_lock = threading.Lock()
+
+
+def _logins():
+    """The logins watched (kernel/login_watch.py), read from STATE/login-watch.json on the first ask."""
+    p = jd.STATE / "login-watch.json"
+    w = _login_watch[0]
+    if w is None or w.path != p:
+        with _login_watch_lock:                       # one of them: a second would lose what the first was told
+            w = _login_watch[0]
+            if w is None or w.path != p:
+                w = _login_watch[0] = lgw.LoginWatch(p)
+    return w
+
+
+def _login_waits(sid):
+    """The host whose login this session is stopped for, or None: a tab's word, which no fault here may take down."""
+    try:
+        return _logins().waits(str(sid))
+    except Exception:
+        return None
+
+
+def _login_live():
+    """The live sessions and the running comment threads: a thread is stopped by the same login."""
+    return [*_live_map(), *Sessions.thread_live()]
+
+
+def _login_listing():
+    live = set(_login_live())
+    return [dict(r, waiting=[_name_of(s) or s[:8] for s in r["waiting"] if s in live]) for r in _logins().listing()]
+
+
+def _login_sessions():
+    rows = {r["sid"]: r["path"] for r in _sessions(int(time.time()))}
+    regs = {sid: _thread_reg(sid) or {} for sid in _login_live()}
+    return {sid: (str(p), _spend_fork_floor(g)) for sid, g in regs.items() if not g.get("forkOf") and (p := rows.get(sid) or _path_of(sid))}   # (a fork not written to yet has its parent's)
+
+
+def _login_bell(host=""):
+    """Does a login's end ring? Where anything would: under the master bell, or any live session's own."""
+    return _notify_all_on() or any(_notify_session_effective(sid) for sid in _live_map())
+
+
+def _login_tell(sid, text):
+    """One waiting session told that the login is back: a watch's mail, by the same door and with the same marks."""
+    return _pr_watch_deliver(sid, text + _romp_gist("a login it was waiting for is back") + "\n\n<!-- romp-injected --><!-- romp-system --><!-- romp-tag: watch -->")
+
+
+def _login_alert(host):
+    """A login ended: one notice on this desktop and on this machine's phones (its tag names the host: two that end together are two)."""
+    if not _login_bell():
+        return
+    title, body = _notify_title("log in to %s" % host, needs_you=True), "The connection ended. Once you log in again, romp tells every session that was stopped by it."
+    _system_notify(title, body)
+    _push_notify(title, body, "", kind="login:" + host)
+
+
+def _login_changed():
+    """Who waits has changed: the tabs' words follow."""
+    _mark_views_dirty()
+    _push_soon()
+
+
+def _login_tick(now):
+    w = _logins()
+    if w.rows:
+        w.tick(now, _login_sessions, _login_tell, _login_alert, _login_changed)
+
+
+def _login_loop():
+    """The logins' own thread: a check that hangs (a stopped ssh answers nothing for five seconds) may not hold up the tunnels."""
+    while not _LOOPS_STOP.is_set():
+        try:
+            _login_tick(time.time())
+        except Exception:
+            sys.stderr.write("login watch: %s\n" % traceback.format_exc())
+        _LOOPS_STOP.wait(LOGIN_PASS_S)
 
 
 def _fmt_span_s(s):
@@ -33095,6 +33226,54 @@ def _watch_run(cmd):
             pass
 
 
+def _watch_repeat_look(r, now):
+    """One look at a repeating watch: True when it is over."""
+    every, left = int(r.get("every") or WATCH_DEFAULT_EVERY), int(r.get("at") or 0) + int(r.get("timeoutS") or WATCH_REPEAT_TIMEOUT) - now
+    r["_next"] = now + every
+    if left <= 0:
+        if _pr_watch_deliver(r["sid"], _watch_notice("end", r, now)):
+            return True
+        if now - r.setdefault("_endAt", now) < 3600:         # an hour of tries from the first
+            return False
+        sys.stderr.write("romp-kernel: watch %s dropped — its notices would not deliver\n" % r.get("id"))
+        return True
+    if _pr_watch_end_marker(r["sid"]) is True:
+        sys.stderr.write("romp-kernel: watch %s dropped — its session has ended\n" % r.get("id"))
+        return True
+    if r.get("owed"):                                        # news its check will not give twice, in a mail that was not taken
+        if _pr_watch_deliver(r["sid"], r["owed"]):
+            r["owed"] = None
+            _watches_save()
+        return False
+    if not r.get("held") and ((r.get("mailedAt") and 0 <= now - r["mailedAt"] < int(r.get("gapS") or WATCH_REPEAT_GAP))
+                              or any("--cancel %s`" % r.get("id") in str(op[1:2]) for op in list(_pending_ops.get(str(r["sid"])) or ()))):
+        return False                                         # no mail could go now (the gap, or its last still waits to be taken): a check that tells a thing once is not asked
+    code, out = _watch_run(r["cmd"])
+    first, r["_ran"] = not r.get("_ran"), True
+    with _watch_lock:
+        if r not in _watches:
+            return True                                      # cancelled while its check ran
+    if code in (126, 127):
+        r["_bad"] = r.get("_bad", 0) + 1
+        return (first or r["_bad"] >= WATCH_REPEAT_BAD) and _pr_watch_deliver(r["sid"], _watch_notice("execfail" if first else "broken", r, out or ("exit %s" % code)))
+    if code is None or code < 0 or code > 128 or code == WATCH_CANT_TELL:
+        return False                                         # it ran too long, was killed, could not reach its host (ssh: 255) or says it cannot tell: what it said last stands
+    r["_bad"] = 0
+    save = now - (r.get("saidAt") or 0) >= 3600              # kept to the hour: the end mail says so when its check has been blind
+    r["saidAt"] = int(now) if save else r["saidAt"]
+    if code != 0:
+        save, r["held"] = save or bool(r.get("held")), False
+    elif not r.get("held"):
+        text = _watch_notice("met", r, (out, left))
+        taken = _pr_watch_deliver(r["sid"], text)
+        if taken or r.get("each"):
+            r.update(held=not r.get("each"), mailedAt=int(now), fired=int(r.get("fired") or 0) + 1, owed=None if taken else text)
+            save = True                                      # at once: a restart must not repeat the mail
+    if save:
+        _watches_save()
+    return False
+
+
 def _watch_tick(now):
     """One supervisor-pass sweep (rate-gated per row) — the pr-watch pump's twin.
 
@@ -33113,6 +33292,10 @@ def _watch_tick(now):
     changed = False
     for r in rows:
         if now < r.get("_next", 0):
+            continue
+        if r.get("repeat"):
+            if _watch_repeat_look(r, now):
+                done.append(r)
             continue
         every = int(r.get("every") or WATCH_DEFAULT_EVERY)
         born = int(r.get("at") or 0)
@@ -44887,7 +45070,7 @@ def _chat_build_sig(sess, tm=None, now=None, live_map=None, deps=None):
         except Exception:
             _qmeta = None
         sig.append((_bc, _clearing_now(sid), queued, _qmeta,
-                    _queue_recallable(be, sid) if hasattr(be, "unqueue") else None, _launch_error(sid)))
+                    _queue_recallable(be, sid) if hasattr(be, "unqueue") else None, _launch_error(sid), _login_waits(sid)))
         # ops: the ops parked for this session while it compacts or is held (the kernel FIFO), by value.
         ops = tuple(tuple(o) for o in (_pending_ops.get(sid) or ()))
         sig.append(ops)
@@ -46077,6 +46260,9 @@ def _session_chip(sid, path, session, tm, now):
             # its OWN state, no longer folded into "working" (the user 2026-07-13, who wanted to differentiate working
             # from awaiting) — the chip says Awaiting in the await-green color, the tab/feed dots match, and the
             # timeline badge recolors, all off this one shared value. (needsInput above = a live prompt on YOU — renamed from the legacy chip state "awaiting" 2026-08-15, which collided with this state's name.)
+            # …and idle because a host refused it until the user logs in again: on the user, so it goes before what it
+            # dispatched (kernel/login_watch.py, 2027-01-01)
+            "needsLogin" if _login_waits(sid) else
             "awaitingBg" if awaiting_why else "ready")
 
 
@@ -67410,6 +67596,7 @@ def _light_status(sid, path, tm, now):
             "needsInput" if st in _NEEDS_INPUT_STATES else
             "retrying" if st == "retrying" else
             "working" if working else
+            "needsLogin" if _login_waits(sid) else
             "awaitingBg" if aw else "ready")
     since = tm.get("since")
     tries, next_at = _retry_gate_state(sid)
@@ -92267,7 +92454,7 @@ class Handler(BaseHTTPRequestHandler):
             if p == "/watches":
                 # the registered generic watches, for `romp watch --list` — AUTHED (rows carry
                 # user-written commands; nothing here is exempt-safe like the bare /busy count)
-                return self._send(200, json.dumps({"watches": list_watches()}), "application/json",
+                return self._send(200, json.dumps({"watches": list_watches(), "logins": _login_listing()}), "application/json",
                                   cache="no-cache")
             if p == "/views":                             # the session-views blob (active view, hidden set,
                 # tags) for scripts/agents: the read half of POST /tag, AND the remote-poll source of
@@ -94044,7 +94231,8 @@ class Handler(BaseHTTPRequestHandler):
                 # cadence; exit 0 = the condition holds → one [romp] mail to the session and the
                 # watch retires; a timeout mails the giving-up notice (never a silent dead loop).
                 # Body: {"cmd": "...", "id"|"name": <session>, "every"?: s, "timeoutS"?: s,
-                # "note"?: "..."} — or {"cancel": <watch id>} to retire one early.
+                # "note"?: "...", "repeat"?: true (it stays after its mail), "each"?: true (so too, every exit 0 a mail), "gapS"?: s between two of its mails}
+                # — or {"cancel": <watch id>} to retire one early.
                 b, berr = _json_object_body(raw_body)
                 if berr:
                     return self._send(400, json.dumps({"ok": False, "error": berr}), "application/json")
@@ -94062,8 +94250,10 @@ class Handler(BaseHTTPRequestHandler):
                 if not tsid:
                     return self._send(200, json.dumps({"ok": False, "error":
                         'no session answers to "%s"' % who}), "application/json")
-                row, err = add_watch(b.get("cmd"), tsid, every=b.get("every"),
-                                     timeout_s=b.get("timeoutS"), note=b.get("note"))
+                again, err = _as_bool(b.get("repeat"), "repeat")
+                each, err = (None, err) if err else _as_bool(b.get("each"), "each")
+                row, err = (None, err) if err else add_watch(b.get("cmd"), tsid, every=b.get("every"), timeout_s=b.get("timeoutS"),
+                                                             note=b.get("note"), repeat=again, gap_s=b.get("gapS"), each=each)
                 if err:
                     return self._send(200, json.dumps({"ok": False, "error": err}), "application/json")
                 resp = {"ok": True, "watch": row}
@@ -94071,6 +94261,21 @@ class Handler(BaseHTTPRequestHandler):
                 if hint:
                     resp["hint"] = hint
                 return self._send(200, json.dumps(resp), "application/json")
+            if u.path == "/watch-login":
+                # Watch a host's shared ssh connection, which only the user can open again (kernel/login_watch.py).
+                # Body: {"host": <ssh alias>}, or {"host": …, "off": true} to stop.
+                b, berr = _json_object_body(raw_body)
+                if berr:
+                    return self._send(400, json.dumps({"ok": False, "error": berr}), "application/json")
+                host = str(b.get("host") or "").strip()
+                if b.get("off"):
+                    ok, err = _logins().drop(host), "no login by that name is watched (see `romp watch-login`)"
+                else:
+                    row, err = _logins().add(host)
+                    ok = row is not None
+                if ok:
+                    _login_changed()
+                return self._send(200, json.dumps({"ok": True, "logins": _login_listing(), "bell": _login_bell()} if ok else {"ok": False, "error": err}), "application/json")
             if u.path == "/pane":
                 # Define or remove a DATA-DEFINED PANE (plans/panes-as-data.md, phase one): door two of define_pane, in /board's
                 # shape. Body: the definition itself, or {"remove": <id>}. 400 for a malformed body; 200 {"ok": false, "error"}
@@ -97502,6 +97707,8 @@ def main():
     threading.Thread(target=_ensure_postal_bus, daemon=True).start()   # a sessionless machine still needs its bus
     threading.Thread(target=_tunnel_supervisor, daemon=True).start()   # keep ssh tunnels alive + poll host↔sid map
     srv = _LoopbackServer((BIND, PORT), Handler)      # no reverse lookup at the bind (the class's docstring)
+    threading.Thread(target=_login_loop, daemon=True).start()          # the logins only the user can renew (`romp watch-login`); once the port is ours: two
+    #                                                                    kernels at once would each give the notice and the word that it is back
     _persist_serve_port(srv.server_address[1])     # the port record the Obsidian panel posts to, written
     #                                                once the bind SUCCEEDED (a failed bind leaves no lie)
     url = "http://127.0.0.1:%d" % PORT
