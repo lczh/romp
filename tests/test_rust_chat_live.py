@@ -252,6 +252,7 @@ class ThroughThePush(op.Board):
         came, frames = cycle("two"); self.assertEqual(came, {"live fold": 1}); self.assertTrue(until(lambda: sid not in kern._built_chat)); self.assertIn("an old row", json.dumps(frames), "the page was sent it: that is the fault")
         came, frames = cycle(); self.assertEqual(len(frames), 1, "and the next push draws the chat anew"); self.assertNotIn("an old row", json.dumps(frames)); self.assertIn(kept[at]["uuid"], [e.get("uuid") for e in frames[0]["events"]])
         came, frames = cycle(); self.assertEqual(frames, [], "once"); self.assertEqual(cycle("three")[0], {"live same": 1})
+        self.assertTrue(until(lambda: sh.n["status same"] >= 4)); self.assertEqual([k for k in sh.n if k.startswith("status ") and k != "status same"], [], "and its status each time (test_rust_chat_status.py)")
 
 
 if __name__ == "__main__":

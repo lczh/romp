@@ -51,6 +51,9 @@ ROW_EXTRAS = frozenset(("spacePaths", "pathLinks", "pathPreview", "pathPreviewWh
 AGENT_STAMPS = frozenset(("agentId", "agentSteps", "stepsTotal", "agentGist", "agentRunning", "output", "isError"))      # of an agent's call, by _stamp_agents
 # of a timeline row: what the kernel's memory or another lane has, and what the lane's own part (`lane`) made already
 ROW_GIVEN = frozenset(("id", "name", "live", "color", "backend", "modelPending", "compactions", "branch", "hideFromFeed", "postalServiceOff", "notify", "notifyRaw"))
+# the cards under an open chat's rows that its status decides, in their order; and of the status what only the kernel or a backend knows: it goes along as it stands
+LIVE_CARDS = ("compacting", "clearing", "reconnecting", "retrying", "apiError")
+STATUS_GIVEN = ("needsYou", "notices", "retrySuppressed", "spendStill", "fastCapable", "authBoth", "authAvail", "authAcct", "modelPending")
 UNSETTLED = ("unsettled",)          # in a key, for a file read before its identity was taken: it matches nothing, so the next build derives again
 # the kernel's helpers whose answers the port reads from the snapshot: name -> (its key there, where its session id stands:
 # an argument's index, "path" for a transcript path, "row" for a session row). tools/rust-spike/dump_world.py has the same table.
@@ -612,22 +615,29 @@ class Shadow:
         seen = self.km._task_seg_cache
         return {t: at[0] for x in (tm or {}).get("bgTasks") or () if isinstance(x, dict) and (t := x.get("toolUseId")) and (at := seen.get((sid, t)))}
 
-    def asks_row(self, note, sid, path, ps, tm, now, cmap, last_t, row):
-        """The question for a session's row, or a word for why there is none."""
+    def known(self, note, sid, tm, now, cmap):
+        """What only the kernel's memory says of a session, for its row and for its chat's status: what goes beside the question, and the
+        question's first fields. None where a click or another word of its backend came since `note` (row_begin)."""
         km, jd = self.km, self.jd
         clicks = (km._compact_clicked.get(sid), note["clicked"]), (km._interrupt_clicked.get(sid), note["interrupt"])
         if (km._compacting_word(sid), km._clearing_now(sid), km._login_waits(sid) is not None) != (note["word"], note["clearing"], note["login"]) or any(a is not None and a != b for a, b in clicks):
-            return "raced"                                  # it came while the row was made: a click that is gone was settled by the row
+            return None                                     # it came while the row was made: a click that is gone was settled by the row
+        full, _tops, handed = km._session_stamp_read(sid) if tm is not None else ((None,) * 4 + ((),), (), ())
+        return {"own": self.files(note["since"]),
+                "mem": {"clicked": note["interrupt"], "state": str(jd.STATE), "launched": self.launched(sid, tm), "watches": km._watches_awaited(sid),
+                        "prWatches": [dict(w) for w in list(km._pr_watches) if str(w.get("sid")) == sid]}}, \
+               {"now": now, "cmap": cmap, "naps": len(km._downtime), "live": tm, "clicked": note["clicked"], "word": note["word"],
+                "clearing": note["clearing"], "login": note["login"], "identities": {p: km._peer_identity(p) for p in {*full[4], *handed}}}
+
+    def asks_row(self, note, sid, path, ps, tm, now, cmap, last_t, row):
+        """The question for a session's row, or a word for why there is none."""
+        known = self.known(note, sid, tm, now, cmap)
+        if known is None:
+            return "raced"
         msg = self.tree(sid, str(path or ""), ps)
         if isinstance(msg, str):
             return msg
-        full, _tops, handed = km._session_stamp_read(sid) if tm is not None else ((None,) * 4 + ((),), (), ())
-        return dict(msg, want=None, ask=True, own=self.files(note["since"]),
-                    mem={"clicked": note["interrupt"], "state": str(jd.STATE), "launched": self.launched(sid, tm), "watches": km._watches_awaited(sid),
-                         "prWatches": [dict(w) for w in list(km._pr_watches) if str(w.get("sid")) == sid]},
-                    row={"now": now, "cmap": cmap, "naps": len(km._downtime), "live": tm, "lastT": last_t, "clicked": note["clicked"], "word": note["word"],
-                         "clearing": note["clearing"], "login": note["login"], "identities": {p: km._peer_identity(p) for p in {*full[4], *handed}}, "keys": list(row),
-                         "row": {k: v for k, v in row.items() if k in ROW_GIVEN}})
+        return dict(msg, want=None, ask=True, **known[0], row=dict(known[1], lastT=last_t, keys=list(row), row={k: v for k, v in row.items() if k in ROW_GIVEN}))
 
     def row(self, note, sid, path, ps, tm, now, cmap, last_t, row):
         """A session's row on the timeline as Python made it, for the other side to make too: compared, never sent to a page."""
@@ -809,6 +819,7 @@ class Shadow:
         self.chat_raced = 0                                 # comparisons in a row that something moved under
         self.live_note, self.live_at, self.live_over, self.healed = None, -1e9, False, {}      # an open chat's rows to compare (live_due); until when
         #                                                     none is; a difference was found; session -> when it was last drawn anew, and how often
+        self.status_over, self.status_unfit = False, {}     # the same two of its status, which goes along with its rows
         self.live_built, self.live_seen, self.live_unfit = {}, {}, {}     # session -> when it was last built, and last looked at; and chat_unfit's, for these
 
     def chat_page_due(self, sid, warm):
@@ -823,11 +834,12 @@ class Shadow:
             return "check"
         return "draw" if self.chats and self.chat_right else ""
 
-    def unpaged(self, why, late=False, sid=None, unfit=None):
-        """Counts why Python makes this page after all. After a late one none is asked for for five seconds, then ten, up to ten minutes; of a
-        session (`sid`) whose page is refused, for two minutes, then four, up to an hour: each try costs what the page costs."""
-        self.n["chat unpaged"] += 1
-        self.reasons["chat unpaged: " + why] += 1
+    def unpaged(self, why, late=False, sid=None, unfit=None, what="chat unpaged"):
+        """Counts why Python makes this page after all, or why there is nothing to hold another thing against (`what`). After a late one none is
+        asked for for five seconds, then ten, up to ten minutes; of a session (`sid`) whose page is refused, for two minutes, then four, up to
+        an hour: each try costs what the page costs."""
+        self.n[what] += 1
+        self.reasons[what + ": " + why] += 1
         if late:
             self.chat_rest = [time.monotonic() + min(600.0, 5.0 * 2 ** min(self.chat_rest[1], 7)), self.chat_rest[1] + 1]
         if sid is not None:
@@ -835,16 +847,41 @@ class Shadow:
             tries = unfit.get(sid, (0, 0))[1]
             unfit[sid] = (time.monotonic() + min(3600.0, FETCH_S * 2 ** min(tries, 5)), tries + 1)
 
-    def chat_page(self, sid, path, ps, span, start, notes, narration, facts, unfit=None):
-        """The rows of a page of older turns (build_session's `page`), made there, and about how long they are as text; or None. `facts`: what of
-        them only the kernel knows. What it finds on the disk or in a backend for a row it adds itself, and each row's key after that. This
-        thread waits; the others run meanwhile."""
+    def soon(self, sid, path, ps, ask, unfit=None, what="chat unpaged"):
+        """The other side's answer to a question over the tree of `ps`, and its length as text, or None, counted. `ask` makes the rest of the
+        question. This thread waits; the others run meanwhile."""
         rest = {"late": True} if unfit is None else {"sid": sid, "unfit": unfit}      # a check nobody waits for, when it is late, rests its own chat and no page
         try:
             msg = self.tree(sid, str(path or ""), ps)
             if isinstance(msg, str):
-                return self.unpaged(msg)
-            km, (lo, hi, ext), n, box = self.km, span, next(self.ids), _Wait()
+                return self.unpaged(msg, what=what)
+            n, box = next(self.ids), _Wait()
+            self.q.put_nowait((n, sid, None, json.dumps(dict(msg, id=n, want=None, ask=True, **ask()), default=_plain), box))
+            if not box.begun.wait(BEGIN_S):
+                box.gone = True
+                return self.unpaged("busy", what=what)
+            if not box.done.wait(DRAW_S):
+                return self.unpaged("late", **rest, what=what)
+            a = box.answer or {}
+            if a.get("tree") == "diff":
+                self.apart(sid, a)
+                return self.unpaged("the tree differs", sid=sid, unfit=unfit, what=what)
+            if a.get("entry") != "given":
+                why = str(a.get("entry") or "no answer")
+                return self.unpaged(generic(str(a.get("why") or why)), **(rest if not a else {"sid": sid, "unfit": unfit} if why == "refused" else {}), what=what)
+            (self.chat_unfit if unfit is None else unfit).pop(sid, None)
+            self.made_ms["chat"] += (a.get("ms") or [0, 0])[1]
+            return json.loads(a["part"]), len(a["part"])
+        except queue.Full:
+            return self.unpaged("no room for the question", **rest, what=what)
+        except Exception as e:                              # noqa: BLE001 - counted: Python has made it, or makes it now
+            return self.unpaged("unsent: %s" % type(e).__name__, what=what)
+
+    def chat_page(self, sid, path, ps, span, start, notes, narration, facts, unfit=None):
+        """The rows of a page of older turns (build_session's `page`), made there, and about how long they are as text; or None. `facts`: what of
+        them only the kernel knows. What it finds on the disk or in a backend for a row it adds itself, and each row's key after that."""
+        def ask():
+            km, (lo, hi, ext) = self.km, span
             names = getattr(km._live_scope, "names", None)
             names = {who: parts for who, parts in (km._names_snapshot() if names is None else names).items() if parts}
             colors = {who: {"bg": parts[2], "fg": "#ffffff"} for who, parts in names.items() if len(parts) > 2 and parts[2].startswith("#")}
@@ -853,47 +890,66 @@ class Shadow:
                 by_name.setdefault(names[who][0], color)
             mail = {"names": {who: parts[0] or None for who, parts in names.items()}, "colors": colors, "byName": by_name}
             uuids = {u for t in ps["turns"][lo:ext] for u in km._turn_uuids(t)} if narration else ()
-            msg.update(id=n, want=None, ask=True,
-                       rows={"lo": lo, "hi": hi, "ext": ext, "cursors": list(start[0]), "last_t": start[1], "last_model": start[2],
+            return {"rows": {"lo": lo, "hi": hi, "ext": ext, "cursors": list(start[0]), "last_t": start[1], "last_model": start[2],
                              "notes": dict(zip(("orphans", "recoveries", "gaveups", "gestures", "efforts"), notes)), "afterInterrupt": False, "openSkill": False,
                              "narration": {u: sorted(narration[u]) for u in uuids if u in narration}, "texts": facts.pop("texts"),
-                             "finish": {"page": True, **facts, "agents": [], "book": True, "mail": mail}})
-            self.q.put_nowait((n, sid, None, json.dumps(msg, default=_plain), box))
-            if not box.begun.wait(BEGIN_S):
-                box.gone = True
-                return self.unpaged("busy")
-            if not box.done.wait(DRAW_S):
-                return self.unpaged("late", **rest)
-            a = box.answer or {}
-            if a.get("tree") == "diff":
-                self.apart(sid, a)
-                return self.unpaged("the tree differs", sid=sid, unfit=unfit)
-            if a.get("entry") != "given":
-                why = str(a.get("entry") or "no answer")
-                return self.unpaged(generic(str(a.get("why") or why)), **(rest if not a else {"sid": sid, "unfit": unfit} if why == "refused" else {}))
+                             "finish": {"page": True, **facts, "agents": [], "book": True, "mail": mail}}}
+        got = self.soon(sid, path, ps, ask, unfit)
+        if got is not None:
             self.chat_rest[1] = 0
-            (self.chat_unfit if unfit is None else unfit).pop(sid, None)
-            self.made_ms["chat"] += (a.get("ms") or [0, 0])[1]
-            return json.loads(a["part"]), len(a["part"])
-        except queue.Full:
-            return self.unpaged("no room for the question", **rest)
-        except Exception as e:                              # noqa: BLE001 - counted: Python makes the page
-            return self.unpaged("unsent: %s" % type(e).__name__)
+        return got
 
     def live_due(self, sid, rows):
         """Whether the rows of an open chat, just built, are to be noted for the other side to make too: one chat in half a minute, and after a
         long one a hundred times as long as that took; where parts are served and the process holds it. The chats at work, built in the last
         minute, take turns: the one looked at longest ago is next, or the first in the push's order would be the only one."""
-        now = time.monotonic()
         if self.mode != "serve" or rows > LIVE_ROWS:
             return False
-        self.live_built[sid] = now
+        self.live_built[sid] = time.monotonic()
+        return self.live_turn(sid)
+
+    def live_turn(self, sid):
+        now = time.monotonic()
         if self.live_note is not None or now < self.live_at or not self.enabled() or self.distrust or self.live_over or sid not in self.holds \
                 or now < max(self.chat_rest[0], self.live_unfit.get(sid, (-9.0, 0))[0]):
             return False
         mine = self.live_seen.get(sid, -1e9)
         return not any(now - t < 60.0 and self.live_seen.get(i, -1e9) < mine and i in self.holds and now >= self.live_unfit.get(i, (-9.0, 0))[0]
                        for i, t in list(self.live_built.items()))      # a copy: handlers build chats too
+
+    def live_begin(self, sid):
+        """What a click says before a chat is built, which settles it (row_begin), where the chat's status may be noted with its rows; None for
+        every other build, which pays two comparisons for it."""
+        return self.row_begin(sid) if self.mode == "serve" and not self.status_over and self.live_turn(sid) else None
+
+    def live_noted(self, note, before, tm, now, status, events, exists, anchor, take=None):
+        """An open chat's rows (live_due), and beside them its status, the cards under them, the notes among them that gave way to a card, and what
+        of all that only the kernel knows, as it is now: before the events get their keys; None where a click came while it was built. The note
+        is another thread's from here on, or that of the one that built the chat to look at it (`take`)."""
+        sid, rows, f = note
+        try:
+            if before is not None and time.monotonic() >= self.status_unfit.get(sid, (-9.0, 0))[0]:
+                km = self.km; known = self.known(before, sid, tm and dict(tm), now, km._colormap())
+                if known is None:
+                    f["status"] = None
+                else:
+                    f["said"] = dict(status), cards(events), gave_way(rows, events)
+                    f["status"] = dict(known[0], status=dict(known[1], anchor=anchor, exists=exists, backend=km._session_backend(sid, None), launch=km._launch_error(sid), gate=list(km._retry_gate_state(sid)),
+                                                             needs=km._feed_needs_input_count_of(sid), label=km._claude_login_display(), given={k: status[k] for k in STATUS_GIVEN if k in status}))
+        except Exception as e:                              # noqa: BLE001 - counted, never the chat's problem
+            self.reasons["status unsent: %s" % type(e).__name__] += 1
+        if take is None:
+            self.live_note = note
+        else:
+            take.append(note)
+
+    def status(self, verdict, sid="", where=""):
+        """What came of an open chat's status. `diff`: none is asked for, of any chat, until the setting is written again; the rows are."""
+        self.n["status " + verdict] += 1
+        if verdict == "diff":
+            self.status_over = True
+            if self.first("status diff", sid, where):
+                self.log(sid, {"status": "diff"}, where)
 
     def live(self, verdict, sid="", where=""):
         """What came of it. `fold`: the rows the kernel kept from an earlier build are not those it makes now, and the other side's are: its own
@@ -1275,6 +1331,23 @@ def differ(a, b, at):
             return "%s: %d items against %d" % (at, len(a), len(b))
         return next((d for i, (x, y) in enumerate(zip(a, b)) if (d := differ(x, y, "%s[%d]" % (at, i)))), None)
     return None if type(a) is type(b) and a == b else "%s: a %s against a %s" % (at, type(a).__name__, type(b).__name__)
+
+
+def cards(events):
+    """The cards of a chat that its status decides, as they were put there: a key each event gets later is none of theirs."""
+    return [{k: v for k, v in e.items() if k not in ("uuid", "key")} for e in events if e.get("kind") in LIVE_CARDS]
+
+
+def gave_way(rows, events):
+    """The records whose notes stand among the rows of a chat and no more among its events: a card shows the same error."""
+    left = {e.get("uuid") for e in events if e.get("kind") == "apiErrorNote"}
+    return [e.get("uuid") for e in rows if e.get("kind") == "apiErrorNote" and e.get("uuid") not in left]
+
+
+def status_parts(status, cards, notes):
+    """A chat's status by its fields, the cards under its rows by their kinds, and the notes that gave way, each as text, to be held against another's."""
+    parts = {**status, "the fields' order": list(status), "the cards": [c["kind"] for c in cards], **{"card " + c["kind"]: c for c in cards}, "the note": notes}
+    return {k: json.dumps(v, default=str) for k, v in parts.items()}
 
 
 def generic(why):
