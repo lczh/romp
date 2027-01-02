@@ -17010,6 +17010,7 @@ def _nudge_looks_wanted(on, tracking, asks_by_target, ledger):
 # it asks again, and the card comes back. It is told once, by this message and not by a status check: a check is skipped when the session
 # has "already reported", which is just how it looks when its last words were the question.
 ANSWERED_KEEP_S = 24 * 3600          # a session that takes no message in this long is not told
+_answers_gone = set()                # files whose message was taken: one that cannot be removed is not sent again
 
 
 def _answered_notice(news):
@@ -17043,11 +17044,35 @@ def _forget_nudge(gid):
             _write_auto_nudge(d)
 
 
-def _answers_tick(now, on):
-    """Tell each session what the user answered elsewhere, all of it in one message, and remove the files. Before the walk, so no status
-    check asks about it first. With the injected follow-ups off nothing is sent: that switch says no unprompted messages."""
+def _answers_drop(files):
+    for p in files:
+        try:
+            p.unlink(missing_ok=True)
+            _answers_gone.discard(p.name)
+        except OSError as e:
+            if p.name not in _answers_gone:
+                _answers_gone.add(p.name)
+                sys.stderr.write("romp-kernel: %s could not be removed (%s); it is not sent again\n" % (p.name, e))
+
+
+def _stopped_by_user(sid):
+    """Did the user stop this session and not speak to it since? Then nothing of romp's own starts it again."""
+    path = _path_of(sid)
+    try:
+        return bool(path) and _interrupt_suppresses_nudge(jd.parsed_session(sid, [str(path)], int(time.time()))["turns"], sid, family="judge", path=path)
+    except Exception:
+        return False
+
+
+def _answers_tick(now, on, alive):
+    """Tell each live session what the user answered elsewhere, all of it in one message, and remove the files. Before the walk, so no status
+    check asks about it first. One the user has stopped is told after their next word to it. With the injected follow-ups off nothing is
+    sent: that switch says no unprompted messages."""
     owed = {}
     for p in _answers_owed():
+        if p.name in _answers_gone:
+            _answers_drop([p])
+            continue
         try:
             e = json.loads(p.read_text())
             news = [n for n in e["news"] if isinstance(n, dict)]
@@ -17056,18 +17081,19 @@ def _answers_tick(now, on):
             continue
         except (OSError, ValueError, KeyError, TypeError) as x:
             sys.stderr.write("romp-kernel: %s could not be read (%s: %s) and is dropped\n" % (p.name, type(x).__name__, x))
-            p.unlink(missing_ok=True)
+            _answers_drop([p])
     for sid, files in owed.items():
         news = [n for _p, of in files for n in of]
-        late = now - min(p.stat().st_mtime for p, _of in files) > ANSWERED_KEEP_S
-        taken = on and news and _pr_watch_deliver(sid, _answered_notice(news))
-        if taken or late or not on or not news:
-            if late and not taken and on:
-                sys.stderr.write("romp-kernel: %s was not told what the user answered elsewhere: it took no message in a day\n" % sid[:8])
-            for p, _of in files:
-                p.unlink(missing_ok=True)
+        if on and news and sid in alive and not _stopped_by_user(sid) and _pr_watch_deliver(sid, _answered_notice(news)):
+            _answers_gone.update(p.name for p, _of in files)
+            _answers_drop([p for p, _of in files])
             for gid in {str(n.get("top") or "") for n in news}:
                 _forget_nudge(gid)
+            continue
+        old = [p for p, of in files if not on or not of or now - p.stat().st_mtime > ANSWERED_KEEP_S]
+        if old and on and news:
+            sys.stderr.write("romp-kernel: %s was not told what the user answered elsewhere: it took no message in a day\n" % sid[:8])
+        _answers_drop(old)
 
 
 def _auto_nudge_pass(now, live_map, run_dead_wait):
@@ -17116,7 +17142,7 @@ def _auto_nudge_pass(now, live_map, run_dead_wait):
     #                                  compaction suggestion and the debt ladder need no judge and keep the nudge toggle as before
     if _answers_owed():
         try:
-            _answers_tick(now, on)
+            _answers_tick(now, on, {s["sid"] for s in alive})
         except Exception:
             _jobs_gate_owe("fault")
             sys.stderr.write("answered elsewhere: %s\n" % traceback.format_exc())

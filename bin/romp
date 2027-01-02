@@ -2325,6 +2325,9 @@ if [[ "${1:-}" =~ ^(--)?(send|interrupt|end)$ ]]; then
         fi
         _text="$*"
         if [[ -z "$_text" ]]; then echo "usage: romp send <session> [--tag <label>] <text>" >&2; exit 2; fi
+        # a send from inside a session is that session's word, never the user's: untagged, it read as typed by them, and could stand for
+        # their answer to a question (2027-01-01). A command (/compact, /model …) goes as it is: the kernel reads it off the first character.
+        [[ -z "$_tag" && -n "${ROMP_SID:-}" && "$_text" != /* ]] && _tag="session"
         if [[ -n "$_tag" ]]; then
             [[ "$_tag" =~ ^[A-Za-z0-9][A-Za-z0-9-]{0,23}$ ]] \
                 || { echo "romp send: --tag must be one word (letters/digits/dashes, <=24 chars)" >&2; exit 2; }

@@ -31,7 +31,8 @@ def news(n, top=A + ":g1"):
 
 class Told(unittest.TestCase):
     def setUp(self):
-        self.mails, self.takes = [], True
+        self.mails, self.takes, self.alive = [], True, {A, B}
+        km._answers_gone.clear()
         p = mock.patch.object(km, "_pr_watch_deliver", self.deliver)
         p.start()
         self.addCleanup(p.stop)
@@ -43,14 +44,17 @@ class Told(unittest.TestCase):
         self.mails.append((sid, text)) if self.takes else None
         return self.takes
 
+    def tick(self, later=0, on=True):
+        km._answers_tick(time.time() + later, on, self.alive)
+
     def records(self):
         return sorted(km._auto_nudge_data()["nudged"])
 
     def test_it_is_told_once_in_one_message_and_the_check_starts_afresh(self):
         jd._answers_write(A, [news(1)])
         jd._answers_write(A, [news(2), news(3)])
-        km._answers_tick(time.time(), True)
-        km._answers_tick(time.time(), True)
+        self.tick()
+        self.tick()
         [(sid, text)] = self.mails
         self.assertEqual(sid, A)
         self.assertTrue(text.startswith("[romp] The user has answered 3 questions of yours in another session."))
@@ -64,19 +68,53 @@ class Told(unittest.TestCase):
     def test_one_not_taken_waits_a_day_and_holds_the_status_check(self):
         jd._answers_write(A, [news(1)])
         self.takes = False
-        km._answers_tick(time.time(), True)
+        self.tick()
         s = {"sid": A, "path": "/nowhere"}
         self.assertEqual(km._auto_nudge_session(s, 0, {}, {}, {}), "answer-owed")
         self.assertNotEqual(km._auto_nudge_session(dict(s, sid=B), 0, {}, {}, {}), "answer-owed")
         self.assertEqual(len(km._answers_owed()), 1)
         with redirect_stderr(io.StringIO()) as err:
-            km._answers_tick(time.time() + km.ANSWERED_KEEP_S + 60, True)
+            self.tick(km.ANSWERED_KEEP_S + 60)
         self.assertEqual(km._answers_owed(), [])
         self.assertIn("was not told", err.getvalue())
 
+    def test_one_who_is_not_there_is_not_asked_and_each_word_has_its_own_day(self):
+        jd._answers_write(A, [news(1)])
+        os.utime(km._answers_owed()[0], (time.time() - km.ANSWERED_KEEP_S - 60,) * 2)
+        jd._answers_write(A, [news(2)])
+        self.alive = {B}
+        with redirect_stderr(io.StringIO()):
+            self.tick()
+        self.assertEqual((self.mails, len(km._answers_owed())), ([], 1))
+        self.alive = {A, B}
+        self.tick()
+        self.assertEqual(len(self.mails), 1)
+        self.assertIn("step 2", self.mails[0][1])
+
+    def test_one_the_user_stopped_is_told_after_their_next_word(self):
+        jd._answers_write(A, [news(1)])
+        with mock.patch.object(km, "_path_of", lambda sid: "/t"), mock.patch.object(jd, "parsed_session", lambda *a, **k: {"turns": [1]}):
+            with mock.patch.object(km, "_interrupt_suppresses_nudge", lambda turns, sid, **k: sid == A):
+                self.tick()
+                self.assertEqual((self.mails, len(km._answers_owed())), ([], 1))
+            with mock.patch.object(km, "_interrupt_suppresses_nudge", lambda *a, **k: False):
+                self.tick()
+        self.assertEqual(len(self.mails), 1)
+
+    def test_a_file_that_cannot_be_removed_is_not_sent_again(self):
+        jd._answers_write(A, [news(1)])
+        jd._answers_write(B, [news(1, B + ":g1")])
+        with mock.patch.object(type(jd.answered_dir()), "unlink", side_effect=PermissionError("no")), redirect_stderr(io.StringIO()) as err:
+            for _ in range(4):
+                self.tick()
+        self.assertEqual(sorted(x for x, _ in self.mails), [A, B])
+        self.assertLessEqual(err.getvalue().count("could not be removed"), 2)
+        self.tick()
+        self.assertEqual((km._answers_owed(), km._answers_gone, len(self.mails)), ([], set(), 2))
+
     def test_with_follow_ups_off_nothing_is_sent_and_nothing_waits(self):
         jd._answers_write(A, [news(1)])
-        km._answers_tick(time.time(), False)
+        self.tick(on=False)
         self.assertEqual((self.mails, km._answers_owed()), ([], []))
 
     def test_a_file_that_does_not_read_is_dropped_and_stops_no_other(self):
@@ -85,7 +123,7 @@ class Told(unittest.TestCase):
             (jd.answered_dir() / ("%s.%d.json" % (B, i))).write_text(bad)
         jd._answers_write(A, [dict(news(1), question="x" * 900, what="")])
         with redirect_stderr(io.StringIO()):
-            km._answers_tick(time.time(), True)
+            self.tick()
         [(sid, text)] = self.mails
         self.assertEqual((sid, km._answers_owed()), (A, []))
         self.assertIn('x…" The user answered in the tests session.', text)
@@ -94,7 +132,7 @@ class Told(unittest.TestCase):
     def test_the_pass_tells_before_it_looks(self):
         src = open(os.path.join(os.path.dirname(HERE), "kernel", "kernel.py")).read()
         body = src[src.index("def _auto_nudge_pass("):]
-        self.assertLess(body.index("_answers_tick(now, on)"), body.index("nudged = dict(snap.get(\"nudged\", {}))"))
+        self.assertLess(body.index("_answers_tick(now, on, "), body.index("nudged = dict(snap.get(\"nudged\", {}))"))
 
 
 if __name__ == "__main__":
