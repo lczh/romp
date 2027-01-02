@@ -39,7 +39,9 @@ class Letters(unittest.TestCase):
         self.live = {A: {"state": "waiting", "backend": "sdk"}, B: {"state": "waiting", "backend": "sdk"}}
         self.back, self.holds, self.problems = [], True, []
         self.be = object.__new__(sb.SdkBackend)                # the backend's own answer (busy), over sessions at rest
-        self.be.sessions = {x: types.SimpleNamespace(inflight=0, _pending=[], _untaken=None, _lock=threading.Lock()) for x in (A, B)}
+        self.be.sessions = {x: types.SimpleNamespace(inflight=0, _pending=[], _untaken=None, _lock=threading.Lock(), _connected=threading.Event()) for x in (A, B)}
+        [x._connected.set() for x in self.be.sessions.values()]
+        km._letters_missed.clear()
         for name, fake in (("_live_map", lambda: self.live), ("_path_of", lambda sid: str(self.dir / (sid + ".jsonl"))), ("_bus_restore_mail", self.restore), ("_sdk_problem", self.problems.append), ("_name_of", lambda sid: "web")):
             p = mock.patch.object(km, name, fake)
             p.start()
@@ -67,10 +69,13 @@ class Letters(unittest.TestCase):
     def letter(self, mid, sid=A, t=T):
         self.mail({"t": t, "ev": "sent", "id": mid, "to_id": sid}, {"t": t, "ev": "exec", "id": mid})
 
-    def look(self, later=km.LETTERS_LOOK_S + 60):
+    def look(self, later=km.LETTERS_LOOK_S + 60, twice=True):
+        """A look, and the second one a minute later for what the first did not find."""
         km._letters_next[0] = 0.0
         with redirect_stderr(io.StringIO()) as err:
             km._letters_tick(T + later)
+            if twice:
+                km._letters_tick(T + later + km.LETTERS_AGAIN_S)
         return err.getvalue()
 
     def test_one_that_is_in_no_conversation_goes_back_to_unread_once_and_is_said(self):
@@ -85,6 +90,18 @@ class Letters(unittest.TestCase):
         self.assertIn("put back once", self.look(5000))
         self.assertEqual(len(self.back), 1, "twice would be a loop")
 
+    def test_one_missing_at_a_single_look_is_not_called_lost(self):
+        self.letter("m1")
+        self.assertEqual((self.look(twice=False), self.back), ("", []))
+        self.say(A, SAID % "m1")                                    # its turn was between two others
+        km._letters_tick(T + 2000)
+        self.assertEqual(self.back, [])
+        self.letter("m2")
+        self.look(3000, twice=False)
+        self.be.sessions[A].inflight = 1
+        km._letters_tick(T + 3060)
+        self.assertEqual(self.back, [], "at work by the second")
+
     def test_one_just_read_is_left_until_it_is_ten_minutes_old(self):
         self.letter("m1")
         self.look(km.LETTERS_LOOK_S - 5)
@@ -95,7 +112,8 @@ class Letters(unittest.TestCase):
     def test_a_letter_still_on_its_way_is_not_taken_for_lost(self):
         """Whatever its live row says: the row of a session whose queue is held, and of one not connected to yet, reads `waiting`."""
         letter = "From: manager\n" + SAID % "m1"
-        ways = {"a turn is open": {"inflight": 1}, "in romp's queue, which is held": {"_pending": [letter]}, "the CLI holds it": {"_untaken": {"text": letter}}, "not connected to yet": None}
+        ways = {"a turn is open": {"inflight": 1}, "in romp's queue, which is held": {"_pending": [letter]}, "the CLI holds it": {"_untaken": {"text": letter}}, "not begun to connect": None,
+                "connecting, the host's count of open turns not heard": {"_connected": threading.Event()}}
         for why, state in ways.items():
             with self.subTest(why):
                 self.setUp()
@@ -128,7 +146,8 @@ class Letters(unittest.TestCase):
         del self.live[B]
         self.look()
         said = self.look(km.LETTERS_KEEP_S + 60)
-        self.assertIn("never came to rest", said)
+        self.assertIn("could not be looked for", said)
+        self.assertEqual(len(self.problems), 1)
         self.assertNotIn("m2", said)
         self.be.sessions[A].inflight = 0
         self.look(km.LETTERS_KEEP_S + 2000)

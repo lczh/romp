@@ -33172,6 +33172,8 @@ def _login_tick(now):
 LETTERS_LOOK_S = 600                 # between two looks; and how old a reading must be, so a letter on its way is not taken for lost
 LETTERS_KEEP_S = 24 * 3600           # a session at work all day long: its letter is given up on, said in the log
 _letters_next = [0.0]
+LETTERS_AGAIN_S = 60                 # a letter that is not there is looked for once more after this, before it is called lost
+_letters_missed = set()
 
 
 def _letter_in(path, mid, since):
@@ -33236,13 +33238,21 @@ def _letters_tick(now):
             if now - t < LETTERS_KEEP_S:
                 left[mid] = (sid, t)                                  # it may still wait in a queue
             elif row:
-                sys.stderr.write("letters: %s was read by %s a day ago and could not be looked for since: it never came to rest\n" % (mid, sid[:8]))
+                line = "letters: %s was marked read by %s a day ago and could not be looked for: the session was at work at every look, or not running" % (mid, _name_of(sid) or sid[:8])
+                sys.stderr.write(line + "\n")
+                _sdk_problem(line)
             continue
         there = _letter_in(path, mid, t)
         if there is None and now - t < LETTERS_KEEP_S:
             left[mid] = (sid, t)
         if there is not False:
             continue
+        if mid not in _letters_missed and mid not in again:
+            _letters_missed.add(mid)                                  # a turn may be between its end and the next one's start
+            left[mid] = (sid, t)
+            _letters_next[0] = now + LETTERS_AGAIN_S
+            continue
+        _letters_missed.discard(mid)
         if mid in again:                                              # once is the net; twice would be a loop
             sys.stderr.write("letters: %s was put back once and is again in no conversation of %s: left as it is\n" % (mid, sid[:8]))
             continue
@@ -33264,11 +33274,12 @@ def _letters_tick(now):
 
 
 def _at_rest(sid):
-    """Whether no letter can be on its way in this session: no turn open, nothing in romp's queue, nothing the CLI holds. Its backend's word
-    alone. A live row will not do: a queue that is held shows none, and a session this kernel has not connected to yet reads as waiting in
-    the middle of its turn. Nor _backend_queued: that one leaves letters out. No word (not connected): no."""
+    """Whether no letter can be on its way in this session: it is connected, no turn open, nothing in romp's queue, nothing the CLI holds. Its
+    backend's word alone. A live row will not do: a queue that is held shows none, and a session this kernel has not connected to yet reads
+    as waiting in the middle of its turn. Nor _backend_queued: that one leaves letters out."""
     try:
-        return Sessions.backend_for(sid).busy(sid) is False
+        be = Sessions.backend_for(sid)
+        return be.sessions[sid]._connected.is_set() and be.busy(sid) is False      # connected first: the host's count of open turns came with that
     except Exception:
         return False
 

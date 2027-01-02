@@ -7637,6 +7637,7 @@ class SdkSession:
         # landing scan starts at, _transcript_mark), plus the scan's own cursor keys}.
         self._last_taken = None        # the fed text whose turn the CLI last started, until that turn's result (_on_prompt_dropped)
         self._prompts_dropped: list = []       # the words of each prompt the CLI dropped, off the raw records as they came (HostTransport._note_prompt)
+        self._mail_returned: set = set()       # the letters that went back to the mail server, or to the queue, when the connection was lost; until the next result
         self._untaken = None
         # Does THIS connection's CLI write command_lifecycle frames romp can read? None until it says: True at its first
         # lifecycle frame (which precedes the init of the turn it starts) or an init naming CLI_LIFECYCLE_CAP; False at an
@@ -8713,6 +8714,8 @@ class SdkSession:
         conversation materialised, back at the head of the queue under their own ids; on a resumable conversation, peer
         banners go back to the bus by id and every other unlanded send is flagged, never re-fed (the docstring above),
         unless the CLI is proven gone (`cli_gone`), where the drop-mark reads the final transcript and re-delivers."""
+        if getattr(self, "_mail_returned", None) is not None:
+            self._mail_returned.update(m for t in stranded if isinstance(t, str) for m in postal_mids(t))      # on its way again: _on_prompt_dropped
         if stranded and not self.resume_sid:
             with self._lock:
                 self._q_prepend(stranded, self._unfeed_locked(stranded))   # back at the head under their own ids
@@ -13242,10 +13245,18 @@ class SdkSession:
         the prompt the records name; after a restart only the records know it, and it is taken when it is known for romp's (a letter's
         id, romp's marker, an echo nobody has seen land). Any other prompt is the CLI's own (a task's report, which the idle-queue
         drive hands over; a scheduled prompt): said in the log, never sent as somebody's words. A letter that is in the queue already,
-        or went back to the mail server as the connection was made (_reconcile_stranded), is not queued again."""
+        or went back to the mail server as this connection was made (_strand_texts), is not queued again, and the copy that came of
+        it is left alone. That is remembered, never read off the lists: the hello of a host empties those too."""
         dropped = getattr(self, "_prompts_dropped", None)
         asked = dropped.pop(0) if dropped else None
         held = getattr(self, "_untaken", None)
+        said = postal_mids(asked or (getattr(self, "_last_taken", None) or held or {}).get("text") or "")
+        with self._lock:
+            again = said and (any(m in getattr(self, "_mail_returned", ()) for m in said) or any(m in postal_mids(q) for q in self._pending for m in said))
+        if again:
+            self._last_taken = None
+            self.backend._log("sdk %s: the CLI dropped a letter as this kernel reconnected (%s): it is on its way again already" % (self.sid[:8], ", ".join(said)), problem=False)
+            return
         u = next((x for x in (getattr(self, "_last_taken", None), held)
                   if x and (asked is None or echo_text_key(asked) == echo_text_key(x.get("text") or ""))), None)
         self._last_taken = None
@@ -13264,13 +13275,10 @@ class SdkSession:
             fed = next((j for j, x in enumerate(self._inflight_texts) if x is item), None)
             if fed is not None:
                 del self._inflight_texts[fed]
-            again = mids and (u is not None and u is not held and fed is None or any(m in postal_mids(q) for q in self._pending for m in mids))
-            if not again:
-                self._q_prepend([item], self._unfeed_locked([item]))       # back at the head under its own id
-        if not again:
-            self._persist_queue()                                      # fed again at this turn's result, which the CLI writes next
-        self.backend._log("sdk %s: the CLI dropped a message as this kernel reconnected (%s): %s"
-                          % (self.sid[:8], ", ".join(mids) or "no letter", "it is on its way again already" if again else "back at the head of the queue"), problem=False)
+            self._q_prepend([item], self._unfeed_locked([item]))       # back at the head under its own id
+        self._persist_queue()                                          # fed again at this turn's result, which the CLI writes next
+        self.backend._log("sdk %s: the CLI dropped a message as this kernel reconnected (%s): back at the head of the queue"
+                          % (self.sid[:8], ", ".join(mids) or "no letter"), problem=False)
 
     def _learn_lifecycle(self, d: dict) -> None:
         """An init frame says what this CLI can do (`capabilities`): whether it writes the lifecycle frames the feed hold
@@ -13971,6 +13979,8 @@ class SdkSession:
                 self.inflight = 0
                 self._inflight_texts.clear()           # the CLI processed everything fed — same settle semantics
                 self._last_taken = None                # its turn ran: nothing of it was dropped
+                if getattr(self, "_mail_returned", None):
+                    self._mail_returned.clear()        # a prompt dropped as the connection was made is said before its result
                 self._refusal_this_turn = False        # the turn's refusal frame, if any, has been read into the cause
                 if getattr(self, "_untaken", None) is not None:
                     # a text fed MID-turn is still in the CLI's queue at this result: the CLI drains it
@@ -16702,6 +16712,7 @@ class SdkBackend:
 
     def _new_host_transport(self, sess, sock, offset):
         ht = _ht()
+        sess._prompts_dropped = dropped = []         # each connection's own: a line the last one never read would answer for another
         return ht.HostTransport(str(sock), kernel=self._kernel_identity(), ack=offset,
                                 end_grace=sess._host_end_grace or ht.sh.END_GRACE_DEFAULT_S,
                                 on_ack=lambda off, s=sess: self._write_host_ack(s),
@@ -16710,7 +16721,7 @@ class SdkBackend:
                                 on_exit=lambda ex, s=sess: self._host_ended(s, ex),
                                 on_reexec=lambda f, s=sess: self._on_host_reexec_now(s),
                                 on_lost=lambda t, s=sess: self._on_host_socket_lost(s, t),
-                                on_prompt_dropped=lambda text, s=sess: s._prompts_dropped.append(text),
+                                on_prompt_dropped=dropped.append,
                                 on_fault=lambda f, s=sess: self._on_host_fault(s, f),
                                 alive=lambda s=sess: self._host_alive_why(s.sid))
 

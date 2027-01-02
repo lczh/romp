@@ -144,11 +144,33 @@ class Dropped(unittest.TestCase):
         cu = self.feed(LETTER)
         self.ends()
         self.started(cu)
-        self.s._inflight_texts.clear()                                          # _reconcile_stranded, at the connect loop's top
+        self.s._inflight_texts.clear()                                          # the host's hello does that
+        self.asks(LETTER)
+        self.says()
+        self.assertEqual(self.queue()[0], [LETTER], "gone from the list is not gone back")
+        self.setUp()
+        cu = self.feed(LETTER)
+        self.ends()
+        self.started(cu)
+        self.s.resume_sid = "r"
+        self.sbe.postal_restore = lambda sid, mids: set(mids)
+        self.s._strand_texts([LETTER])
         self.asks(LETTER)
         self.says()
         self.assertEqual(self.queue()[0], [])
         self.assertTrue(any("on its way again already" in m for m, _p in self.logged), self.logged)
+
+    def test_a_drop_the_last_connection_never_read_of_does_not_answer_for_the_next(self):
+        other = LETTER.replace("m1.", "m2.")
+        self.asks(other)
+        self.says(read=False)
+        self.s.wired = None                                                     # torn down, and a new connection
+        cu = self.feed(LETTER)
+        self.ends()
+        self.started(cu)
+        self.asks(LETTER)
+        self.says()
+        self.assertEqual(self.queue()[0], [LETTER])
 
     def test_the_two_halves_look_for_the_same_words(self):
         self.assertEqual(self.sbe_ht().PROMPT_DROPPED, sb.PROMPT_DROPPED)
