@@ -17,6 +17,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 pub const PROTOCOL: u32 = 1; // session_host.PROTOCOL_VERSION
 const HEARTBEAT_S: f64 = 3.0;
 const HOOK_SELF_ANSWER_S: f64 = 480.0;
+/// A message written to the CLI counts as held by it for so long without a word of it.
+const UNSPOKEN_S: f64 = 10.0;
 const END_GRACE_S: f64 = 120.0;
 const UNATTACHED_GRACE_S: f64 = 900.0;
 const READER_BEHIND: u64 = 5000;
@@ -226,7 +228,10 @@ struct Host {
     replay: Option<Replay>,
     // the handover
     asked: Option<(String, String)>, // at the turn's end
-    queued: Vec<String>,             // what the CLI says it holds for its next turn: that turn starts with this one's end
+    /// Messages the CLI has and has not begun: when each was written to it, or none once the CLI says it holds it (`command_lifecycle`).
+    /// The next turn starts with one.
+    queued: Vec<(String, Option<f64>)>,
+    lifecycle: bool, // whether this CLI says so at all
     handover: Option<((String, String), Handover)>,
     beat_at: f64,
 }
@@ -411,6 +416,7 @@ impl Host {
             replay: None,
             asked: None,
             queued: Vec::new(),
+            lifecycle: false,
             handover: None,
             beat_at: t + HEARTBEAT_S,
             dir,
@@ -636,7 +642,7 @@ impl Host {
                 self.inflight = 0;
                 self.main_turns = 0;
                 self.idle_since = now();
-                if self.queued.is_empty() {
+                if !self.holds_a_message() {
                     if let Some(target) = self.asked.take() {
                         self.begin_handover(target);
                     }
@@ -647,9 +653,10 @@ impl Host {
             }
             "command_lifecycle" => {
                 let id = word(r, "command_uuid");
-                self.queued.retain(|q| *q != id);
+                self.lifecycle = true;
+                self.queued.retain(|q| q.0 != id);
                 if word(r, "state") == "queued" {
-                    self.queued.push(id);
+                    self.queued.push((id, None));
                 }
             }
             "assistant" | "user" if !(kind == "user" && command_echo(r)) => {
@@ -799,6 +806,12 @@ impl Host {
         }
     }
 
+    /// Whether the CLI has a message it has not begun: one it says it holds, or one written to it a moment ago that it has said nothing of
+    /// yet (a result closes the count of open turns over that one too). Of a line it never speaks of, ten seconds.
+    fn holds_a_message(&self) -> bool {
+        self.queued.iter().any(|(_, at)| at.is_none_or(|t| now() - t < UNSPOKEN_S))
+    }
+
     fn queue_in(&mut self, data: String) {
         let obj = Raw::parse(data.as_bytes()).filter(|r| r.is_object());
         let kind = obj.map(|o| word(o, "type")).unwrap_or_default();
@@ -811,6 +824,11 @@ impl Host {
             if kind == "user" && opens_turn(o) {
                 self.inflight += 1;
                 self.main_turns += 1;
+                let id = word(o, "uuid");
+                if self.lifecycle && !id.is_empty() {
+                    self.queued.retain(|q| q.0 != id);
+                    self.queued.push((id, Some(now())));
+                }
             } else if kind == "control_response" {
                 let rid = o.get("response").map(|r| word(r, "request_id")).unwrap_or_default();
                 if self.parked.answered.contains(&rid) {
@@ -1058,7 +1076,7 @@ impl Host {
         if !no.is_empty() {
             self.log("reexec-refused", &[text("reason", no)]);
             self.send(id, format!("{{\"t\":\"reexec\",\"ok\":false,\"reason\":{}}}", quote(no)));
-        } else if self.inflight > 0 || !self.queued.is_empty() || !self.parked.open.is_empty() {
+        } else if self.inflight > 0 || self.holds_a_message() || !self.parked.open.is_empty() {
             self.asked = Some(target);
             self.log("reexec-deferred", &[("inflight", self.inflight.to_string())]);
             self.send(id, "{\"t\":\"reexec\",\"ok\":true,\"when\":\"at-turn-end\"}".into());
@@ -1124,7 +1142,7 @@ impl Host {
             }
         }
         let pending = self.outl.buf.len();
-        let why = if owed { "kernel-behind" } else if self.inflight > 0 || pending > 0 { "output-arriving" } else if !self.parked.open.is_empty() { "request-open" } else { "" };
+        let why = if owed { "kernel-behind" } else if self.inflight > 0 || pending > 0 { "output-arriving" } else if !self.parked.open.is_empty() { "request-open" } else if self.holds_a_message() { "message-queued" } else { "" };
         if !why.is_empty() {
             self.log("reexec-deferred", &[text("reason", why), ("inflight", self.inflight.to_string()), ("pendingBytes", pending.to_string())]);
             self.asked = Some(target);

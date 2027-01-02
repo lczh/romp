@@ -33167,8 +33167,8 @@ def _login_tick(now):
 # ── a letter marked read that is in no conversation (the user's manager, 2027-01-01) ──────────────────────────────────
 # A letter counts as read the moment the session's process takes it, and between there and the conversation it can still be lost: one was,
 # for nine hours, and nobody was told (SdkSession._on_prompt_dropped names how, and mends that way). This is the net under every other way:
-# each letter read is looked for ONCE in its recipient's transcript, by its id, and one that is not there goes back to unread, where it is
-# delivered again under the same id. Over four days of real mail (78 letters) the look found that letter and no other.
+# each letter read is looked for ONCE, when its session is at rest, and one that is in no conversation of it goes back to unread, where it
+# is delivered again under the same id. Over four days of real mail (80 letters) the look found that letter and no other.
 LETTERS_LOOK_S = 600                 # between two looks; and how old a reading must be, so a letter on its way is not taken for lost
 LETTERS_KEEP_S = 24 * 3600           # a session at work all day long: its letter is given up on, said in the log
 _letters_next = [0.0]
@@ -33184,9 +33184,10 @@ def _letter_in(path, mid, since):
             return True
     except OSError:
         return None
-    for p in own.parent.glob("*.jsonl"):
-        try:
-            if p.name != own.name and p.stat().st_mtime >= since and _file_holds(p, line):
+    beside = itertools.chain(own.parent.glob("*.jsonl"), own.with_suffix("").rglob("*.*"))
+    for p in beside:                                                  # …and what the session keeps in a folder of its own: a letter an agent
+        try:                                                          # of it read, or one in an output too long for the transcript
+            if p.suffix in (".jsonl", ".txt", ".json") and p != own and p.stat().st_mtime >= since and _file_holds(p, line):
                 return True
         except OSError:
             continue
@@ -33231,9 +33232,9 @@ def _letters_tick(now):
         if row.get("backend") == "codex":
             continue                                                  # its letters go another way (codex_backend.py), and the rule was never held against them
         path = _path_of(sid) if row else None
-        if not path or str(row.get("state") or "") not in ("waiting", "idle", "ready") or _pending_ops.get(sid) or _backend_queued(sid):
+        if not path or _pending_ops.get(sid) or not _at_rest(sid):
             if now - t < LETTERS_KEEP_S:
-                left[mid] = (sid, t)                                  # at work: it may still wait in the queue for this turn's end
+                left[mid] = (sid, t)                                  # it may still wait in a queue
             elif row:
                 sys.stderr.write("letters: %s was read by %s a day ago and could not be looked for since: it never came to rest\n" % (mid, sid[:8]))
             continue
@@ -33260,6 +33261,16 @@ def _letters_tick(now):
         _atomic_write(f, json.dumps({"t": upto, "waiting": left, "putBack": again}))
     except OSError as e:
         sys.stderr.write("letters: the look could not be noted (%s)\n" % e)
+
+
+def _at_rest(sid):
+    """Whether no letter can be on its way in this session: no turn open, nothing in romp's queue, nothing the CLI holds. Its backend's word
+    alone. A live row will not do: a queue that is held shows none, and a session this kernel has not connected to yet reads as waiting in
+    the middle of its turn. Nor _backend_queued: that one leaves letters out. No word (not connected): no."""
+    try:
+        return Sessions.backend_for(sid).busy(sid) is False
+    except Exception:
+        return False
 
 
 def _tail_rows(path, since):

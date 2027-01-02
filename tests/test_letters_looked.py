@@ -4,7 +4,9 @@ import io
 import json
 import os
 import tempfile
+import threading
 import time
+import types
 import unittest
 from contextlib import redirect_stderr
 from pathlib import Path
@@ -21,6 +23,7 @@ os.environ.setdefault("ROMP_SERVE_TOKEN", "testtok")
 load_source("romp_event_model", os.path.join(BIN, "romp-event-model"))
 load_source("romp_judge", os.path.join(BIN, "romp-judge"))
 km = load_source("romp_kernel_letters", os.path.join(BIN, "romp-kernel"))
+sb = load_source("romp_sdk_backend_letters", os.path.join(os.path.dirname(HERE), "kernel", "sdk_backend.py"))
 A, B = "11111111-2222-3333-4444-555555555555", "99999999-2222-3333-4444-555555555555"
 T = int(time.time())
 SAID = "<!-- romp-msg-id: %s -->"
@@ -34,12 +37,16 @@ class Letters(unittest.TestCase):
         self.log.write_text("")
         (km.jd.STATE / "letters-looked.json").unlink(missing_ok=True)
         self.live = {A: {"state": "waiting", "backend": "sdk"}, B: {"state": "waiting", "backend": "sdk"}}
-        self.back, self.holds, self.queued, self.problems = [], True, set(), []
-        for name, fake in (("_live_map", lambda: self.live), ("_path_of", lambda sid: str(self.dir / (sid + ".jsonl"))), ("_backend_queued", lambda sid: sid in self.queued),
-                           ("_bus_restore_mail", self.restore), ("_sdk_problem", self.problems.append), ("_name_of", lambda sid: "web")):
+        self.back, self.holds, self.problems = [], True, []
+        self.be = object.__new__(sb.SdkBackend)                # the backend's own answer (busy), over sessions at rest
+        self.be.sessions = {x: types.SimpleNamespace(inflight=0, _pending=[], _untaken=None, _lock=threading.Lock()) for x in (A, B)}
+        for name, fake in (("_live_map", lambda: self.live), ("_path_of", lambda sid: str(self.dir / (sid + ".jsonl"))), ("_bus_restore_mail", self.restore), ("_sdk_problem", self.problems.append), ("_name_of", lambda sid: "web")):
             p = mock.patch.object(km, name, fake)
             p.start()
             self.addCleanup(p.stop)
+        p = mock.patch.object(km.Sessions, "backend_for", lambda sid: self.be)
+        p.start()
+        self.addCleanup(p.stop)
         for s in (A, B):
             self.say(s, "hello")
 
@@ -85,30 +92,45 @@ class Letters(unittest.TestCase):
         self.look(km.LETTERS_LOOK_S + 5)
         self.assertEqual(self.back, [(A, "m1")])
 
-    def test_a_session_at_work_or_with_a_queue_is_looked_at_when_it_rests(self):
-        for over, queued in (({"state": "working"}, False), ({"state": "waiting"}, True)):
-            with self.subTest(over):
+    def test_a_letter_still_on_its_way_is_not_taken_for_lost(self):
+        """Whatever its live row says: the row of a session whose queue is held, and of one not connected to yet, reads `waiting`."""
+        letter = "From: manager\n" + SAID % "m1"
+        ways = {"a turn is open": {"inflight": 1}, "in romp's queue, which is held": {"_pending": [letter]}, "the CLI holds it": {"_untaken": {"text": letter}}, "not connected to yet": None}
+        for why, state in ways.items():
+            with self.subTest(why):
                 self.setUp()
                 self.letter("m1")
-                self.live[A] = dict(self.live[A], **over)
-                self.queued = {A} if queued else set()
+                rest = self.be.sessions[A]
+                if state is None:
+                    del self.be.sessions[A]
+                else:
+                    self.be.sessions[A] = types.SimpleNamespace(**{**vars(rest), **state})
                 self.look()
                 self.look(4000)
                 self.assertEqual(self.back, [])
-                self.live[A]["state"], self.queued = "waiting", set()
+                self.be.sessions[A] = rest
                 self.look(8000)
                 self.assertEqual(self.back, [(A, "m1")])
+
+    def test_one_an_agent_read_or_in_an_output_kept_beside_the_transcript_is_there(self):
+        for i, where in enumerate(("subagents/agent-a1.jsonl", "subagents/workflows/wf_1/agent-a2.jsonl", "tool-results/b1.txt")):
+            self.letter("m%d" % i)
+            f = self.dir / A / where
+            f.parent.mkdir(parents=True, exist_ok=True)
+            f.write_text("a letter\n" + SAID % ("m%d" % i))
+        self.look()
+        self.assertEqual(self.back, [])
 
     def test_one_never_at_rest_is_given_up_after_a_day_and_said_and_one_that_is_gone_silently(self):
         self.letter("m1")
         self.letter("m2", B)
-        self.live[A]["state"] = "working"
+        self.be.sessions[A].inflight = 1
         del self.live[B]
         self.look()
         said = self.look(km.LETTERS_KEEP_S + 60)
         self.assertIn("never came to rest", said)
         self.assertNotIn("m2", said)
-        self.live[A]["state"] = "waiting"
+        self.be.sessions[A].inflight = 0
         self.look(km.LETTERS_KEEP_S + 2000)
         self.assertEqual(self.back, [])
 
@@ -161,6 +183,12 @@ class Letters(unittest.TestCase):
         self.assertEqual([r["id"] for r in km._tail_rows(self.log, T - 8000)], ["m0", "m0", "m1", "m1"])
         self.assertEqual(len(km._tail_rows(self.log, 0)), 3004)
         self.assertEqual(km._tail_rows(self.dir / "none", 0), [])
+
+    def test_the_logins_thread_looks(self):
+        once = mock.Mock(is_set=mock.Mock(side_effect=[False, True]))
+        with mock.patch.object(km, "_LOOPS_STOP", once), mock.patch.object(km, "_login_tick"), mock.patch.object(km, "_letters_tick") as looked:
+            km._login_loop()
+        self.assertEqual(looked.call_count, 1)
 
     def test_it_looks_every_ten_minutes_and_no_more(self):
         km._letters_next[0] = 0.0
