@@ -885,6 +885,37 @@ class HostProcess(unittest.TestCase):
         self.assertTrue(any(r["kind"] == "turn-reopened" for r in log), "the bookkeeping rows re-opened a turn, which the after turn's result closed")
         self.assertEqual([r for r in log if r["kind"] in ("journal-offset-drift", "journal-write-failed")], [])
 
+    def test_a_message_that_waits_for_the_turns_end_defers_the_handover_past_its_own_turn(self):
+        """2027-01-01: a manager's letter, queued in the CLI one second before the turn's end. The host re-executed at that end, the kernel
+        reconnected while the CLI waited for the letter's prompt hook, and the CLI dropped the letter. The handover now waits for the
+        turn the letter starts, and while a request of the CLI's is open."""
+        host, sock, spec = self._start(env_extra={"FAKE_CLI_LIFECYCLE": "1"})
+        k, _ = self._attach(sock)
+        sp = Path(self.state) / "hosts" / SID / "spawn.json"
+        sp.write_text(json.dumps(dict(json.loads(sp.read_text()), version="def67890")))
+        def sent(text, cu):
+            k.send({"t": "in", "data": json.dumps({"type": "user", "uuid": cu, "message": {"role": "user", "content": text}})})
+        def asked(text):
+            return k.recv_until(lambda f: f.get("t") == "out" and f["data"].get("type") == "control_request" and f["data"]["request"]["input"].get("prompt") == text, timeout=15)["data"]
+        def answers(req):
+            k.send({"t": "in", "data": json.dumps({"type": "control_response", "response": {"subtype": "success", "request_id": req["request_id"], "response": {}}})})
+        sent("one sleep=1.2", "c1")
+        answers(asked("one sleep=1.2"))
+        k.recv_until(lambda f: f.get("t") == "out" and f["data"].get("type") == "assistant", timeout=15)
+        sent("the letter sleep=0", "c2")
+        k.recv_until(lambda f: f.get("t") == "out" and f["data"].get("state") == "queued" and f["data"].get("command_uuid") == "c2", timeout=15)
+        self.assertEqual(self._reexec(k).get("when"), "at-turn-end")
+        req = asked("the letter sleep=0")                                # its turn starts, on the host that was there
+        self.assertEqual([(r["kind"], r.get("reason")) for r in self._hostlog() if r["kind"] in ("reexec-deferred", "reexec")][-1], ("reexec-deferred", "message-queued"))
+        self.assertEqual(self._reexec(k).get("when"), "at-turn-end", "nor while the CLI waits for that hook, though no turn is counted")
+        answers(req)
+        k.recv_until(lambda f: f.get("t") == "reexec-now", timeout=25)
+        k.close()
+        self.assertEqual(self._lease_version_becomes("def67890", timeout=25).get("version"), "def67890")
+        rows = [r for r in self._transcript_records()]
+        self.assertEqual([r["type"] for r in rows].count("result"), 2)
+        self.assertFalse([r for r in rows if r.get("subtype") == "informational"], "nothing was dropped")
+
     def test_a_turn_re_opened_during_the_handovers_flush_defers_it(self):
         """The other deferral (a pin: the base deferred here too, before its drain): a row arriving while the journal flush runs
         (the writer lagging through the spec's seam) re-opens a turn, and the handover waits for that turn's result."""

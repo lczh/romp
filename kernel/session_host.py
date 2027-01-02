@@ -743,6 +743,7 @@ class SessionHost:
             with open(reexec_path) as f:
                 self.reexec = json.load(f)
         self._reexec_pending = None            # (python, launcher) once a kernel asked and a turn was open: run at its result
+        self._queued: set = set()              # what the CLI says it holds for its next turn (`command_lifecycle`): that turn starts with this one's end
         self._reexec_running = False           # a handover is being decided or done: a second request is refused meanwhile
         self._reader_hold = None               # an Event the stdout reader waits on between records; cleared for the handover
         self._journal_skip: set = set()        # offsets the handover wrote itself; the writer passes them by
@@ -1015,6 +1016,9 @@ class SessionHost:
             if self.inflight > 0 or pending:
                 self._defer(python, launcher, "output-arriving", pendingBytes=pending)
                 return
+            if self.parked.open:
+                self._defer(python, launcher, "request-open")
+                return
             for off in sorted(self._unwritten):
                 if off == self.journal.next_offset:
                     self.journal.append(self._unwritten[off])
@@ -1237,9 +1241,16 @@ class SessionHost:
             self.inflight = 0
             self.main_turns = 0
             self.idle_since = self.now()
-            if self._reexec_pending is not None:                  # a kernel asked mid-turn: the turn's end is the event
+            if self._reexec_pending is not None and self._queued:
+                # the next message starts now: a kernel that reconnects while its prompt hook is open has the CLI drop it
+                self.log("reexec-deferred", reason="message-queued", queued=len(self._queued))
+            elif self._reexec_pending is not None:                # a kernel asked mid-turn: the turn's end is the event
                 python, launcher = self._reexec_pending
                 asyncio.ensure_future(self._reexec_now(python, launcher))
+        elif mt == "command_lifecycle":
+            self._queued.discard(str(msg.get("command_uuid") or ""))
+            if msg.get("state") == "queued":
+                self._queued.add(str(msg.get("command_uuid") or ""))
         elif mt in ("assistant", "user") and not (mt == "user" and _command_echo(msg)):   # a control request's echo: no turn
             main = not msg.get("parent_tool_use_id")
             if self.inflight == 0:
@@ -1345,7 +1356,7 @@ class SessionHost:
                         if target is None:
                             self.log("reexec-refused", reason=why)
                             self._send(writer, {"t": "reexec", "ok": False, "reason": why})
-                        elif self.inflight > 0:
+                        elif self.inflight > 0 or self._queued or self.parked.open:
                             self._reexec_pending = target
                             self.log("reexec-deferred", inflight=self.inflight)
                             self._send(writer, {"t": "reexec", "ok": True, "when": "at-turn-end"})

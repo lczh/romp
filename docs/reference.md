@@ -2844,7 +2844,19 @@ seconds at most), and then decides with nothing awaited between the decision
 and the exec: the CLI is quiet, meaning no turn re-opened and the reader's
 stream buffer holds no bytes, or the exec is deferred to the next `result`,
 the event, and the reader runs on meanwhile (a `reexec-deferred` line names
-the reason: output arriving, or a kernel that did not drain in time). Quiet, it
+the reason: output arriving, a kernel that did not drain in time, a request of
+the CLI's still open, or a message the CLI holds for its next turn). The last
+two are there because Claude Code drops a prompt when a kernel reconnects
+between the turn's start and its prompt hook's answer: it reports the message as
+completed, writes no record of it, and says so only in an `informational` line.
+A letter between two sessions was lost that way for nine hours (2027-01-01). A
+kernel restart opens the same gap, so the kernel also listens for that line and
+puts the text back at the head of the session's queue. Under both lies a check
+every ten minutes (`_letters_tick`): each letter marked read is looked for once
+in its recipient's transcript, by the marker line every delivered letter ends
+with, and one that is not there goes back to unread, one time, with a line in
+the log and in the problems list. Codex sessions are left out of that check.
+Quiet, the host
 writes any record read during the drains to the journal itself so the count
 it hands over and the journal agree, writes a handoff file
 (`hosts/<sid>/reexec.json`: the CLI's pid, start time, spawn time and

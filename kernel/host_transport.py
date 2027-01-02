@@ -281,7 +281,7 @@ class HostTransport(_Base):
     The session's receive loop is the same either way, which is the point."""
 
     def __init__(self, sock_path=None, *, kernel=None, ack=sh.ACK_NONE, end_grace=sh.END_GRACE_DEFAULT_S,
-                 on_ack=None, on_hello=None, on_stderr=None, on_exit=None, on_fault=None, journal_dir=None, on_reexec=None,
+                 on_ack=None, on_hello=None, on_stderr=None, on_exit=None, on_fault=None, journal_dir=None, on_reexec=None, on_prompt=None,
                  on_lost=None, alive=None, ending_ok=False):
         self.sock_path = str(sock_path) if sock_path else None
         self.ending_ok = bool(ending_ok)   # a hello saying `ending` is accepted (an end-only transport), else HostInputClosed
@@ -302,6 +302,7 @@ class HostTransport(_Base):
         self.on_post_end_term = None    # called with None once that SIGTERM was asked for, or with the exception that stopped it
         self.on_ack, self.on_hello, self.on_stderr, self.on_exit, self.on_fault = on_ack, on_hello, on_stderr, on_exit, on_fault
         self.on_reexec = on_reexec      # the host's `reexec-now`: it is about to exec into the kernel's code and close this socket
+        self.on_prompt = on_prompt      # the CLI asks the prompt hook about a prompt: called with its text, before the hook is (_note_prompt)
         self.on_lost = on_lost          # the socket ended without this kernel asking (no detach, no close): called with this
         #                                 transport before the stream's error, so the backend can tell a handover whose
         #                                 `reexec-now` frame never reached it from a lost host (2026-09-22)
@@ -623,7 +624,18 @@ class HostTransport(_Base):
         self._advance(out)
         self._tag(out.get("offset"), out["data"])
         self._mark_unwatched(out["data"])
+        self._note_prompt(out["data"])
         return out["data"]
+
+    def _note_prompt(self, data) -> None:
+        """A prompt the CLI is about to take, off the hook request itself: a request it cancels before the hook runs (a reconnect
+        does that) never reaches the hook, and it is the one place that still says which prompt was dropped (SdkSession._on_prompt_dropped)."""
+        if getattr(self, "on_prompt", None) is None or not isinstance(data, dict) or data.get("type") != "control_request":
+            return
+        req = data.get("request") if isinstance(data.get("request"), dict) else {}
+        inp = req.get("input") if isinstance(req.get("input"), dict) else {}
+        if req.get("subtype") == "hook_callback" and inp.get("hook_event_name") == "UserPromptSubmit":
+            self.on_prompt(str(inp.get("prompt") or ""))
 
     def _mark_unwatched(self, data) -> None:
         """A record handed over while the session's set of requests held from before this kernel life first attached is

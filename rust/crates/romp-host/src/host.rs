@@ -226,6 +226,7 @@ struct Host {
     replay: Option<Replay>,
     // the handover
     asked: Option<(String, String)>, // at the turn's end
+    queued: Vec<String>,             // what the CLI says it holds for its next turn: that turn starts with this one's end
     handover: Option<((String, String), Handover)>,
     beat_at: f64,
 }
@@ -409,6 +410,7 @@ impl Host {
             kernel_pid: None,
             replay: None,
             asked: None,
+            queued: Vec::new(),
             handover: None,
             beat_at: t + HEARTBEAT_S,
             dir,
@@ -634,8 +636,20 @@ impl Host {
                 self.inflight = 0;
                 self.main_turns = 0;
                 self.idle_since = now();
-                if let Some(target) = self.asked.take() {
-                    self.begin_handover(target);
+                if self.queued.is_empty() {
+                    if let Some(target) = self.asked.take() {
+                        self.begin_handover(target);
+                    }
+                } else if self.asked.is_some() {
+                    // the next message starts now: a kernel that reconnects while its prompt hook is open has the CLI drop it
+                    self.log("reexec-deferred", &[text("reason", "message-queued"), ("queued", self.queued.len().to_string())]);
+                }
+            }
+            "command_lifecycle" => {
+                let id = word(r, "command_uuid");
+                self.queued.retain(|q| *q != id);
+                if word(r, "state") == "queued" {
+                    self.queued.push(id);
                 }
             }
             "assistant" | "user" if !(kind == "user" && command_echo(r)) => {
@@ -1044,7 +1058,7 @@ impl Host {
         if !no.is_empty() {
             self.log("reexec-refused", &[text("reason", no)]);
             self.send(id, format!("{{\"t\":\"reexec\",\"ok\":false,\"reason\":{}}}", quote(no)));
-        } else if self.inflight > 0 {
+        } else if self.inflight > 0 || !self.queued.is_empty() || !self.parked.open.is_empty() {
             self.asked = Some(target);
             self.log("reexec-deferred", &[("inflight", self.inflight.to_string())]);
             self.send(id, "{\"t\":\"reexec\",\"ok\":true,\"when\":\"at-turn-end\"}".into());
@@ -1110,7 +1124,7 @@ impl Host {
             }
         }
         let pending = self.outl.buf.len();
-        let why = if owed { "kernel-behind" } else if self.inflight > 0 || pending > 0 { "output-arriving" } else { "" };
+        let why = if owed { "kernel-behind" } else if self.inflight > 0 || pending > 0 { "output-arriving" } else if !self.parked.open.is_empty() { "request-open" } else { "" };
         if !why.is_empty() {
             self.log("reexec-deferred", &[text("reason", why), ("inflight", self.inflight.to_string()), ("pendingBytes", pending.to_string())]);
             self.asked = Some(target);

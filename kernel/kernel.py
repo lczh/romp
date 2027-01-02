@@ -19,7 +19,7 @@ import math
 import tracemalloc
 import zlib
 import itertools
-import contextlib, json, os, queue, random, re, signal, socket, sys, time, threading, traceback, base64, bisect, errno, hashlib, hmac, struct, subprocess, shutil, shlex, http.client, uuid, tempfile, stat, gzip, collections, functools, fcntl, inspect, secrets, importlib.util, select, weakref
+import contextlib, json, mmap, os, queue, random, re, signal, socket, sys, time, threading, traceback, base64, bisect, errno, hashlib, hmac, struct, subprocess, shutil, shlex, http.client, uuid, tempfile, stat, gzip, collections, functools, fcntl, inspect, secrets, importlib.util, select, weakref
 from pathlib import Path
 from datetime import datetime, timezone, timedelta
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -33164,6 +33164,125 @@ def _login_tick(now):
         w.tick(now, _login_sessions, _login_tell, _login_alert, _login_changed)
 
 
+# ── a letter marked read that is in no conversation (the user's manager, 2027-01-01) ──────────────────────────────────
+# A letter counts as read the moment the session's process takes it, and between there and the conversation it can still be lost: one was,
+# for nine hours, and nobody was told (SdkSession._on_prompt_dropped names how, and mends that way). This is the net under every other way:
+# each letter read is looked for ONCE in its recipient's transcript, by its id, and one that is not there goes back to unread, where it is
+# delivered again under the same id. Over four days of real mail (78 letters) the look found that letter and no other.
+LETTERS_LOOK_S = 600                 # between two looks; and how old a reading must be, so a letter on its way is not taken for lost
+LETTERS_KEEP_S = 24 * 3600           # a session at work all day long: its letter is given up on, said in the log
+_letters_next = [0.0]
+
+
+def _letter_in(path, mid, since):
+    """Is this letter in the session's conversation? Its transcript, and any other in the same folder written since (one it was cleared
+    from). By the line every delivered letter ends with, never the bare id: sessions share a folder, and the sender or anyone who looks
+    into a lost letter writes its id. None when the session's own could not be read."""
+    line, own = b"romp-msg-id: " + mid.encode(), Path(path)
+    try:
+        if _file_holds(own, line):
+            return True
+    except OSError:
+        return None
+    for p in own.parent.glob("*.jsonl"):
+        try:
+            if p.name != own.name and p.stat().st_mtime >= since and _file_holds(p, line):
+                return True
+        except OSError:
+            continue
+    return False
+
+
+def _file_holds(path, text):
+    with open(path, "rb") as f:
+        if not os.fstat(f.fileno()).st_size:
+            return False                                              # an empty file cannot be mapped
+        with mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ) as m:
+            return m.rfind(text) >= 0
+
+
+def _letters_tick(now):
+    """One look: the letters read since the last one, and those whose session was at work then."""
+    if now < _letters_next[0]:
+        return
+    _letters_next[0] = now + LETTERS_LOOK_S
+    f = jd.STATE / "letters-looked.json"
+    try:
+        kept = json.loads(f.read_text())
+        mark, waiting = float(kept["t"]), {str(m): (str(s), float(t)) for m, (s, t) in kept["waiting"].items()}
+        again = {str(m): float(t) for m, t in kept["putBack"].items() if now - float(t) < 7 * 86400}
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        mark, waiting, again = now - 3600, {}, {}                     # a first look: the last hour's
+    upto = now - LETTERS_LOOK_S
+    to, read = {}, {}
+    for o in _tail_rows(jd.STATE / "timeline" / "messages.jsonl", mark - 7 * 86400):
+        if o.get("ev") == "sent":
+            to[str(o.get("id"))] = str(o.get("to_id") or "")
+        elif o.get("ev") == "exec":
+            read[str(o.get("id"))] = float(o.get("t") or 0)
+        elif o.get("ev") in ("unexec", "bounced", "recall"):
+            read.pop(str(o.get("id")), None)
+    waiting.update({m: (to[m], t) for m, t in read.items() if mark < t <= upto and to.get(m)})
+    live, left = _live_map(), {}
+    for mid, (sid, t) in waiting.items():
+        if mid not in read:
+            continue                                                  # unread again meanwhile, or taken back
+        row = live.get(sid) or {}
+        if row.get("backend") == "codex":
+            continue                                                  # its letters go another way (codex_backend.py), and the rule was never held against them
+        path = _path_of(sid) if row else None
+        if not path or str(row.get("state") or "") not in ("waiting", "idle", "ready") or _pending_ops.get(sid) or _backend_queued(sid):
+            if now - t < LETTERS_KEEP_S:
+                left[mid] = (sid, t)                                  # at work: it may still wait in the queue for this turn's end
+            elif row:
+                sys.stderr.write("letters: %s was read by %s a day ago and could not be looked for since: it never came to rest\n" % (mid, sid[:8]))
+            continue
+        there = _letter_in(path, mid, t)
+        if there is None and now - t < LETTERS_KEEP_S:
+            left[mid] = (sid, t)
+        if there is not False:
+            continue
+        if mid in again:                                              # once is the net; twice would be a loop
+            sys.stderr.write("letters: %s was put back once and is again in no conversation of %s: left as it is\n" % (mid, sid[:8]))
+            continue
+        try:
+            back = mid in _bus_restore_mail(sid, [mid])
+        except Exception as e:
+            left[mid] = (sid, t)
+            sys.stderr.write("letters: %s is in no conversation of %s and could not be put back (%s: %s)\n" % (mid, sid[:8], type(e).__name__, e))
+            continue
+        again[mid] = now
+        line = "letters: %s was marked read by %s at %s and is in none of its conversations: %s" % (
+            mid, _name_of(sid) or sid[:8], time.strftime("%H:%M", time.localtime(t)), "put back as unread" if back else "the mail server no longer has it")
+        sys.stderr.write(line + "\n")
+        _sdk_problem(line)
+    try:
+        _atomic_write(f, json.dumps({"t": upto, "waiting": left, "putBack": again}))
+    except OSError as e:
+        sys.stderr.write("letters: the look could not be noted (%s)\n" % e)
+
+
+def _tail_rows(path, since):
+    """A log's rows from `since` on, oldest first: read from its end, in blocks that double until one begins before it."""
+    size, n = (path.stat().st_size if path.exists() else 0), 1 << 18
+    while size:
+        with open(path, "rb") as f:
+            f.seek(max(0, size - n))
+            lines = f.read(min(n, size)).split(b"\n")
+        rows = []
+        for l in lines[1 if n < size else 0:]:
+            try:
+                o = json.loads(l)
+            except ValueError:
+                continue
+            if isinstance(o, dict):
+                rows.append(o)
+        if n >= size or (rows and float(rows[0].get("t") or 0) < since):
+            return [o for o in rows if float(o.get("t") or 0) >= since]
+        n *= 2
+    return []
+
+
 def _login_loop():
     """The logins' own thread: a check that hangs (a stopped ssh answers nothing for five seconds) may not hold up the tunnels."""
     while not _LOOPS_STOP.is_set():
@@ -33171,6 +33290,10 @@ def _login_loop():
             _login_tick(time.time())
         except Exception:
             sys.stderr.write("login watch: %s\n" % traceback.format_exc())
+        try:
+            _letters_tick(time.time())
+        except Exception:
+            sys.stderr.write("letters: %s\n" % traceback.format_exc())
         _LOOPS_STOP.wait(LOGIN_PASS_S)
 
 
