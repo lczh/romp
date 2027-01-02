@@ -172,6 +172,28 @@ class Dropped(unittest.TestCase):
         self.says()
         self.assertEqual(self.queue()[0], [LETTER])
 
+    def test_the_cancel_may_come_on_one_connection_and_the_line_on_the_next(self):
+        """Every deploy: the new kernel connects, the CLI takes the request back, and the host re-executes into the new code before the kernel has
+        read on. Live 2027-01-01 11:16 PM: the line said nothing of which, and a letter would have been left to the look, a person's words lost."""
+        for cut in (1, 2):                                                       # before the cancel, and after it
+            with self.subTest(cut=cut):
+                self.setUp()
+                request = {"type": "control_request", "request_id": "r", "request": {"subtype": "hook_callback", "input": {"hook_event_name": "UserPromptSubmit", "prompt": LETTER}}}
+                for i, rec in enumerate((request, {"type": "control_cancel_request", "request_id": "r"})):
+                    if i == cut:
+                        self.s.wired = None
+                    self.wire(rec)
+                if cut == 2:
+                    self.s.wired = None
+                self.says()
+                self.assertEqual(self.queue()[0], [LETTER])
+
+    def test_a_request_taken_back_for_another_reason_answers_for_no_later_drop(self):
+        self.asks(LETTER, "r1")                                                 # a stop while the hook waited: no line follows
+        self.asks("<task-notification>x</task-notification>", "r2", cancel=False)
+        self.says()
+        self.assertEqual(self.queue()[0], [])
+
     def test_the_two_halves_look_for_the_same_words(self):
         self.assertEqual(self.sbe_ht().PROMPT_DROPPED, sb.PROMPT_DROPPED)
 

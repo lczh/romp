@@ -286,7 +286,7 @@ class HostTransport(_Base):
     The session's receive loop is the same either way, which is the point."""
 
     def __init__(self, sock_path=None, *, kernel=None, ack=sh.ACK_NONE, end_grace=sh.END_GRACE_DEFAULT_S,
-                 on_ack=None, on_hello=None, on_stderr=None, on_exit=None, on_fault=None, journal_dir=None, on_reexec=None, on_prompt_dropped=None,
+                 on_ack=None, on_hello=None, on_stderr=None, on_exit=None, on_fault=None, journal_dir=None, on_reexec=None, on_prompt_dropped=None, prompt_notes=None,
                  on_lost=None, alive=None, ending_ok=False):
         self.sock_path = str(sock_path) if sock_path else None
         self.ending_ok = bool(ending_ok)   # a hello saying `ending` is accepted (an end-only transport), else HostInputClosed
@@ -308,8 +308,9 @@ class HostTransport(_Base):
         self.on_ack, self.on_hello, self.on_stderr, self.on_exit, self.on_fault = on_ack, on_hello, on_stderr, on_exit, on_fault
         self.on_reexec = on_reexec      # the host's `reexec-now`: it is about to exec into the kernel's code and close this socket
         self.on_prompt_dropped = on_prompt_dropped      # called with a dropped prompt's words, None where the records do not say (_note_prompt)
-        self._prompts_asked: dict = {}         # the prompts the CLI asked the prompt hook about, by request
-        self._prompt_canceled = None           # the one whose request it took back last
+        # the prompts the CLI asked the prompt hook about, by request, and the one whose request it took back last. The session's own, handed to
+        # each of its connections: a host that re-executes as the kernel arrives ends one between the cancel and the line (2027-01-01)
+        self._prompts = {"asked": {}, "canceled": None} if prompt_notes is None else prompt_notes
         self.on_lost = on_lost          # the socket ended without this kernel asking (no detach, no close): called with this
         #                                 transport before the stream's error, so the backend can tell a handover whose
         #                                 `reexec-now` frame never reached it from a lost host (2026-09-22)
@@ -646,13 +647,15 @@ class HostTransport(_Base):
             req = data.get("request") if isinstance(data.get("request"), dict) else {}
             inp = req.get("input") if isinstance(req.get("input"), dict) else {}
             if req.get("subtype") == "hook_callback" and inp.get("hook_event_name") == "UserPromptSubmit":
-                self._prompts_asked[rid] = str(inp.get("prompt") or "")
-                while len(self._prompts_asked) > 8:          # answered ones are never taken out: the last few are enough
-                    self._prompts_asked.pop(next(iter(self._prompts_asked)))
-        elif kind == "control_cancel_request" and rid in self._prompts_asked:
-            self._prompt_canceled = self._prompts_asked.pop(rid)
+                asked = self._prompts["asked"]
+                asked[rid] = str(inp.get("prompt") or "")
+                self._prompts["canceled"] = None             # one taken back before this was no dropped prompt, or its line has been
+                while len(asked) > 8:                        # answered ones are never taken out: the last few are enough
+                    asked.pop(next(iter(asked)))
+        elif kind == "control_cancel_request" and rid in self._prompts["asked"]:
+            self._prompts["canceled"] = self._prompts["asked"].pop(rid)
         elif kind == "system" and data.get("subtype") == "informational" and PROMPT_DROPPED in str(data.get("content") or ""):
-            dropped, self._prompt_canceled = self._prompt_canceled, None
+            dropped, self._prompts["canceled"] = self._prompts["canceled"], None
             self.on_prompt_dropped(dropped)
 
     def _mark_unwatched(self, data) -> None:
