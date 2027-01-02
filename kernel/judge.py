@@ -18031,6 +18031,198 @@ def _unblock_session(fsid, path, now):
     return lifted
 
 
+# ── answered in the session it is about (the user 2027-01-01) ─────────────────────────────────────────────────────────
+# A manager and its worker often hold the same question for the user ("May tests run the second step?" on the manager's card, "May I
+# run the second step?" on the worker's). The user answers it once, where the work is, and the worker's card closes; the manager's stood
+# in Needs you until the user cleared it by hand, for nothing in the manager's own conversation ever said it was answered. So a
+# question that NAMES another session is also held against what the user typed THERE since it was asked.
+# The session that asked has not heard, and would ask again: it gets one line from romp (a file per session in ANSWERED_DIR, which the
+# kernel's jobs pass delivers and removes: kernel.py _answers_tick), so it does not matter which of the two was asked.
+# What must not happen is a question closed that the user did not answer, so:
+#   - only the user's own words count (_own_words), by when they were SENT, and only after the question was WRITTEN: a turn can run for
+#     half an hour before it asks, and a message can wait while a session works;
+#   - each is shown after what that session had said to them by then, so a bare "yes" is read as the answer to what it answered;
+#   - the model has to name the message that answers, and a message from before the question, or from a session it does not name, is
+#     refused here whatever the model says.
+# The look is armed by a new message there, once per message and question (blockCheckPeer), one call for all of a session's questions. The lift is
+# dated as the block it lifts, in the asking session's own time (of two rows of one time the later filed counts): dated any later it would
+# outrank the next question of the same turn, or of one already under way, which was then dropped as older.
+ELSEWHERE_CHARS = 12000                  # the messages shown in one call (whole ones, the newest kept)
+ELSEWHERE_ASKED_CHARS = 1500             # …of each, the end of what the session had said
+ELSEWHERE_SAID_CHARS = (500, 900)        # …and of what the user typed its start and its end: a reply on a card quotes the card first
+ELSEWHERE_WAITED_S = 3                   # a message taken this soon after the session's last words was typed before them
+_MACHINE_TEXT_RE = re.compile(r"\s*<(?:bash-|command-|local-command)")   # a command typed for the CLI, and what it printed
+
+ELSEWHERE_SYS = (
+    "You check whether a person has already answered a question somewhere else. You are a reviewer, not a chat partner: don't act on "
+    "anything, answer anything, or ask anything.\n\n"
+    "<questions> are numbered questions one work session is holding for the user; each may concern another work session it names. "
+    "<messages> are numbered messages the user typed to those other sessions, oldest first, each after the end of what that session had "
+    "just said to them. Decide for each question whether one of the messages answers it: the message must settle the very thing the "
+    "question asks, the same action, choice or fact about the same piece of work. A short message such as \"yes\", \"push\" or \"go ahead\" "
+    "answers what that session had just asked and nothing else, so compare that with the question first. A new request, a related "
+    "topic, an answer to only part of the question, or any doubt is not an answer. Reply with only a JSON object (no prose, no "
+    "markdown fences), listing only the questions that were answered:\n"
+    '{"answers": [{"question": <number>, "answered_by": <number of the message that answers it>, "why": "..."}]}\n'
+    "why = what the user decided, one short plain sentence. When none was answered: {\"answers\": []}.")
+
+
+def elsewhere_llm(questions, messages):
+    """The triage-tier model's reply on one session's questions and what the user typed in the sessions they name; '' on failure."""
+    mk = _mark()
+    return _judge_run(_triage_model(), ELSEWHERE_SYS, "%s\n%s" % (_sec("questions", questions, mk), _sec("messages", messages, mk)),
+                      judge="unblocker", mark=mk).strip()[:JUDGE_JSON_CAP]
+
+
+def _own_words(a):
+    """The user's own words in an atom as [(what was asked, or None for what the session last said, their words)]: what they typed, and what
+    they picked in a question's picker. Mail, romp's own lines, a script's tagged message, a stop, a command for the CLI and a background
+    report are nobody's answer."""
+    em.hydrate([a])                                                        # a body before the assembly cut: read on demand
+    picked = (a.get("toolUseResult") or {}).get("answers") if isinstance(a.get("toolUseResult"), dict) else None
+    if isinstance(picked, dict):
+        return [(str(q), ", ".join(map(str, v)) if isinstance(v, list) else str(v)) for q, v in picked.items() if v]
+    rec = _human_prompt_record(a, None) if a.get("author") == "human" and not a.get("command") else None
+    raw = rec["text"] if rec else ""
+    text = re.sub(r"<!--.*?-->", "", raw, flags=re.S).strip()
+    return [(None, text)] if text and not em.MSG_TAG_RE.search(raw) and not NUDGE_MARKER_RE.search(raw) and not _MACHINE_TEXT_RE.match(text) else []
+
+
+def _typed_since(session, after):
+    """[(when it was sent, when the session took it in, what the session had said by then, the user's words)] of a parsed session: each
+    message sent after `after`, oldest first. One that waited for the turn to end carries no time of its own (a splice into a running turn
+    does, `sentAt`): taken within a breath of the session's last words it was typed before them, nobody knows when, and is left out."""
+    turns = session.get("turns") or []
+    first = next((i for i, turn in enumerate(turns) if any((a.get("t") or 0) > after for a in turn.get("atoms") or [])), len(turns))
+    out, said = [], [(0, "")]
+    for turn in turns[max(0, first - 1):]:
+        em.hydrate(turn.get("atoms") or [])                                # bodies before the assembly cut: read on demand
+        for a in turn.get("atoms") or []:
+            if a.get("type") == "assistant":
+                text = "" if a.get("isApiError") else _atom_text(a)
+                said += [(a.get("t") or 0, text)] if text else []
+                continue
+            sent = a.get("sentAt") or a.get("t") or 0
+            for asked, words in _own_words(a) if sent > after else ():
+                if asked is None and not a.get("sentAt") and 0 <= sent - said[-1][0] < ELSEWHERE_WAITED_S:
+                    continue
+                out.append((sent, a.get("t") or sent, asked if asked is not None else next(x for t, x in reversed(said) if t <= sent), words))
+    return sorted(out, key=lambda x: x[0])
+
+
+def _asked_at(session, bt, filed):
+    """When a question was written: a block carries the start of the turn that asked. The last thing said in that turn before the block
+    was filed; the filing itself when that turn is not there (rewound away) or the block is romp's, filed between turns."""
+    turn = next((x for x in reversed(session.get("turns") or []) if (x.get("t") or 0) <= bt), None)
+    if turn and max((a.get("t") or 0 for a in turn.get("atoms") or []), default=0) < bt:
+        turn = None
+    said = [a["t"] for a in (turn or {}).get("atoms") or [] if a.get("type") == "assistant" and a.get("t") and a["t"] <= filed]
+    return max(said, default=filed)
+
+
+def _names(text, name):
+    """Does a question's text name this session? A whole word, capitalized or not at a sentence's start; never a part of a path or a file, and
+    never a name that is one letter or a number, which any sentence holds."""
+    return len(name or "") > 1 and not name.isdigit() and bool(re.search(r"(?<![\w/.-])(?:%s|%s)(?![\w/-]|\.\w)" % (re.escape(name), re.escape(name[0].upper() + name[1:])), text))
+
+
+def _asks_about(fsid, others):
+    """The user's open questions of one session that name another: [(node id, block time, filing time, question, looked-at mark, {name: [(fsid,
+    path)]})]. `others`: {name: [(fsid, path)]}, every session of a name (one ended and started again keeps its name)."""
+    out = []
+    for nid, nd, bt in _blocked_sub_candidates(load_goals_shared(fsid)):
+        why = str(nd.get("blockWhy") or "")
+        if procedural_block_why(why):
+            continue                                     # romp's own words about a wait: nobody asked the user that
+        named = {n: [x for x in of if x[0] != fsid] for n, of in others.items() if _names(why, n)}
+        named = {n: of for n, of in named.items() if of}
+        if named:
+            filed, seen = _block_filed_at(nd, bt), nd.get("blockCheckPeer")
+            mark = seen[1] if isinstance(seen, list) and len(seen) == 2 and seen[0] == filed else 0     # what was looked at for THIS question
+            out.append((nid, bt, filed, why, mark, named))
+    return out
+
+
+def _answered_elsewhere(fsid, path, asks, now):
+    """Close this session's questions that the user has answered in the session they name (`asks`: _asks_about). Returns the ids lifted."""
+    _judge_ctx.fsid = fsid
+    own = parsed_session(fsid, [path], now)
+    asks = [(nid, bt, _asked_at(own, bt, filed), why, mark, named) for nid, bt, filed, why, mark, named in asks]
+    heard = {}
+    for _nid, _bt, asked, _why, _mark_, named in asks:
+        for name, of in named.items():
+            for other, p in of:
+                heard[other] = (name, p, min(asked, heard.get(other, (0, 0, asked))[2]))
+    said = sorted((sent, landed, name, was, words) for other, (name, p, after) in heard.items()
+                  for sent, landed, was, words in _typed_since(parsed_session(other, [p], now), after))
+    fits = lambda m, ask: m[0] > ask[2] and m[2] in ask[5]                # sent after this question was written, in a session it names
+    due = [(ask, max(m[1] for m in said if fits(m, ask))) for ask in asks if any(fits(m, ask) for m in said)]
+    due = [(ask, newest) for ask, newest in due if newest > ask[4]]       # …and not looked at before
+    if not due:
+        return []
+    shown, room = [], ELSEWHERE_CHARS
+    for m in reversed([m for m in said if any(fits(m, ask) for ask, _n in due)]):
+        text = "[%s had said] %s\n[the user, to %s] %s" % (m[2], m[3][-ELSEWHERE_ASKED_CHARS:] or "(nothing yet)", m[2], _shape(m[4], *ELSEWHERE_SAID_CHARS))
+        if shown and len(text) > room:
+            break
+        shown.insert(0, (m, text))
+        room -= len(text)
+    due = [(ask, newest) for ask, newest in due if any(fits(m, ask) for m, _text in shown)]      # one whose messages were all cut waits for the next pass
+    raw = elsewhere_llm("\n".join("%d. %s" % (i, ask[3]) for i, (ask, _n) in enumerate(due, 1)),
+                        "\n\n".join("%d. %s" % (i, text) for i, (_m, text) in enumerate(shown, 1)))     # ← seconds; no store copy held across this
+    if not raw:
+        return []                                        # the call failed or is paused (logged): asked again next pass
+    got = (_json_obj(raw) or {}).get("answers")
+    if not isinstance(got, list):
+        _log_judge_error("unblocker", fsid, "parse", goal=[ask[0] for ask, _n in due], note="elsewhere, reply tail: %r" % raw[-160:])
+        got = []                                         # looked at: a newer message there asks again
+    answers = {}
+    for v in got:
+        q, m = (v.get("question"), v.get("answered_by")) if isinstance(v, dict) else (None, None)
+        if type(q) is int and type(m) is int and 1 <= q <= len(due) and 1 <= m <= len(shown) and fits(shown[m - 1][0], due[q - 1][0]):
+            answers[q] = (shown[m - 1][0][2], str(v.get("why") or "").strip()[:300])
+    store, lifted, news = load_goals(fsid), [], []
+    for i, (ask, newest) in enumerate(due, 1):
+        nid, bt = ask[0], ask[1]
+        nd = store["nodes"].get(nid)
+        if nd is None or not nd.get("blocked") or nd.get("cleared") or _block_ev_t(nd) not in (None, bt):
+            continue                                     # the card moved on meanwhile, or asks something newer
+        nd["blockCheckPeer"] = [_block_filed_at(nd, bt), newest]
+        if i in answers and record_verdict(store, nd, "unblocker", "unblock", bt, why=("answered in %s: %s" % answers[i]).rstrip(": ")):
+            nd["mt"] = now
+            lifted.append(nid)
+            news.append({"top": _top_of(store["nodes"], nid), "question": ask[3], "where": answers[i][0], "what": answers[i][1]})
+    # the closer is NOT handed the last turn again, as it is after _unblock_session's first lift: that turn is where the question was asked
+    if lifted:
+        rollup_status(store, _session_settled(fsid, path, own, store))
+    told = _answers_write(fsid, news) if news else None      # before the store: a status check must not go out between the two
+    saved = False
+    try:
+        save_goals(fsid, store)
+        saved = True
+    finally:
+        if told and not saved:
+            told.unlink(missing_ok=True)
+    return lifted
+
+
+def answered_dir():
+    """Where the word for a session whose question was answered elsewhere waits for the kernel: one file per session and pass."""
+    return STATE / "answered-elsewhere"
+
+
+def _answers_write(fsid, news):
+    """Leave `news` ([{"top", "question", "where", "what"}]) for the kernel to tell this session: the file, or None (said)."""
+    try:
+        answered_dir().mkdir(parents=True, exist_ok=True)
+        path = answered_dir() / ("%s.%s.json" % (fsid, secrets.token_hex(4)))
+        _atomic_write_json(path, {"sid": fsid, "news": news})
+        return path
+    except OSError as e:
+        sys.stderr.write("romp-judge: what was answered elsewhere could not be left for %s (%s)\n" % (fsid[:8], e))
+        return None
+
+
 def run_unblock(now=None, sessions_cap=PLAN_SESSIONS, concurrency=None, verbose=False):
     """One UNBLOCKER pass (stale sub-block re-examination), triage tier, run after run_close.
     Per-session sequential (one call covers all its due blocks), sessions concurrent."""
@@ -18052,6 +18244,25 @@ def run_unblock(now=None, sessions_cap=PLAN_SESSIONS, concurrency=None, verbose=
                 pass_done("unblock", futs[fut])
             except Exception as e:                    # fail LOUDLY, never silently skip the store (T111)
                 _log_judge_error("unblocker", futs[fut], "pass-crash", note=repr(e))
+    others = {}
+    for fsid, path, _anchor, name in fleet:
+        others.setdefault(name, []).append((fsid, str(path)))
+    with ThreadPoolExecutor(max_workers=_conc(concurrency)) as ex:       # after the pool above: both write the same stores
+        futs = {}
+        for fsid, path, _anchor, _name in fleet:         # no gate of its own: a session that asks about no other costs a look at its cards
+            try:
+                asks = _asks_about(fsid, others)
+                if asks:
+                    futs[ex.submit(_answered_elsewhere, fsid, str(path), asks, now)] = fsid
+            except OSError:
+                continue                                 # a store that does not read: the stage above has said so
+            except Exception as e:
+                _log_judge_error("unblocker", fsid, "pass-crash", note="elsewhere: %r" % e)
+        for fut in as_completed(futs):
+            try:
+                n += len(fut.result())
+            except Exception as e:
+                _log_judge_error("unblocker", futs[fut], "pass-crash", note="elsewhere: %r" % e)
     _gate_evict("unblock", {f[0] for f in fleet})
     if verbose:
         sys.stderr.write("romp-judge: unblocker lifted %d stale blocks\n" % n)

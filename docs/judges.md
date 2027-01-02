@@ -329,6 +329,27 @@ and a node that moved on mid-call (you resolved or cleared it) is skipped
 with a `drift-skip` error row rather than overwritten. `ROMP_UNBLOCKER=0`
 disables.
 
+The same pass closes a question you answered **in the session it is about**
+(`_answered_elsewhere`, `ELSEWHERE_SYS`). A manager and its worker often hold
+one question for you ("May tests run the second step?" on the manager's card,
+"May I run the second step?" on the worker's); you answer where the work is,
+and nothing in the manager's own conversation ever says so. So an open question
+that names another session is also held against what you typed there, one small
+call for all of a session's questions. Only your own words count, never mail,
+romp's lines or a script's tagged message, and only those sent after the
+question was written (the last thing said in the turn that asked, not the turn's
+start). Each is shown after what that session had said to you by then, so a bare
+"yes" or "push" answers what it followed and nothing else. The model has to name
+the message that answers, and one from before the question or from a session it
+does not name is refused by the code. Any doubt holds. The lift is
+dated as the block it lifts, in the asking session's own time, so that session's
+next question stands. The asking session gets one message from romp saying what
+you answered and where (`answered-elsewhere/` in the state directory holds it
+until it is taken; with Auto Nudge off none is sent), for it would ask again
+otherwise. `blockCheckPeer` remembers the newest message looked at for the question, so
+it is looked at once per new message there. A message that waited while
+the session finished its turn is left out: nobody knows when it was typed.
+
 **distiller.** When a top card completes and settles: `BACKGROUND:`
 (re-orientation for a reader who lost the thread) plus `TAKEAWAY:` (the one
 thing you would most want to know now that it is done), consuming the

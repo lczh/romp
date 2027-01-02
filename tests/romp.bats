@@ -944,6 +944,23 @@ MOCK
     [[ "$output" != *"WARNING"* ]]
 }
 
+@test "send: from inside a session an untagged send is marked as the session's, a command and the user's own shell are not" {
+    _stub_curl
+    export ROMP_SERVE_TOKEN=testtok
+    last() { grep '/send' "$MOCK_LOG" | tail -1; }
+    export ROMP_SID=11111111-2222-3333-4444-555555555555
+    run run_romp send web "go ahead"
+    [ "$status" -eq 0 ]
+    [[ "$(last)" == *"go ahead"*"romp-tag: session"* ]]
+    run run_romp send web --tag brief "go ahead"
+    [[ "$(last)" == *"romp-tag: brief"* && "$(last)" != *"romp-tag: session"* ]]
+    run run_romp send web "/compact"
+    [[ "$(last)" == *"/compact"* && "$(last)" != *"romp-tag"* ]]
+    unset ROMP_SID
+    run run_romp send web "go ahead"
+    [[ "$(last)" == *"go ahead"* && "$(last)" != *"romp-tag"* ]]
+}
+
 @test "send: a refusal the kernel answers as ok:false is printed in the kernel's words and exits non-zero" {
     # the kernel answers ok:false with an error for a message no running backend takes (a dead or names-only
     # session); `romp send` must never print ok for it (review find, 2026-09-11)

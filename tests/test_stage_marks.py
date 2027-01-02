@@ -85,6 +85,7 @@ ALLOW = {
     ("kernel.py", "_ensure_bundles", "after_the_other_build"): "waits on the checkout's build lock, then runs esbuild (and npm) as "
                                                                "subprocesses: no record read, no atom built (2026-11-12)",
     ("kernel.py", "main", "_ensure_postal_bus"): "starts the postal bus process",
+    ("kernel.py", "main", "_login_loop"): "whether a watched login's connection stands, and who waits for it",
     ("kernel.py", "main", "_tunnel_supervisor"): "ssh tunnel supervision and status",
     ("kernel.py", "_notify_bus_peer", "_revive_postal_bus"): "re-spawns the postal bus process",
     ("kernel.py", "_notify_bus_origin_trust", "_revive_postal_bus"): "re-spawns the postal bus process",

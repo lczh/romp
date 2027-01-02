@@ -33,9 +33,9 @@ class Rows(ts.MessagesNotYetOnDisk):
 
     def setUp(self):
         super().setUp()
-        self.seen, self.word_of, self.clear_of = collections.Counter(), {}, {}
+        self.seen, self.word_of, self.clear_of, self.login_of = collections.Counter(), {}, {}, {}
         for q in (mock.patch.object(rsh, "ROW_S", -1.0), mock.patch.object(rsh, "LANE_S", 1e12), mock.patch.object(km, "_compacting_word", lambda sid: self.word_of.get(sid)),
-                  mock.patch.object(km, "_clearing_now", lambda sid: self.clear_of.get(sid, False))):
+                  mock.patch.object(km, "_clearing_now", lambda sid: self.clear_of.get(sid, False)), mock.patch.object(km, "_login_waits", lambda sid: self.login_of.get(sid))):
             q.start(); self.addCleanup(q.stop)
         for p in ("states", "comments", "episodes", "timeline"):
             (jd.STATE / p).mkdir(exist_ok=True)
@@ -113,7 +113,7 @@ class Rows(ts.MessagesNotYetOnDisk):
                 tm.update(state="compacting", since=NOW - r.choice((10, 7, 6, 3)))
             elif r.random() < 0.3:
                 tm.update(interrupting=r.random() < 0.5, snapT=r.choice((None, float(NOW))))
-            self.word_of[sid], self.clear_of[sid] = r.choice((None, None, None, True, False)), r.random() < 0.08
+            self.word_of[sid], self.clear_of[sid], self.login_of[sid] = r.choice((None, None, None, True, False)), r.random() < 0.08, r.choice((None, None, None, "gate"))
             km._compact_clicked.pop(sid, None)
             if r.random() < 0.2:
                 km._compact_clicked[sid] = NOW - r.choice((5.5, 179, 181))
@@ -150,7 +150,7 @@ class Rows(ts.MessagesNotYetOnDisk):
         self.assertEqual((n, [w for w in why if not w.startswith("the live messages")]), ({"row same": 3 * ROUNDS - refused}, []), (jd.STATE / rsh.LOG).read_text()[-900:] if (jd.STATE / rsh.LOG).exists() else "")
         self.assertLessEqual(refused, ROUNDS // 20)
         if ROUNDS >= 60:
-            missing = {k for k in ("clearing", "compacting", "interrupting", "blocked", "needsInput", "retrying", "working", "awaitingBg", "ready") if not self.seen["state " + k]}
+            missing = {k for k in ("clearing", "compacting", "interrupting", "blocked", "needsInput", "retrying", "working", "needsLogin", "awaitingBg", "ready") if not self.seen["state " + k]}
             self.assertEqual(missing, set(), dict(self.seen))
             self.assertEqual([k for k in ("waits peer", "waits task", "waits agents", "waits mixed", "why delegated", "awaitingPeers", "awaitingTasks", "awaiting", "compacting", "clears", "comments") if not self.seen[k]],
                              [], dict(self.seen))

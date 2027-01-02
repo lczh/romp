@@ -1835,6 +1835,7 @@ html:not(.overlay-scrollbars) #composer-input { scrollbar-width: thin; scrollbar
 .dot.working { background: var(--st-working-bg); border: none; }
 .chip-ready { background: var(--st-ready-bg); color: var(--st-ready-fg); }
 .chip-needsInput { background: var(--st-needs-bg); color: var(--st-needs-fg); }   /* the Needs you chip in the category's colour (plans/needs-you.md); red is the hard stop's ring and marks alone */
+.chip-needsLogin { background: var(--st-needs-bg); color: var(--st-needs-fg); }   /* on the user as well: a host wants their login */
 .chip-awaiting { background: var(--st-needs-bg); color: var(--st-needs-fg); }   /* legacy name: an older remote kernel */
 /* the awaiting chip's peer NAME wears the identity colour itself (the user 2026-08-26, round two —
    the dot retired). The backing is ~85% black: opaque enough that any colour reads on it regardless
