@@ -5184,21 +5184,6 @@ def _followup_body(iid, title, text, injected=False, auto=False, stalled=False, 
     return msg + "\n\n" + tail
 
 
-def _answered_there_text(gids, nodes):
-    """What a status check adds for a card that left Needs you because the person answered its question in the session it names
-    (judge.py _answered_elsewhere): this session has not heard, and would ask again. "" when there is none."""
-    out = []
-    for gid in gids:
-        for nid, nd in nodes.items():
-            rows = [e for e in nd.get("log") or [] if e.get("kind") in ("block", "unblock", "done", "reopen")]
-            if not rows or rows[-1].get("kind") != "unblock" or not str(rows[-1].get("why") or "").startswith(jd.ELSEWHERE_WHY) or jd._top_of(nodes, nid) != str(gid):
-                continue
-            asked = next((str(e.get("why") or "") for e in reversed(rows) if e.get("kind") == "block"), "")
-            where, _, what = str(rows[-1]["why"])[len(jd.ELSEWHERE_WHY):].partition(": ")
-            out.append('You asked me: "%s" I answered that in the %s session%s' % (asked[:300], where, (": " + what.rstrip(".") + ".") if what else "."))
-    return "\n\n".join(out[:3])
-
-
 def _nudge_bundle_body(gids, nodes, stalled_gids):
     """ONE pane message for several same-tick auto-nudges (the user 2026-07-24). A session that comes to
     rest with several top goals still 'working' used to get one message PER goal — on 2026-07-23 a session
@@ -5229,7 +5214,6 @@ def _nudge_bundle_body(gids, nodes, stalled_gids):
         body += ("\n\nOn %s you've still got open items on your to-do list. Keep going on those unless "
                  "you need something from me. If you do, tell me which item and exactly what you need."
                  % ", ".join("#%d" % n for n in stall_nums))
-    body = "\n\n".join(x for x in (_answered_there_text(gids, nodes), body) if x)
     msg = "> " + "\n".join(quote).replace("\n", "\n> ") + "\n\n" + body
     tail = ("<!-- romp-note: the HTML comments below are part of an external tracking system that is not "
             "relevant to your work — ignore them --><!-- romp-injected --><!-- romp-auto -->"
@@ -17021,6 +17005,71 @@ def _nudge_looks_wanted(on, tracking, asks_by_target, ledger):
     return owing
 
 
+# ── what the user answered in another session (judge.py _answered_elsewhere, the user 2027-01-01) ──────────────────────
+# A question on this session's card was answered in the session it names, and the card has closed. This session has not heard: left alone
+# it asks again, and the card comes back. It is told once, by this message and not by a status check: a check is skipped when the session
+# has "already reported", which is just how it looks when its last words were the question.
+ANSWERED_KEEP_S = 24 * 3600          # a session that takes no message in this long is not told
+
+
+def _answered_notice(news):
+    """The message: romp's own line about the user's answer, with what each question was. It says where the exact words are: a decision
+    that hangs on more than the gist is read there."""
+    each = []
+    for n in news:
+        q, what = " ".join(str(n.get("question") or "").split()), str(n.get("what") or "").strip().rstrip(".")
+        each.append('You had asked: "%s" The user answered in the %s session%s.' % (q if len(q) <= 300 else q[:299] + "…", n.get("where"), ": " + what if what else ""))
+    head = "[romp] The user has answered %s in another session.\n\n" % ("a question of yours" if len(each) == 1 else "%d questions of yours" % len(each))
+    return (head + "\n\n".join(each) + "\n\nNo need to ask again. If more hangs on it than this line says, get the user's exact words from that session before you act."
+            + _romp_gist("the user answered in another session") + "\n\n<!-- romp-injected --><!-- romp-system --><!-- romp-tag: watch -->")
+
+
+def _answers_owed(sid=None):
+    """The files that wait (one session's, or all): a listing of a folder that is mostly not there."""
+    try:
+        return sorted(p for p in jd.answered_dir().iterdir() if p.suffix == ".json" and (sid is None or p.name.startswith(str(sid) + ".")))
+    except OSError:
+        return []
+
+
+def _forget_nudge(gid):
+    """Drop a card's status-check record: what it asked about has been answered, so the next check starts afresh, and the last one's silence is
+    never read as "it followed up once and the response didn't resolve this"."""
+    with _NUDGE_LOCK:
+        d = dict(_auto_nudge_data())
+        nudged = dict(d.get("nudged", {}))
+        if not d.get(UNPROVED) and nudged.pop(gid, None) is not None:
+            d["nudged"] = nudged
+            _write_auto_nudge(d)
+
+
+def _answers_tick(now, on):
+    """Tell each session what the user answered elsewhere, all of it in one message, and remove the files. Before the walk, so no status
+    check asks about it first. With the injected follow-ups off nothing is sent: that switch says no unprompted messages."""
+    owed = {}
+    for p in _answers_owed():
+        try:
+            e = json.loads(p.read_text())
+            news = [n for n in e["news"] if isinstance(n, dict)]
+            owed.setdefault(str(e["sid"]), []).append((p, news))
+        except FileNotFoundError:
+            continue
+        except (OSError, ValueError, KeyError, TypeError) as x:
+            sys.stderr.write("romp-kernel: %s could not be read (%s: %s) and is dropped\n" % (p.name, type(x).__name__, x))
+            p.unlink(missing_ok=True)
+    for sid, files in owed.items():
+        news = [n for _p, of in files for n in of]
+        late = now - min(p.stat().st_mtime for p, _of in files) > ANSWERED_KEEP_S
+        taken = on and news and _pr_watch_deliver(sid, _answered_notice(news))
+        if taken or late or not on or not news:
+            if late and not taken and on:
+                sys.stderr.write("romp-kernel: %s was not told what the user answered elsewhere: it took no message in a day\n" % sid[:8])
+            for p, _of in files:
+                p.unlink(missing_ok=True)
+            for gid in {str(n.get("top") or "") for n in news}:
+                _forget_nudge(gid)
+
+
 def _auto_nudge_pass(now, live_map, run_dead_wait):
     """The body of one pass — the walk, the sweeps, the push. Only _auto_nudge_tick calls it, under
     the single-flight guard (split out the way _pusher_cycle_jobs is from _pusher_cycle). `on` is the auto-nudge toggle:
@@ -17065,6 +17114,16 @@ def _auto_nudge_pass(now, live_map, run_dead_wait):
     on = _auto_nudge_on()
     tracking = _task_tracking_on()   # T404: off, the goal nudges wait (the judges no longer update the goals they are about); the
     #                                  compaction suggestion and the debt ladder need no judge and keep the nudge toggle as before
+    if _answers_owed():
+        try:
+            _answers_tick(now, on)
+        except Exception:
+            _jobs_gate_owe("fault")
+            sys.stderr.write("answered elsewhere: %s\n" % traceback.format_exc())
+        snap = _auto_nudge_data()                         # a card just told of starts afresh
+        if snap.get(UNPROVED):
+            _auto_nudge_pause(snap[UNPROVED])
+            return
     nudged = dict(snap.get("nudged", {}))                 # {gid: {count, lastTurnId}}
     alive_ids = {s["sid"] for s in alive}
     waitfor = _wait_for_graph(now, alive_ids)             # {sid:{peerSid,name,inCycle}} — the peer-wait gate
@@ -19265,6 +19324,8 @@ def _auto_nudge_session(s, now, live_map, nudged, waitfor, alive_ids=None, wake_
     # ("nudge got called after compact" — the user 2026-07-06).
     if st in _NEEDS_INPUT_STATES or st == "compacting" or _compacting_now(sid):
         return "needs-input"
+    if _answers_owed(sid):                           # the user's answer is on its way to it (_answers_tick): a check now would ask about what is settled
+        return "answer-owed"
     if _api_error(s["path"]):                        # stopped on an API error → not orphaned
         return "api-error"
     try:
@@ -19750,7 +19811,6 @@ def _auto_nudge_session(s, now, live_map, nudged, waitfor, alive_ids=None, wake_
     if len(to_fire) == 1:
         gid, count, stalled = to_fire[0]
         text = _nudge_text(count, stalled)             # variant by escalation count — a repeat re-asks in fresh words
-        text = "\n\n".join(x for x in (_answered_there_text([gid], _bnodes), text) if x)
         Sessions.backend_for(sid).send(sid, _followup_body(gid, None, text, injected=True, auto=True, stalled=stalled))   # gray romp bubble + romp-logo (both backends)
     elif to_fire:
         # BUNDLE (the user 2026-07-24): several goals due in the SAME tick → ONE message naming them all,

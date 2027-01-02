@@ -341,12 +341,14 @@ question was written (the last thing said in the turn that asked, not the turn's
 start). Each is shown after what that session had said to you by then, so a bare
 "yes" or "push" answers what it followed and nothing else. The model has to name
 the message that answers, and one from before the question or from a session it
-does not name is refused by the code. Any doubt holds. It runs in that direction
-alone: the session that needs the answer is the one that got it. The lift is
-dated just after the block, in the asking session's own time, so that session's
-next question stands; its next status check tells it what you answered and
-where. `blockCheckPeerT` remembers the newest message looked at, so a question
-is looked at once per new message there.
+does not name is refused by the code. Any doubt holds. The lift is
+dated as the block it lifts, in the asking session's own time, so that session's
+next question stands. The asking session gets one message from romp saying what
+you answered and where (`answered-elsewhere/` in the state directory holds it
+until it is taken; with Auto Nudge off none is sent), for it would ask again
+otherwise. `blockCheckPeer` remembers the newest message looked at for the question, so
+it is looked at once per new message there. A message that waited while
+the session finished its turn is left out: nobody knows when it was typed.
 
 **distiller.** When a top card completes and settles: `BACKGROUND:`
 (re-orientation for a reader who lost the thread) plus `TAKEAWAY:` (the one
