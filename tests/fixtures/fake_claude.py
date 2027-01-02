@@ -29,6 +29,10 @@ Behaviour:
                        tool_result user row, alternating) tagged parent_tool_use_id, from their own thread, starting
                        bgagent-delay=S seconds after the result (default 0.05) and bgagent-gap=S apart (default 0.05):
                        output the main conversation never opened a turn for
+  * FAKE_CLI_LIFECYCLE (env, any value): a user message sent under a `uuid` has the CLI's own record of it, `command_lifecycle` rows
+    queued, started and completed, and its turn begins with the UserPromptSubmit hook request, which waits for its answer. An initialize
+    meanwhile (a kernel reconnecting) has the prompt dropped, as the installed CLI does (2027-01-01): the request cancelled, a
+    `system`/`informational` row that says so, an empty result, `completed`.
   * Stdin end-of-file: finish the current turn, then exit 0 (probe finding 4).
   * FAKE_CLI_EOF_TURN (env, any value): at stdin end-of-file, instead, the installed CLI's shape while background work
     runs (2026-11-25): one more turn (the one it owes a finished task's notification), which starts a new background
@@ -90,6 +94,33 @@ def tokens(text: str) -> dict:
             k, v = tok.split("=", 1)
             out[k] = v
     return out
+
+
+_inits = [0]                             # initialize requests so far
+
+
+def _lifecycle(cu: str, state: str) -> None:
+    emit({"type": "command_lifecycle", "state": state, "command_uuid": cu, "uuid": str(uuid.uuid4()), "session_id": SESSION_ID})
+
+
+def _take(text: str, cu: str) -> bool:
+    """FAKE_CLI_LIFECYCLE: the start of a queued message's turn. False when it was dropped."""
+    _lifecycle(cu, "started")
+    rid, before = str(uuid.uuid4()), _inits[0]
+    emit({"type": "control_request", "request_id": rid, "request": {"subtype": "hook_callback", "callback_id": (_hooks.get("UserPromptSubmit") or ["hook_0"])[0],
+          "input": {"hook_event_name": "UserPromptSubmit", "session_id": SESSION_ID, "prompt": text}}})
+    with _resp_cv:
+        while rid not in _responses and _inits[0] == before:         # loop-ok: until the hook is answered or a kernel reconnects
+            _resp_cv.wait(timeout=0.2)
+        if _responses.pop(rid, None) is not None:
+            return True
+    emit({"type": "control_cancel_request", "request_id": rid})
+    emit({"type": "system", "subtype": "informational", "level": "warning", "session_id": SESSION_ID, "uuid": str(uuid.uuid4()), "content":
+          "UserPromptSubmit operation blocked by hook:\nThe SDK host reconnected before its prompt hook answered, so this prompt was not submitted. Send it again."})
+    emit({"type": "result", "subtype": "success", "is_error": False, "duration_ms": 1, "duration_api_ms": 0, "num_turns": 0, "result": "", "session_id": SESSION_ID,
+          "total_cost_usd": 0.0, "usage": {"input_tokens": 0, "output_tokens": 0}, "uuid": str(uuid.uuid4())})
+    _lifecycle(cu, "completed")
+    return False
 
 
 def wait_response(rid: str, cancel_after: float | None) -> dict | None:
@@ -206,6 +237,10 @@ def handle(line: str) -> None:
                     _hooks.setdefault(ev, []).extend(m.get("hookCallbackIds") or [])
             resp["response"] = {"commands": [], "hooks_applied": sorted(_hooks)}
         emit({"type": "control_response", "response": resp})
+        if req.get("subtype") == "initialize":
+            with _resp_cv:
+                _inits[0] += 1
+                _resp_cv.notify_all()
     elif t == "control_response":
         rid = str(((obj.get("response") or {}).get("request_id")) or "")
         with _resp_cv:
@@ -216,7 +251,10 @@ def handle(line: str) -> None:
         content = msg.get("content")
         text = content if isinstance(content, str) else " ".join(
             c.get("text", "") for c in (content or []) if isinstance(c, dict))
-        _turns.put(text)
+        cu = str(obj.get("uuid") or "") if os.environ.get("FAKE_CLI_LIFECYCLE") else ""
+        if cu:
+            _lifecycle(cu, "queued")
+        _turns.put((text, cu))
 
 
 _turns: "queue.Queue[str | None]" = None
@@ -267,12 +305,17 @@ def main() -> int:
         threading.Thread(target=_trigger_watch, args=(trig, float(os.environ.get("FAKE_CLI_TRIGGER_DELAY") or 1.0),
                                                       int(os.environ.get("FAKE_CLI_TRIGGER_COUNT") or 1)), daemon=True).start()
     while True:
-        text = _turns.get()
-        if text is None:
+        turn = _turns.get()
+        if turn is None:
             if os.environ.get("FAKE_CLI_EOF_TURN"):
                 return _eof_turn_then_wait()
             return 0          # end-of-file: the current turn (if any) has finished above (probe finding 4)
+        text, cu = turn
+        if cu and not _take(text, cu):
+            continue
         run_turn(text)
+        if cu:
+            _lifecycle(cu, "completed")
 
 
 if __name__ == "__main__":

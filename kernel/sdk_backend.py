@@ -4042,6 +4042,12 @@ UNWATCHED_STOP_KEY = "rompUnwatched"
 _POSTAL_MID_RE = getattr(_em, "POSTAL_RE", None) or re.compile(r"<!--\s*romp-msg-id:\s*(\S+?)\s*-->")
 
 
+# The CLI's word for a prompt it did not submit because an SDK host reconnected before its prompt hook answered (Claude Code, seen from 2.1.331 on; a
+# system/informational frame, and the same line in the transcript). SdkSession._on_prompt_dropped; host_transport.py has the same words.
+PROMPT_DROPPED = "reconnected before its prompt hook answered"
+ROMP_MARK = "<!-- romp-"         # a text romp composed or a card's reply: every one carries a marker
+
+
 def postal_mids(text) -> list[str]:
     """The postal message ids a fed text carries — its `<!-- romp-msg-id: <id> -->` markers, in order, deduped. A
     non-empty answer says the text is a bus BANNER (SdkBackend.deliver): peer mail, whose only durable copy is the
@@ -7629,6 +7635,9 @@ class SdkSession:
         # idle), "settled" (the turn it was fed into has since ended), "fault" (the landing scan raised:
         # logged once, the hold escapes on the next turn frame), "t", "off", "fsid" (the transcript mark the
         # landing scan starts at, _transcript_mark), plus the scan's own cursor keys}.
+        self._last_taken = None        # the fed text whose turn the CLI last started, until that turn's result (_on_prompt_dropped)
+        self._prompts_dropped: list = []       # the words of each prompt the CLI dropped, off the raw records as they came (HostTransport._note_prompt)
+        self._mail_returned: set = set()       # the letters that went back to the mail server, or to the queue, when the connection was lost; until the next result
         self._untaken = None
         # Does THIS connection's CLI write command_lifecycle frames romp can read? None until it says: True at its first
         # lifecycle frame (which precedes the init of the turn it starts) or an init naming CLI_LIFECYCLE_CAP; False at an
@@ -8705,6 +8714,8 @@ class SdkSession:
         conversation materialised, back at the head of the queue under their own ids; on a resumable conversation, peer
         banners go back to the bus by id and every other unlanded send is flagged, never re-fed (the docstring above),
         unless the CLI is proven gone (`cli_gone`), where the drop-mark reads the final transcript and re-delivers."""
+        if getattr(self, "_mail_returned", None) is not None:
+            self._mail_returned.update(m for t in stranded if isinstance(t, str) for m in postal_mids(t))      # on its way again: _on_prompt_dropped
         if stranded and not self.resume_sid:
             with self._lock:
                 self._q_prepend(stranded, self._unfeed_locked(stranded))   # back at the head under their own ids
@@ -13206,6 +13217,7 @@ class SdkSession:
         if cl.state not in _LIFECYCLE_TAKEN:
             return
         if cl.state == "started":
+            self._last_taken = u          # until this turn's result: a prompt dropped at its start is put back (_on_prompt_dropped)
             if u.get("settled") and getattr(self, "_inflight_texts", None) is not None:
                 with self._lock:
                     self._inflight_texts.append(u.get("item", u["text"]))
@@ -13222,6 +13234,51 @@ class SdkSession:
             self.backend._log("feed hold (%s): the CLI reports the held text %s without running it; the next queued text "
                               "goes in" % (self.name, cl.state))
         self._release_untaken()
+
+    def _on_prompt_dropped(self) -> None:
+        """The CLI says it dropped the prompt it was about to run (PROMPT_DROPPED): a kernel reconnected to it while it waited for the
+        prompt hook's answer, and it gives up the hook, writes no record of the prompt and reports it `completed`. A manager's letter
+        was lost that way on 2027-01-01, one second after a turn's end, its host re-executing into a new kernel's code: marked read,
+        in no transcript, and the session waited nine hours for it. A kernel restart opens the same gap. The text goes back to the
+        HEAD of the queue, whatever it is: a letter, the person's own words, romp's line. No scan of the transcript: the CLI's word
+        that it did not submit the prompt is the proof. Which text: the one the CLI last said it started, or still holds, when it is
+        the prompt the records name; after a restart only the records know it, and it is taken when it is known for romp's (a letter's
+        id, romp's marker, an echo nobody has seen land). Any other prompt is the CLI's own (a task's report, which the idle-queue
+        drive hands over; a scheduled prompt): said in the log, never sent as somebody's words. A letter that is in the queue already,
+        or went back to the mail server as this connection was made (_strand_texts), is not queued again, and the copy that came of
+        it is left alone. That is remembered, never read off the lists: the hello of a host empties those too."""
+        dropped = getattr(self, "_prompts_dropped", None)
+        asked = dropped.pop(0) if dropped else None
+        held = getattr(self, "_untaken", None)
+        said = postal_mids(asked or (getattr(self, "_last_taken", None) or held or {}).get("text") or "")
+        with self._lock:
+            again = said and (any(m in getattr(self, "_mail_returned", ()) for m in said) or any(m in postal_mids(q) for q in self._pending for m in said))
+        if again:
+            self._last_taken = None
+            self.backend._log("sdk %s: the CLI dropped a letter as this kernel reconnected (%s): it is on its way again already" % (self.sid[:8], ", ".join(said)), problem=False)
+            return
+        u = next((x for x in (getattr(self, "_last_taken", None), held)
+                  if x and (asked is None or echo_text_key(asked) == echo_text_key(x.get("text") or ""))), None)
+        self._last_taken = None
+        if u is not None:
+            item = u.get("item", u["text"])
+            if u is held:
+                self._untaken = None
+        elif asked and (postal_mids(asked) or ROMP_MARK in asked or self.backend._echo_unlanded(self.sid, asked)):
+            item = asked
+        else:
+            self.backend._log("sdk %s: the CLI dropped a prompt of its own as this kernel reconnected (%s)"
+                              % (self.sid[:8], "its words start %r" % asked[:40] if asked else "it does not say which"))
+            return
+        mids = postal_mids(item)
+        with self._lock:
+            fed = next((j for j, x in enumerate(self._inflight_texts) if x is item), None)
+            if fed is not None:
+                del self._inflight_texts[fed]
+            self._q_prepend([item], self._unfeed_locked([item]))       # back at the head under its own id
+        self._persist_queue()                                          # fed again at this turn's result, which the CLI writes next
+        self.backend._log("sdk %s: the CLI dropped a message as this kernel reconnected (%s): back at the head of the queue"
+                          % (self.sid[:8], ", ".join(mids) or "no letter"), problem=False)
 
     def _learn_lifecycle(self, d: dict) -> None:
         """An init frame says what this CLI can do (`capabilities`): whether it writes the lifecycle frames the feed hold
@@ -13252,6 +13309,9 @@ class SdkSession:
         if getattr(msg, "rate_limit_info", None) is not None \
                 or (isinstance(msg, AssistantMessage) and getattr(msg, "model", "") != "<synthetic>"):
             self._usage_heard_at = time.time()   # an API reply, whose usage numbers the CLI remembers (_record_usage_snapshot)
+        if isinstance(msg, SystemMessage) and getattr(msg, "subtype", None) == "informational" \
+                and PROMPT_DROPPED in str((getattr(msg, "data", None) or {}).get("content") or ""):
+            self._on_prompt_dropped()
         if isinstance(msg, SystemMessage) and getattr(msg, "subtype", None) == "init":
             self._learn_lifecycle(msg.data if isinstance(getattr(msg, "data", None), dict) else {})   # before the hold is read
         if getattr(self, "inflight", None) == 0 and getattr(self, "_lock", None) is not None \
@@ -13918,6 +13978,9 @@ class SdkSession:
                 # the CLI, its next streamed atom re-asserts 'working' via _forward — the stream is the truth.
                 self.inflight = 0
                 self._inflight_texts.clear()           # the CLI processed everything fed — same settle semantics
+                self._last_taken = None                # its turn ran: nothing of it was dropped
+                if getattr(self, "_mail_returned", None):
+                    self._mail_returned.clear()        # a prompt dropped as the connection was made is said before its result
                 self._refusal_this_turn = False        # the turn's refusal frame, if any, has been read into the cause
                 if getattr(self, "_untaken", None) is not None:
                     # a text fed MID-turn is still in the CLI's queue at this result: the CLI drains it
@@ -16649,6 +16712,7 @@ class SdkBackend:
 
     def _new_host_transport(self, sess, sock, offset):
         ht = _ht()
+        sess._prompts_dropped = dropped = []         # each connection's own: a line the last one never read would answer for another
         return ht.HostTransport(str(sock), kernel=self._kernel_identity(), ack=offset,
                                 end_grace=sess._host_end_grace or ht.sh.END_GRACE_DEFAULT_S,
                                 on_ack=lambda off, s=sess: self._write_host_ack(s),
@@ -16657,6 +16721,7 @@ class SdkBackend:
                                 on_exit=lambda ex, s=sess: self._host_ended(s, ex),
                                 on_reexec=lambda f, s=sess: self._on_host_reexec_now(s),
                                 on_lost=lambda t, s=sess: self._on_host_socket_lost(s, t),
+                                on_prompt_dropped=dropped.append,
                                 on_fault=lambda f, s=sess: self._on_host_fault(s, f),
                                 alive=lambda s=sess: self._host_alive_why(s.sid))
 
@@ -20882,6 +20947,12 @@ class SdkBackend:
             return size, fsid
         except Exception:
             return None, None
+
+    def _echo_unlanded(self, sid: str, text: str) -> bool:
+        """Is `text` a send of the person's that has no record yet: its echo still stands (reseeded after a restart)?"""
+        key = echo_text_key(text)
+        with self._live_lock:
+            return any(a.get("_echo_text") and not a.get("_landed") and echo_text_key(a["_echo_text"]) == key for a in list((self._live.get(sid) or {}).values()))
 
     def _persist_echoes(self, sid: str) -> None:
         """Mirror the sid's UNLANDED input echoes to the registry (reg['echoes']), the way _persist_queue

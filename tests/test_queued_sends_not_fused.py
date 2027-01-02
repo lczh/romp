@@ -2001,6 +2001,52 @@ class LifecycleTakes(unittest.TestCase):
         self._wait(lambda: len(c2.writes) == 1, "the follow-up fed once the held text was taken")
         self.assertEqual(c2.writes[0][0], "and a typed follow-up")
 
+    def _dropped_across_a_re_exec(self, queued, started, again=None):
+        """A letter the CLI began as the kernel reconnected, and dropped (SdkSession._on_prompt_dropped): how many copies the CLI is fed after
+        it, and what the mail server was asked to take back. `queued`: the session had read that the CLI holds it; `started`: that its
+        turn began, before the reconnect or after; `again`: when the mail server's own second delivery comes, before the CLI's word or after."""
+        letter = "####################\n\U0001F4EC a synthetic note from peer api\n<!-- romp-msg-id: lab-0002 -->"
+        restored = []
+        self.be.postal_restore = lambda sid, mids: (restored.append(list(mids)), set(mids))[1]
+        s, c = self.s, self._first_turn()
+        self.assertTrue(self.be.deliver(SID, letter))
+        self._wait(lambda: len(c.writes) == 2, "the letter forwarded mid-turn")
+        cu = c.uuids[1]
+        if queued:
+            self._life(c, cu, "queued")
+        self._result_frame(c)
+        self._wait(lambda: s.inflight == 0 and s._untaken and s._untaken.get("settled"), "the turn ended with the letter held")
+        if started == "before":
+            self._life(c, cu, "started")
+            self._wait(lambda: s._untaken is None, "taken")
+        self._host_road()
+        self._reexec_at_the_turns_end(c)
+        self._wait(lambda: len(self._Client.instances) == 2 and s.client is self._Client.instances[1], "the reconnect")
+        c2 = self._Client.instances[1]
+        if again == "before":
+            self.assertTrue(self.be.deliver(SID, letter))
+            self._wait(lambda: len(c2.writes) == 1, "the mail server's copy is fed")
+        if started == "after":
+            self._life(c2, cu, "started")
+        s._prompts_dropped.append(letter)                           # the transport's word, off the raw records
+        self._push(c2, _SystemMessage("informational", {"content": "UserPromptSubmit operation blocked by hook:\nThe SDK host " + sb.PROMPT_DROPPED + ", so"}, uuid=self._uid()))
+        self._result_frame(c2)                                      # the dropped prompt's own, empty
+        self._life(c2, cu, "completed")
+        self._settle()
+        if again == "after":
+            self.assertTrue(self.be.deliver(SID, letter))
+        self._settle()
+        after = [w[0] for x in self._Client.instances[1:] for w in x.writes]      # all of them: an idle session here is relaunched for its billing
+        return after.count(letter) + s.pending().count(letter), restored
+
+    def test_a_dropped_letter_is_fed_once_more_and_once_only(self):
+        for queued, started, again, back in ((True, "before", None, []), (True, "after", None, []),
+                                             (False, "after", "before", [["lab-0002"]]), (False, "after", "after", [["lab-0002"]])):
+            with self.subTest(queued=queued, started=started, again=again):
+                self.tearDown()
+                self.setUp()
+                self.assertEqual(self._dropped_across_a_re_exec(queued, started, again), (1, back), self.lines[-6:])
+
     def test_a_carried_hold_that_meets_another_cli_takes_the_stranded_road_and_the_queue_moves(self):
         """The handover failed and the connect started a fresh CLI (the hello names another CLI): the text was in the old
         CLI's queue, so it takes the stranded road (flagged, on a resumable conversation) and the hold goes, never waiting

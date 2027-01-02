@@ -461,6 +461,14 @@ class _Writer:
         self.closed = True
 
 
+class AMessageTheCliHolds(unittest.TestCase):
+    def test_one_it_never_speaks_of_counts_for_ten_seconds_and_one_it_says_it_holds_until_it_says_otherwise(self):
+        h = object.__new__(sh.SessionHost)
+        for at, holds in (({}, False), ({"a": None}, True), ({"a": time.monotonic()}, True), ({"a": time.monotonic() - sh.UNSPOKEN_S - 1}, False)):
+            h._queued = at
+            self.assertIs(h._holds_a_message(), holds, at)
+
+
 class TheHostSignalsOnlyItsLiveCli(unittest.TestCase):
     """The review of #281 (2026-10-18): the `signal` frame (a Restart's TERM, Stop's INT and KILL) called os.kill on the
     CLI's pid number whatever had become of the CLI, so a frame that arrived after the CLI exited and was reaped, in the
@@ -884,6 +892,97 @@ class HostProcess(unittest.TestCase):
         self.assertEqual([r["kind"] for r in log if r["kind"] in ("reexec-deferred", "reexec", "reexeced")], ["reexec-deferred", "reexec", "reexeced"])
         self.assertTrue(any(r["kind"] == "turn-reopened" for r in log), "the bookkeeping rows re-opened a turn, which the after turn's result closed")
         self.assertEqual([r for r in log if r["kind"] in ("journal-offset-drift", "journal-write-failed")], [])
+
+    def _told(self, **over):
+        cli, ctl = os.path.join(self.state, "told"), os.path.join(self.state, "ctl")
+        Path(cli).write_text(TOLD_CLI); os.chmod(cli, 0o755)
+
+        def tell(src):
+            with socket.socket(socket.AF_UNIX) as c:
+                c.connect(ctl); f = c.makefile("rw"); f.write(json.dumps(src) + "\n"); f.flush()
+                return json.loads(f.readline())
+        host, sock, spec = self._start(cli_path=cli, env_extra={"TOLD_SOCK": ctl}, **over)
+        deadline = time.time() + 10
+        while not os.path.exists(ctl):                      # loop-ok: a bounded wait on the fake CLI's own start
+            self.assertLess(time.time(), deadline)
+            time.sleep(0.01)
+        return host, sock, tell
+
+    def _until(self, fn, why, timeout=15):
+        deadline = time.time() + timeout
+        while not fn():                                       # loop-ok: a bounded wait on the condition named
+            self.assertLess(time.time(), deadline, "%s: %r" % (why, self._hostlog()[-8:]))
+            time.sleep(0.01)
+
+    def test_a_message_the_cli_has_said_nothing_of_yet_is_waited_for_and_so_is_an_open_hook(self):
+        """A line written just before the turn's result: the CLI's `queued` comes after it. And a result while a request is open (a hook of
+        a prompt nothing here fed): the last look before the exec is at all of it."""
+        host, sock, tell = self._told()
+        tell("reader()")
+        k, _ = self._attach(sock)
+        row = lambda state, cu: "out({'type':'command_lifecycle','state':%r,'command_uuid':%r})\n" % (state, cu)
+        ends = "out({'type':'result','subtype':'success','is_error':False})\n"
+        why = lambda: [r.get("reason") for r in self._hostlog() if r["kind"] in ("reexec-deferred", "reexec")][1:]      # past the one at the ask
+        sent = lambda cu: k.send({"t": "in", "data": json.dumps({"type": "user", "uuid": cu, "message": {"role": "user", "content": cu}})})
+        sent("c1")
+        tell(row("started", "c1"))
+        k.recv_until(lambda f: f.get("t") == "out" and f["data"].get("state") == "started")
+        sp = Path(self.state) / "hosts" / SID / "spawn.json"
+        sp.write_text(json.dumps(dict(json.loads(sp.read_text()), version="def67890")))
+        self.assertEqual(self._reexec(k).get("when"), "at-turn-end")
+        sent("c2")
+        k.send({"t": "ping"})
+        k.recv_until(lambda f: f.get("t") == "pong")
+        tell(ends)
+        self._until(lambda: why() == ["message-queued"], "the line just written")
+        tell(row("queued", "c2") + row("started", "c2") + "out({'type':'control_request','request_id':'h1','request':{'subtype':'hook_callback','callback_id':'hook_0',"
+             "'input':{'hook_event_name':'UserPromptSubmit','prompt':'c2'}}})\n")
+        k.recv_until(lambda f: f.get("t") == "out" and f["data"].get("request_id") == "h1")
+        k.frames.clear()                                                 # recv_until gives the first match it ever had
+        self.assertEqual(self._reexec(k).get("when"), "at-turn-end", "asked while the hook waits, with no turn counted")
+        tell(ends)
+        self._until(lambda: why()[-1:] == ["request-open"], "the open hook")
+        k.send({"t": "in", "data": json.dumps({"type": "control_response", "response": {"subtype": "success", "request_id": "h1", "response": {}}})})
+        k.send({"t": "ping"})
+        k.recv_until(lambda f: f.get("t") == "pong")
+        # the handover begins at a result with nothing held, and reads the next record, in the same write, before its last look
+        tell("os.write(1, (json.dumps({'type':'result','subtype':'success','is_error':False}) + chr(10)"
+             " + json.dumps({'type':'command_lifecycle','state':'queued','command_uuid':'c3'}) + chr(10)).encode())")
+        self._until(lambda: why()[-1:] == ["message-queued"], "held since the result")
+        tell(row("started", "c3") + ends)
+        k.recv_until(lambda f: f.get("t") == "reexec-now", timeout=25)
+        k.close()
+        self.assertEqual(self._lease_version_becomes("def67890", timeout=25).get("version"), "def67890")
+
+    def test_a_message_that_waits_for_the_turns_end_defers_the_handover_past_its_own_turn(self):
+        """2027-01-01: a manager's letter, queued in the CLI one second before the turn's end. The host re-executed at that end, the kernel
+        reconnected while the CLI waited for the letter's prompt hook, and the CLI dropped the letter. The handover now waits for the
+        turn the letter starts, and while a request of the CLI's is open."""
+        host, sock, spec = self._start(env_extra={"FAKE_CLI_LIFECYCLE": "1"})
+        k, _ = self._attach(sock)
+        sp = Path(self.state) / "hosts" / SID / "spawn.json"
+        sp.write_text(json.dumps(dict(json.loads(sp.read_text()), version="def67890")))
+        def sent(text, cu):
+            k.send({"t": "in", "data": json.dumps({"type": "user", "uuid": cu, "message": {"role": "user", "content": text}})})
+        def asked(text):
+            return k.recv_until(lambda f: f.get("t") == "out" and f["data"].get("type") == "control_request" and f["data"]["request"]["input"].get("prompt") == text, timeout=15)["data"]
+        def answers(req):
+            k.send({"t": "in", "data": json.dumps({"type": "control_response", "response": {"subtype": "success", "request_id": req["request_id"], "response": {}}})})
+        sent("one sleep=1.2", "c1")
+        answers(asked("one sleep=1.2"))
+        k.recv_until(lambda f: f.get("t") == "out" and f["data"].get("type") == "assistant", timeout=15)
+        sent("the letter sleep=0", "c2")
+        k.recv_until(lambda f: f.get("t") == "out" and f["data"].get("state") == "queued" and f["data"].get("command_uuid") == "c2", timeout=15)
+        self.assertEqual(self._reexec(k).get("when"), "at-turn-end")
+        req = asked("the letter sleep=0")                                # its turn starts, on the host that was there
+        self.assertEqual([(r["kind"], r.get("reason")) for r in self._hostlog() if r["kind"] in ("reexec-deferred", "reexec")][-1], ("reexec-deferred", "message-queued"))
+        answers(req)
+        k.recv_until(lambda f: f.get("t") == "reexec-now", timeout=25)
+        k.close()
+        self.assertEqual(self._lease_version_becomes("def67890", timeout=25).get("version"), "def67890")
+        rows = [r for r in self._transcript_records()]
+        self.assertEqual([r["type"] for r in rows].count("result"), 2)
+        self.assertFalse([r for r in rows if r.get("subtype") == "informational"], "nothing was dropped")
 
     def test_a_turn_re_opened_during_the_handovers_flush_defers_it(self):
         """The other deferral (a pin: the base deferred here too, before its drain): a row arriving while the journal flush runs
@@ -1638,27 +1737,6 @@ class RustHostProcess(HostProcess):
         self._taken = True
 
     # ── what an independent review broke (2026-12-24), each with the CLI doing exactly what it takes ──
-    def _told(self, **over):
-        cli, ctl = os.path.join(self.state, "told"), os.path.join(self.state, "ctl")
-        Path(cli).write_text(TOLD_CLI); os.chmod(cli, 0o755)
-
-        def tell(src):
-            with socket.socket(socket.AF_UNIX) as c:
-                c.connect(ctl); f = c.makefile("rw"); f.write(json.dumps(src) + "\n"); f.flush()
-                return json.loads(f.readline())
-        host, sock, spec = self._start(cli_path=cli, env_extra={"TOLD_SOCK": ctl}, **over)
-        deadline = time.time() + 10
-        while not os.path.exists(ctl):                      # loop-ok: a bounded wait on the fake CLI's own start
-            self.assertLess(time.time(), deadline)
-            time.sleep(0.01)
-        return host, sock, tell
-
-    def _until(self, fn, why, timeout=15):
-        deadline = time.time() + timeout
-        while not fn():                                       # loop-ok: a bounded wait on the condition named
-            self.assertLess(time.time(), deadline, "%s: %r" % (why, self._hostlog()[-8:]))
-            time.sleep(0.01)
-
     def _ask_reexec(self, sock, program=None):
         k = KernelSide(sock)
         k.send({"t": "reexec", "python": program or str(RUST_HOST), "launcher": os.path.join(BIN, "romp-session-host"), "version": "x"})

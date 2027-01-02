@@ -260,6 +260,11 @@ async def request_reexec(sock_path, python: str, launcher: str, version: str, ti
             pass
 
 
+# The CLI's word for a prompt it did not submit because an SDK host reconnected before its prompt hook answered (Claude Code, seen from 2.1.331 on: a
+# system/informational record, and the same line in the transcript).
+PROMPT_DROPPED = "reconnected before its prompt hook answered"
+
+
 class HostTransport(_Base):
     """The SDK's Transport over the host's socket (live) or over an orphan journal (replay).
 
@@ -281,7 +286,7 @@ class HostTransport(_Base):
     The session's receive loop is the same either way, which is the point."""
 
     def __init__(self, sock_path=None, *, kernel=None, ack=sh.ACK_NONE, end_grace=sh.END_GRACE_DEFAULT_S,
-                 on_ack=None, on_hello=None, on_stderr=None, on_exit=None, on_fault=None, journal_dir=None, on_reexec=None,
+                 on_ack=None, on_hello=None, on_stderr=None, on_exit=None, on_fault=None, journal_dir=None, on_reexec=None, on_prompt_dropped=None,
                  on_lost=None, alive=None, ending_ok=False):
         self.sock_path = str(sock_path) if sock_path else None
         self.ending_ok = bool(ending_ok)   # a hello saying `ending` is accepted (an end-only transport), else HostInputClosed
@@ -302,6 +307,9 @@ class HostTransport(_Base):
         self.on_post_end_term = None    # called with None once that SIGTERM was asked for, or with the exception that stopped it
         self.on_ack, self.on_hello, self.on_stderr, self.on_exit, self.on_fault = on_ack, on_hello, on_stderr, on_exit, on_fault
         self.on_reexec = on_reexec      # the host's `reexec-now`: it is about to exec into the kernel's code and close this socket
+        self.on_prompt_dropped = on_prompt_dropped      # called with a dropped prompt's words, None where the records do not say (_note_prompt)
+        self._prompts_asked: dict = {}         # the prompts the CLI asked the prompt hook about, by request
+        self._prompt_canceled = None           # the one whose request it took back last
         self.on_lost = on_lost          # the socket ended without this kernel asking (no detach, no close): called with this
         #                                 transport before the stream's error, so the backend can tell a handover whose
         #                                 `reexec-now` frame never reached it from a lost host (2026-09-22)
@@ -623,7 +631,29 @@ class HostTransport(_Base):
         self._advance(out)
         self._tag(out.get("offset"), out["data"])
         self._mark_unwatched(out["data"])
+        self._note_prompt(out["data"])
         return out["data"]
+
+    def _note_prompt(self, data) -> None:
+        """Which prompt the CLI dropped, off the records themselves and in their order (SdkSession._on_prompt_dropped). A hook request it
+        takes back before the hook ran never reaches the hook, so the request is the one place with the prompt's words; the cancel names
+        the request; the line that says "not submitted" follows it. Paired here, since the session reads the records later than they come,
+        and the next prompt's request can be in by then."""
+        if getattr(self, "on_prompt_dropped", None) is None or not isinstance(data, dict):
+            return
+        kind, rid = data.get("type"), str(data.get("request_id") or "")
+        if kind == "control_request":
+            req = data.get("request") if isinstance(data.get("request"), dict) else {}
+            inp = req.get("input") if isinstance(req.get("input"), dict) else {}
+            if req.get("subtype") == "hook_callback" and inp.get("hook_event_name") == "UserPromptSubmit":
+                self._prompts_asked[rid] = str(inp.get("prompt") or "")
+                while len(self._prompts_asked) > 8:          # answered ones are never taken out: the last few are enough
+                    self._prompts_asked.pop(next(iter(self._prompts_asked)))
+        elif kind == "control_cancel_request" and rid in self._prompts_asked:
+            self._prompt_canceled = self._prompts_asked.pop(rid)
+        elif kind == "system" and data.get("subtype") == "informational" and PROMPT_DROPPED in str(data.get("content") or ""):
+            dropped, self._prompt_canceled = self._prompt_canceled, None
+            self.on_prompt_dropped(dropped)
 
     def _mark_unwatched(self, data) -> None:
         """A record handed over while the session's set of requests held from before this kernel life first attached is

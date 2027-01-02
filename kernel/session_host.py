@@ -49,6 +49,7 @@ from pathlib import Path
 PROTOCOL_VERSION = 1
 LEASE_HEARTBEAT_S = 3.0          # the stage 1 cadence (sdk_backend.LEASE_HEARTBEAT_S; pinned equal by a test)
 HOOK_TIMEOUT_S = 540.0           # what the kernel registers on every hook matcher (inside the CLI's 600 s default)
+UNSPOKEN_S = 10.0                # a message written to the CLI counts as held by it for so long without a word of it (_holds_a_message)
 HOOK_SELF_ANSWER_S = 480.0       # a parked hook is answered by the host after this much parking, unattached
 END_GRACE_DEFAULT_S = 120.0      # `end` without a grace: the long bound (conserve_close, request_reconnect)
 END_GRACE_KILL_S = 5.0           # the kernel's kill: `end` with this bound
@@ -743,6 +744,9 @@ class SessionHost:
             with open(reexec_path) as f:
                 self.reexec = json.load(f)
         self._reexec_pending = None            # (python, launcher) once a kernel asked and a turn was open: run at its result
+        self._queued: dict = {}                # messages the CLI has and has not begun, by uuid: when it was written to it, or None once the
+        #                                        CLI says it holds it (`command_lifecycle`). The next turn starts with one (_holds_a_message)
+        self._lifecycle = False                # whether this CLI says so at all
         self._reexec_running = False           # a handover is being decided or done: a second request is refused meanwhile
         self._reader_hold = None               # an Event the stdout reader waits on between records; cleared for the handover
         self._journal_skip: set = set()        # offsets the handover wrote itself; the writer passes them by
@@ -1015,6 +1019,9 @@ class SessionHost:
             if self.inflight > 0 or pending:
                 self._defer(python, launcher, "output-arriving", pendingBytes=pending)
                 return
+            if self.parked.open or self._holds_a_message():
+                self._defer(python, launcher, "request-open" if self.parked.open else "message-queued")
+                return
             for off in sorted(self._unwritten):
                 if off == self.journal.next_offset:
                     self.journal.append(self._unwritten[off])
@@ -1237,9 +1244,17 @@ class SessionHost:
             self.inflight = 0
             self.main_turns = 0
             self.idle_since = self.now()
-            if self._reexec_pending is not None:                  # a kernel asked mid-turn: the turn's end is the event
+            if self._reexec_pending is not None and self._holds_a_message():
+                # the next message starts now: a kernel that reconnects while its prompt hook is open has the CLI drop it
+                self.log("reexec-deferred", reason="message-queued", queued=len(self._queued))
+            elif self._reexec_pending is not None:                # a kernel asked mid-turn: the turn's end is the event
                 python, launcher = self._reexec_pending
                 asyncio.ensure_future(self._reexec_now(python, launcher))
+        elif mt == "command_lifecycle":
+            self._lifecycle = True
+            self._queued.pop(str(msg.get("command_uuid") or ""), None)
+            if msg.get("state") == "queued":
+                self._queued[str(msg.get("command_uuid") or "")] = None
         elif mt in ("assistant", "user") and not (mt == "user" and _command_echo(msg)):   # a control request's echo: no turn
             main = not msg.get("parent_tool_use_id")
             if self.inflight == 0:
@@ -1345,7 +1360,7 @@ class SessionHost:
                         if target is None:
                             self.log("reexec-refused", reason=why)
                             self._send(writer, {"t": "reexec", "ok": False, "reason": why})
-                        elif self.inflight > 0:
+                        elif self.inflight > 0 or self._holds_a_message() or self.parked.open:
                             self._reexec_pending = target
                             self.log("reexec-deferred", inflight=self.inflight)
                             self._send(writer, {"t": "reexec", "ok": True, "when": "at-turn-end"})
@@ -1473,6 +1488,12 @@ class SessionHost:
             self._send(writer, self.exit_info)
         await writer.drain()
 
+    def _holds_a_message(self) -> bool:
+        """Whether the CLI has a message it has not begun: one it says it holds, or one written to it a moment ago that it has said nothing
+        of yet (a result closes the count of open turns over that one too). Of a line it never speaks of, ten seconds."""
+        now = time.monotonic()
+        return any(at is None or now - at < UNSPOKEN_S for at in self._queued.values())
+
     def _queue_in(self, data: str) -> None:   # (the turn-opening test is _opens_turn, module level, so the kernel's tests can pin it)
         """One line from the kernel for the CLI's stdin: bookkeeping now, the write on the stdin pump. A user
         message opens a turn; a control_response for a request already answered is dropped.
@@ -1493,6 +1514,8 @@ class SessionHost:
             if obj.get("type") == "user" and _opens_turn(obj):
                 self.inflight += 1
                 self.main_turns += 1
+                if self._lifecycle and obj.get("uuid"):
+                    self._queued[str(obj["uuid"])] = time.monotonic()
             elif obj.get("type") == "control_response":
                 rid = str(((obj.get("response") or {}).get("request_id")) or "")
                 if rid in self.parked.answered:
