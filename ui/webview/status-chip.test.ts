@@ -28,15 +28,15 @@ const doc = { createElement: (tag: string) => new FakeNode(tag), createTextNode:
 
 test("the label map is exhaustive over the chip states at compile time, and the union lives beside it", () => {
   const CHIP = read("status-chip.ts");
-  assert.match(CHIP, /^export type ChipState = "working" \| "ready" \| "needsInput" \| "awaiting" \| "awaitingBg" \| "idle" \| "closed" \| "compacting" \| "clearing" \| "blocked" \| "retrying" \| "interrupting" \| "opening";/m);
+  assert.match(CHIP, /^export type ChipState = "working" \| "ready" \| "needsInput" \| "awaiting" \| "awaitingBg" \| "idle" \| "closed" \| "compacting" \| "clearing" \| "blocked" \| "retrying" \| "interrupting" \| "opening" \| "needsLogin";/m);
   assert.match(CHIP, /\} satisfies Record<ChipState, string>;/, "a state added to the union without a word fails to compile (main's exhaustiveness, kept)");
   assert.doesNotMatch(RENDER, /^type ChipState =/m, "render.ts imports the union");
   assert.match(CHIP, /export function hostPartsNodes|hostPartsNodes\(w\.peer\.host, w\.peer\.name, doc\)/, "the peer's name node is built in the same document as the chip");
 });
 
 test("stateLabel: the map's word in sentence case, a state the map lacks in sentence case, nothing for none", () => {
-  assert.deepEqual(["working", "ready", "needsInput", "awaiting", "awaitingBg", "blocked", "retrying", "closed"].map(stateLabel),
-    ["Working", "Ready", "Needs you", "Needs you", "Awaiting", "API error", "API retrying…", "Closed"]);   // the Needs you chip (plans/needs-you.md)
+  assert.deepEqual(["working", "ready", "needsInput", "awaiting", "awaitingBg", "blocked", "retrying", "closed", "needsLogin"].map(stateLabel),
+    ["Working", "Ready", "Needs you", "Needs you", "Awaiting", "API error", "API retrying…", "Closed", "Waiting for your login"]);   // the Needs you chip (plans/needs-you.md)
   assert.equal(stateLabel("frobnicating"), "Frobnicating", "an unknown state: its own name, first letter up, the rest down");
   assert.equal(stateLabel("SHOUTING"), "Shouting"); assert.equal(stateLabel(""), ""); assert.equal(stateLabel(null), ""); assert.equal(stateLabel(undefined), "");
   assert.equal(CHIP_LABEL.awaitingBg, "Awaiting");
@@ -98,7 +98,7 @@ test("pinned: the bar and the tag overview's rows both build from this module; n
   assert.doesNotMatch(RENDER, /snap-flag/); assert.doesNotMatch(CSS, /snap-flag \{|snap-flag\.needs/, "…and its rules");
   // the model picks the chip: on you → the bar's word for the session's own state, else the feed's column word; awaiting → the status's kind, count, rows, peers
   assert.match(SNAP, /import \{ chipWords, type ChipStatusLike, type ChipWords \} from "\.\/status-chip";/);
-  assert.match(SNAP, /const chip = \(feedBlock \|\| st\.needsYou\) \? chipWords\(\{ state: s\?\.status && tabStateClass\(s\.status\) === "tab-blocked" \? "blocked" : "needsInput" \}\)\s*\n\s*: st\.waiting \? chipWords\(s\?\.status \|\| \{\}\) : null;/, "API error only for the tab's own on-you API error (the flags), else the feed's column word");
+  assert.match(SNAP, /const chip = \(feedBlock \|\| st\.needsYou\) \? chipWords\(\{ state: s\?\.status && tabStateClass\(s\.status\) === "tab-blocked" \? "blocked" : s\?\.status\?\.state === "needsLogin" \? "needsLogin" : "needsInput" \}\)\s*\n\s*: st\.waiting \? chipWords\(s\?\.status \|\| \{\}\) : null;/, "API error only for the tab's own on-you API error (the flags), else the feed's column word");
   assert.match(SNAP, /if \(r\.chip && r\.chip\.text && stateWord !== r\.chip\.text\) parts\.push\(r\.chip\.text\);/, "the spoken label says the chip's words once");
   assert.match(CSS, /\.chip \{[^}]*line-height: normal;/s, "a span chip and a button chip stand the same height");
   assert.match(SNAP, /if \(s === "awaitingBg"\) return \{ pip: "waiting", state: chipWords\(st\)\.text, needsYou: false, waiting: true, closed: false \};/, "the spoken state is the chip's words");

@@ -29,7 +29,7 @@ test("the stop button acknowledges its click instantly: chip flips, button + tim
 });
 
 test("INTERRUPTING is a first-class chip state: labeled, styled, timerless, buttonless", () => {
-  assert.match(CHIP, /"interrupting" \| "opening";/, "in the ChipState union (opening joined it 2026-08-05; the union lives in status-chip.ts since T322b)");
+  assert.match(CHIP, /"interrupting" \| "opening" \| /, "in the ChipState union (opening joined it 2026-08-05; the union lives in status-chip.ts since T322b)");
   assert.match(CHIP, /interrupting: "Interrupting…",/);   // CHIP_LABEL lives in status-chip.ts since T322b
   // the generic chip branch renders it; the stop button is drawn for working/compacting AND the stuck
   // retrying/blocked states — but NEVER for interrupting (the stop is already in flight)

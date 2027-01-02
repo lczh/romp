@@ -83,6 +83,7 @@ EOF
     _romp_cmd "romp tag [<name>] [--add ...]" -         "Session tags: bare lists them; <name> with --add/--remove/--color/--delete merges one (a tagged session leaves the no-tags view); --host <kernel> edits an attached kernel's tag; --rename renames"
     _romp_cmd "romp watch-pr <n> [--repo o/r]" -        "One mail here when the PR lands or fails — the kernel owns the watch, so it survives restarts (replaces the mortal shell loop)"
     _romp_cmd "romp login add|list|remove|link|unlink <label>" - "The stored Claude logins a session can be billed to beside the machine's own: add records a COMMAND that prints the login's setup-token on demand (--cmd '<shell line>'; how the token is kept is the user's); list and remove print labels only, never a token; link --same-as <host> records that a login is the same Claude account as that machine's sign-in (copied from its kernel; --on <host> when the login is on another connected kernel; unlink takes it back)"
+    _romp_cmd "romp watch-login [<host> [--off]]" -   "A host only you can log in to: one notice when its login ends, and the sessions it stops are told when it is back"
     _romp_cmd "romp watch --cmd '<pred>' [...]" -       "One mail when the command exits 0 (or the timeout passes; --repeat: one each time it comes to hold, --each: one for every exit 0, for a week) — kernel-owned like watch-pr, for ANY background wait (--every Ns --timeout Ns --note '...' | --list | --cancel <id>)"
     _romp_cmd "romp board define|list|show|remove <id>" - "The card boards a producer or you can make (plans/card-boards.md): define <id> --from <file> | --json <text> writes a board's definition (categories, sort, bell, badge); list and show read them; remove takes one away once no card stands on it"
     _romp_cmd "romp pane define|list|show|remove <id>" - "The dashboard panes as data (plans/panes-as-data.md): define <id> --from <file>|--json <text> (id, title, source, on, experimental, protocol), list, show, remove; a shipped pane's id is refused."
@@ -1258,6 +1259,54 @@ print(json.dumps(b))' "$_w_cmd" "$_w_key" "$_w_who" "$_w_every" "$_w_timeout" "$
     fi
     _err="$(python3 -c 'import json,sys; print(json.loads(sys.argv[1]).get("error") or sys.argv[1])' "$_resp" 2>/dev/null || printf '%s' "$_resp")"
     echo "romp watch: refused — $_err" >&2
+    exit 1
+fi
+
+# `romp watch-login [<host> [--off]]`: the logins only the user can renew (kernel/login_watch.py). With a host, watch its shared
+# ssh connection, or stop; with none, list them: whether each stands and which sessions wait for it.
+if [[ "${1:-}" == "watch-login" ]]; then
+    shift
+    _wl_usage="usage: romp watch-login <ssh host> [--off]
+       romp watch-login"
+    _wl_host=""; _wl_off=""
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            --off) _wl_off=1; shift ;;
+            -*)    echo "$_wl_usage" >&2; exit 2 ;;
+            *)     [[ -n "$_wl_host" || -z "$1" ]] && { echo "$_wl_usage" >&2; exit 2; }; _wl_host="$1"; shift ;;
+        esac
+    done
+    [[ -n "$_wl_off" && -z "$_wl_host" ]] && { echo "$_wl_usage" >&2; exit 2; }
+    _tok="$(_romp_token)"
+    _kport="$(_romp_kport)"
+    if [[ -z "$_tok" ]]; then
+        echo "romp watch-login: the kernel isn't running (no serve token). Start romp first." >&2
+        exit 1
+    fi
+    if [[ -z "$_wl_host" ]]; then
+        _romp_token_cfg | curl -sf -m 15 --config - "http://127.0.0.1:$_kport/watches" \
+            | python3 -c 'import json,sys,time
+rows = json.load(sys.stdin).get("logins") or []
+if not rows: print("romp watch-login: no login is watched"); raise SystemExit
+for r in rows:
+    word = {True: "logged in", False: "needs your login"}.get(r["up"], "not checked yet")
+    since = " since " + time.strftime("%b %d %I:%M %p", time.localtime(r["since"])) if r.get("since") else ""
+    print("%s  %s%s%s" % (r["host"], word, since, "  waiting: " + ", ".join(r["waiting"]) if r["waiting"] else ""))' \
+            || { echo "romp watch-login: kernel not reachable on :$_kport" >&2; exit 1; }
+        exit 0
+    fi
+    _payload="$(python3 -c 'import json,sys; print(json.dumps({"host": sys.argv[1], **({"off": True} if sys.argv[2] else {})}))' "$_wl_host" "$_wl_off")"
+    _resp="$(_romp_post "romp watch-login" 20 /watch-login "$_payload")" || exit 1
+    if [[ "$_resp" == *'"ok": true'* || "$_resp" == *'"ok":true'* ]]; then
+        if [[ -n "$_wl_off" ]]; then echo "romp watch-login: $_wl_host is no longer watched"
+        else
+            echo "romp watch-login: watching $_wl_host. One notice when its login ends; the sessions it stops are told when you are back"
+            [[ "$_resp" == *'"bell": false'* ]] && echo "romp watch-login: heads-up, every bell is off, so the notice will not ring: turn one on in the dashboard" >&2
+        fi
+        exit 0
+    fi
+    _err="$(python3 -c 'import json,sys; print(json.loads(sys.argv[1]).get("error") or sys.argv[1])' "$_resp" 2>/dev/null || printf '%s' "$_resp")"
+    echo "romp watch-login: refused — $_err" >&2
     exit 1
 fi
 

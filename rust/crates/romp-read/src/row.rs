@@ -334,6 +334,8 @@ pub fn row(w: &World, ask: &Value, naps: &[(Num, Num)]) -> Res<Value> {
             "retrying"
         } else if open {
             "working"
+        } else if truthy(get(ask, "login")) {
+            "needsLogin"
         } else if truthy(&wait) {
             "awaitingBg"
         } else {

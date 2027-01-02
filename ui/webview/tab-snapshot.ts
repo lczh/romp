@@ -180,6 +180,7 @@ export function rowState(st: SnapStatusLike | null | undefined): { pip: SnapPip;
   if (cls === "tab-closed") return { pip: "", state: "closed", needsYou: false, waiting: false, closed: true };
   if (cls === "tab-working") return { pip: "working", state: "working", needsYou: false, waiting: false, closed: false };
   if (s === "awaitingBg") return { pip: "waiting", state: chipWords(st).text, needsYou: false, waiting: true, closed: false };   // the chip's own words ("Awaiting 3 agents"), spoken as shown (T322b)
+  if (s === "needsLogin") return { pip: "awaiting", state: "needs you: waiting for your login", needsYou: true, waiting: false, closed: false };
   if (s === "interrupting") return { pip: "", state: "interrupting", needsYou: false, waiting: false, closed: false };
   if (s === "opening") return { pip: "unknown", state: "opening", needsYou: false, waiting: false, closed: false };
   return { pip: "", state: "", needsYou: false, waiting: false, closed: false };
@@ -205,7 +206,7 @@ export function snapshotRow(id: string, s: SnapSessionLike | null | undefined, l
   // flags ride beside the state; a flagless API error is the kernel's transient, auto-retried one, and with a feed-filed
   // block it reads "Needs you" like every other on-you row), else the feed's column word ("Needs you", needsInput's chip);
   // awaiting → the awaiting chip's words from the status's kind, count, rows and peers; otherwise none
-  const chip = (feedBlock || st.needsYou) ? chipWords({ state: s?.status && tabStateClass(s.status) === "tab-blocked" ? "blocked" : "needsInput" })
+  const chip = (feedBlock || st.needsYou) ? chipWords({ state: s?.status && tabStateClass(s.status) === "tab-blocked" ? "blocked" : s?.status?.state === "needsLogin" ? "needsLogin" : "needsInput" })
     : st.waiting ? chipWords(s?.status || {}) : null;
   return {
     id,
