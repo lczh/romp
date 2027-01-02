@@ -167,6 +167,7 @@ await f.waitForTimeout(2000);   // the gear re-reads the kernels after a click (
 out.unconfirmed = await row(f, "rs-thinksum");
 out.unconfirmed.dimmed = await f.evaluate(() => document.getElementById("rs-thinksum").classList.contains("rs-unknown"));
 out.afterUnknown = { a: (await version(cfg.versionA)).thinkingSummaries, b: (await version(cfg.versionB)).thinkingSummaries };
+await ctx.unrouteAll({ behavior: "ignoreErrors" });   // a poll of /tunnels under way as the browser closes threw in the route above and took the finished run with it
 await browser.close();
 process.stdout.write("RESULT:" + JSON.stringify(out) + "\n", () => process.exit(0));
 """
