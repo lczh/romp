@@ -165,10 +165,22 @@ class Watch(Base):
         self.assertFalse(self.heard(runs(self.now + 1, "ssh gate squeue")))
         self.assertTrue(self.heard(claude(self.now + 1, "Connection closed by 10.0.0.9 port 22")))
 
+    def test_a_command_begun_while_the_login_stood_and_one_in_the_background_count_too(self):
+        self.write(A, runs(self.now + 1, "until ssh gate test -f done; do sleep 30; done"))
+        self.tick()
+        self.tick()
+        self.ssh.pid = None
+        self.assertTrue(self.heard(claude(self.now + 1, "Connection reset by 10.0.0.9 port 22")))
+        self.setUp()
+        self.ssh.pid = None
+        out = {"type": "assistant", "timestamp": iso(self.now + 2), "message": {"content": [{"type": "tool_use", "id": "y", "name": "TaskOutput", "input": {"task_id": "b1a"}}]}}
+        self.assertFalse(self.heard(runs(self.now + 1, "ssh gate squeue"), claude(self.now + 1, "Command running in background with ID: b1a. Output is being written to: /tmp/x")))
+        self.assertTrue(self.heard(out, claude(self.now + 3, "Connection closed by 10.0.0.9 port 22", call="y")))
+
     def test_talk_of_the_host_and_another_hosts_fault_are_no_refusal(self):
         self.ssh.pid = None
         said = {"type": "assistant", "timestamp": iso(self.now + 1), "message": {"content": [{"type": "text", "text": NO}]}}
-        for rec in (said, asks(self.now + 1, NO), claude(self.now + 1, "    12\t%s" % NO), claude(self.now + 1, "2026-12-20 03:11 %s" % NO), claude(self.now + 1, "%s is up" % NAME),
+        for rec in (said, asks(self.now + 1, NO), *(claude(self.now + 1, x + NO) for x in ("run.log:12:", "12:", "logs/a.out-", '"', "> ")), claude(self.now + 1, "    12\t%s" % NO), claude(self.now + 1, "2026-12-20 03:11 %s" % NO), claude(self.now + 1, "%s is up" % NAME),
                     claude(self.now + 1, "note: gate says Permission denied (publickey) when the login has ended"), claude(self.now + 1, "u@elsewhere.org: Permission denied (publickey)."),
                     claude(self.now + 1, "git@irongate.com: Permission denied (publickey)."), claude(self.now + 1, "ssh: connect to host gateway.org port 22: Connection refused")):
             self.assertFalse(self.heard(rec), rec)
@@ -261,12 +273,18 @@ class Watch(Base):
     def test_the_word_goes_when_the_session_takes_up_something_else_and_it_is_still_told(self):
         self.ssh.pid = None
         self.assertTrue(self.heard(claude(self.now + 1, NO)))
-        self.assertTrue(self.heard(asks(self.now + 1, "<task-notification>done</task-notification>"), asks(self.now + 1, "x", isMeta=True), asks(self.now + 2, "[Request interrupted by user]")))
+        self.assertTrue(self.heard(asks(self.now + 1, "<task-notification>done</task-notification>"), asks(self.now + 1, "x", isMeta=True), asks(self.now + 2, "[Request interrupted by user]"),
+                                   asks(self.now + 2, "[SYSTEM NOTIFICATION - NOT USER INPUT]\n<task-notification>x</task-notification>"), asks(self.now + 2, "done", origin={"kind": "task-notification"}),
+                                   asks(self.now + 2, "A peer session sent a message: hello"), asks(self.now + 2, "hello", origin={"kind": "peer"}), asks(self.now + 2, "[Image: source: /x.png]"),
+                                   asks(self.now + 2, "<command-name>/compact</command-name>"), asks(self.now + 2, "a summary", isCompactSummary=True)))
         drew = self.redraws
         self.assertFalse(self.heard(asks(self.now + 1, "leave the cluster, rename the variable")))
         self.assertEqual((self.redraws, self.w.listing()[0]["waiting"]), (drew + 1, [A]))
         self.assertTrue(self.heard(claude(self.now + 1, NO)))                    # refused again: stopped again
         self.assertFalse(self.heard(asks(self.now + 1, [{"type": "text", "text": "never mind"}])))
+        for opens in (asks(self.now + 2, "a letter <!-- romp-msg-id: m1 -->", isMeta=True), asks(self.now + 2, "time to look", origin={"kind": "task-notification", "subkind": "scheduled-trigger"})):
+            self.assertTrue(self.heard(claude(self.now + 1, NO)))
+            self.assertFalse(self.heard(dict(opens, timestamp=iso(self.now + 1))), opens)
         self.ssh.pid = 9
         self.tick()
         self.assertEqual([x for x, _ in self.told], [A])
@@ -310,6 +328,74 @@ class Watch(Base):
         self.write(A, claude(self.now + 1, NO))                                  # long after: no word of a login that stands
         self.tick()
         self.assertEqual(len(self.told), 2)
+
+    def test_what_landed_while_romp_was_off_for_the_rest_of_the_window_is_still_told(self):
+        self.ssh.pid = None
+        self.write(B, claude(self.now + 1, NO))
+        self.tick()
+        self.ssh.pid = 9
+        self.tick()
+        self.write(A, claude(self.now + 300, NO))
+        self.w = self.make()
+        self.tick(lw.LATE_S + 300)
+        self.assertEqual([x for x, _ in self.told], [B, A])
+        self.tick()
+        self.assertEqual(len(self.told), 2)
+
+    def test_a_second_answer_of_one_who_was_told_is_no_news_after_a_restart_and_a_second_end(self):
+        self.ssh.pid = None
+        self.write(A, claude(self.now + 1, NO))
+        self.tick()
+        self.ssh.pid = 9
+        self.tick()
+        self.write(A, claude(self.now + 20, NO, call="z"))
+        self.tick(30)
+        self.w, self.ssh.pid = self.make(), None
+        self.tick()
+        self.assertEqual(self.waiting(), [])
+        self.ssh.pid = 10
+        self.tick()
+        self.assertEqual(len(self.told), 1)
+
+    def test_taken_off_and_named_again_while_it_has_ended_who_waits_is_found_again(self):
+        self.ssh.pid = None
+        self.write(A, claude(self.now + 1, NO))
+        self.tick()
+        self.w.drop(HOST)
+        self.assertEqual(self.waiting(), [])
+        self.w.add(HOST)
+        self.tick()
+        self.assertEqual(self.waiting(), [A])
+
+    def test_the_word_does_not_outlive_ssh_s_answers(self):
+        self.ssh.pid = None
+        self.write(A, claude(self.now + 1, NO))
+        self.tick()
+        self.ssh.broken = "ssh: no such option"
+        with mock.patch.object(sys, "stderr"):
+            self.tick(300)
+            self.assertEqual(self.waiting(), [A])
+            drew = self.redraws
+            self.tick(600)
+            self.assertEqual((self.waiting(), self.redraws), ([], drew + 1))
+            self.w = self.make()
+            self.tick(600)
+            self.tick(700)
+            self.assertEqual(self.waiting(), [])
+        self.ssh.broken, self.ssh.pid = None, 9
+        self.tick()
+        self.assertEqual([x for x, _ in self.told], [A], "…and it is told all the same")
+
+    def test_one_put_back_by_a_second_end_is_put_back_as_it_was(self):
+        self.ssh.pid = None
+        self.write(A, claude(self.now + 1, NO))
+        self.write(A, asks(self.now + 2, "something else"))
+        self.tick()
+        self.ssh.pid, self.takes = 9, False
+        self.tick()
+        self.w, self.ssh.pid = self.make(), None
+        self.tick()
+        self.assertEqual((self.waiting(), self.w.listing()[0]["waiting"]), ([], [A]))
 
     def test_a_restart_does_not_take_what_an_old_end_refused_for_news(self):
         self.ssh.pid = None
@@ -408,16 +494,18 @@ class Naming(Base):
 
     def test_a_state_file_of_an_odd_shape_takes_nothing_down(self):
         odd = [1, None, "x", {}, {"host": "-o"}, {"host": HOST, "up": False, "waiting": ["a"], "tell": "b", "told": 3, "floor": "x", "since": [1]},
-               {"host": "b", "up": "yes", "waiting": {A: None, B: {"t": "x"}, C: {"t": 5}}, "tell": {A: 4, B: {"t": 1}}}]
+               {"host": "b", "up": "yes", "waiting": {A: None, B: {"t": "x"}, C: {"t": 5}}, "tell": {A: 4, B: {"t": 1}}},
+               {"host": "c", "up": True, "waiting": {C: {"t": 5}}}]
         for rows in (odd, {"host": HOST}, 7, None):
             (self.dir / "login-watch.json").write_text(json.dumps(rows))
             w = self.make()
             self.assertEqual([w.waits(s) for s in (A, B, C)], [None] * 3)
-            self.assertEqual(len(w.listing()), 2 if rows is odd else 0)
+            self.assertEqual(len(w.listing()), 3 if rows is odd else 0)
         (self.dir / "login-watch.json").write_text(json.dumps(odd))
         self.w = self.make()
-        self.tick()                                                              # …and its passes run
-        self.assertTrue(self.w.listing()[0]["up"])
+        with mock.patch.object(sys, "stderr") as err:
+            self.tick()                                                          # …and its passes run
+        self.assertEqual(([r["up"] for r in self.w.listing()], err.write.call_count), ([True] * 3, 0))
 
 
 class InTheKernel(Base):
@@ -456,6 +544,8 @@ class InTheKernel(Base):
                 mock.patch.object(km, "_sessions", lambda now: [{"sid": A, "path": "/a"}, {"sid": C, "path": "/c"}]), mock.patch.object(km, "_path_of", lambda sid: "/thread"), \
                 mock.patch.object(km, "_thread_reg", lambda sid: {"forkedFrom": {"t": 55}} if sid == B else {}):
             self.assertEqual(km._login_sessions(), {A: ("/a", 0), B: ("/thread", 55)})
+            with mock.patch.object(km, "_thread_reg", lambda sid: {"forkOf": A, "forkedFrom": {"t": 55}} if sid == B else {}):
+                self.assertEqual(km._login_sessions(), {A: ("/a", 0)})           # one not written to yet still has its parent's transcript
 
     def test_the_notice_obeys_the_bells_and_names_the_host(self):
         own = lambda sid: sid == B

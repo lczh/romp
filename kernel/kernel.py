@@ -32980,7 +32980,8 @@ def _login_listing():
 
 def _login_sessions():
     rows = {r["sid"]: r["path"] for r in _sessions(int(time.time()))}
-    return {sid: (str(p), _spend_fork_floor(_thread_reg(sid) or {})) for sid in _login_live() if (p := rows.get(sid) or _path_of(sid))}
+    regs = {sid: _thread_reg(sid) or {} for sid in _login_live()}
+    return {sid: (str(p), _spend_fork_floor(g)) for sid, g in regs.items() if not g.get("forkOf") and (p := rows.get(sid) or _path_of(sid))}   # (a fork not written to yet has its parent's)
 
 
 def _login_bell(host=""):
@@ -33016,12 +33017,12 @@ def _login_tick(now):
 
 def _login_loop():
     """The logins' own thread: a check that hangs (a stopped ssh answers nothing for five seconds) may not hold up the tunnels."""
-    while True:
+    while not _LOOPS_STOP.is_set():
         try:
             _login_tick(time.time())
         except Exception:
             sys.stderr.write("login watch: %s\n" % traceback.format_exc())
-        time.sleep(LOGIN_PASS_S)
+        _LOOPS_STOP.wait(LOGIN_PASS_S)
 
 
 def _fmt_span_s(s):
@@ -97500,9 +97501,10 @@ def main():
     _consume_update_report()                                   # last self-update's outcome → the Log, once
     threading.Thread(target=_update_check_loop, daemon=True).start()   # newer release? boot + every 6h (mode-gated inside)
     threading.Thread(target=_ensure_postal_bus, daemon=True).start()   # a sessionless machine still needs its bus
-    threading.Thread(target=_login_loop, daemon=True).start()          # the logins only the user can renew (`romp watch-login`)
     threading.Thread(target=_tunnel_supervisor, daemon=True).start()   # keep ssh tunnels alive + poll host↔sid map
     srv = _LoopbackServer((BIND, PORT), Handler)      # no reverse lookup at the bind (the class's docstring)
+    threading.Thread(target=_login_loop, daemon=True).start()          # the logins only the user can renew (`romp watch-login`); once the port is ours: two
+    #                                                                    kernels at once would each give the notice and the word that it is back
     _persist_serve_port(srv.server_address[1])     # the port record the Obsidian panel posts to, written
     #                                                once the bind SUCCEEDED (a failed bind leaves no lie)
     url = "http://127.0.0.1:%d" % PORT

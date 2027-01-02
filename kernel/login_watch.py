@@ -30,7 +30,11 @@ LATE_S = 900                      # how long after a return a command refused be
 FLOOR_S = 60                      # how far the file's floor may trail (LoginWatch._save)
 LOOKBACK_S = 12 * 3600            # a login named when it has ended already: how far back a refusal still counts
 CALLS_MAX = 200                   # commands that name the host and whose output has not been read yet, of one session
-USER_RE, NOISE_RE = re.compile(rb'"type": ?"user"'), re.compile(r"\s*(?:<task-notification|<system-reminder|<local-command|\[Request interrupted)")
+SURE_S = 600                      # how long a login known to have ended stands for a tab's word without another answer from ssh
+USER_RE, BACK_RE = re.compile(rb'"type": ?"user"'), re.compile(r"running in background with ID: ([\w-]+)")
+# what the CLI writes as the user and opens no work of the session's: reports, a stop, a command of its own, another session's line, a picture's place
+NOISE_RE = re.compile(r"\s*(?:<task-notification|<system-reminder|<local-command|<command-name>|\[Request interrupted|\[SYSTEM NOTIFICATION - NOT USER INPUT\]|"
+                      r"(?:Another Claude|A peer) session sent a message|<cross-session-message|\[Image:[^\]]*\]\s*$)")
 # an ssh that names no host, or only its address: counted in the output of a command that names it
 BARE_RE = re.compile(r"^\s*(?:Connection (?:closed|reset) by |Connection to \S+ port \d+ timed out|Received disconnect from |kex_exchange_identification: )", re.M)
 
@@ -39,7 +43,7 @@ def sentences(facts):
     """What ssh prints, at the start of a line, when it cannot reach this host: each with the host where ssh writes it. Written out, because
     a looser rule (the host and "Permission denied" on one line) took a log, a note about ssh and another host's fault for it."""
     host = "(?:%s)" % "|".join(re.escape(n) for n in sorted({facts["hostname"], facts["host"]}))
-    return re.compile(r"^\s*(?:Control socket connect\(%s|\S+@%s: Permission denied \(|ssh: connect to host %s port |ssh: Could not resolve hostname %s: |"
+    return re.compile(r"^\s*(?:Control socket connect\(%s|[^\s@:\"'/]+@%s: Permission denied \(|ssh: connect to host %s port |ssh: Could not resolve hostname %s: |"
                       r"Timeout, server %s not responding|Connection to %s closed by remote host)" % ((re.escape(facts["controlpath"][:100]),) + (host,) * 5), re.M | re.I)
 
 
@@ -90,6 +94,16 @@ def _stamp(rec):
         return None
 
 
+def _opens(rec, text):
+    """Does this record give the session something else to do? The user's words, a letter, a nudge, a scheduled prompt."""
+    origin = rec.get("origin") if isinstance(rec.get("origin"), dict) else {}
+    if origin.get("kind") == "peer" or (origin.get("kind") == "task-notification" and origin.get("subkind") != "scheduled-trigger"):
+        return False
+    if rec.get("isCompactSummary") or rec.get("isSidechain") or (rec.get("isMeta") and "<!-- romp-msg-id:" not in text):
+        return False                                         # (a letter handed over as a turn ends is written as meta)
+    return bool(text.strip()) and not NOISE_RE.match(text)
+
+
 def read_on(path, at, since, facts, calls):
     """What a session's transcript has gained from byte `at` (None: a first read): (the newest time since `since` a command of it was
     refused by the host, the newest time a turn of it began, where to read on from), a time None for none. `calls` holds, from read to
@@ -105,7 +119,7 @@ def read_on(path, at, since, facts, calls):
     end = raw.rfind(b"\n") + 1
     last = turn = None
     for line in raw[:end].split(b"\n")[0 if whole else 1:]:
-        named = any(m in line for m in facts["marks"])
+        named = any(m in line for m in facts["marks"]) or any(k[1].encode() in line for k in calls if isinstance(k, tuple))
         if not named and not USER_RE.search(line):
             continue
         try:
@@ -113,12 +127,15 @@ def read_on(path, at, since, facts, calls):
         except ValueError:
             continue
         t = _stamp(rec) if isinstance(rec, dict) and isinstance(rec.get("message"), dict) else None
-        if t is None or t <= since:
+        if t is None or (t <= since and rec.get("type") != "assistant"):         # a command may have begun while the login still stood
             continue
         body = rec["message"].get("content")
         blocks = [b for b in body if isinstance(b, dict)] if isinstance(body, list) else []
         if rec.get("type") == "assistant":
-            calls.update({b.get("id"): None for b in blocks if b.get("type") == "tool_use" and facts["named"].search(str((b.get("input") or {}).get("command") or ""))})
+            for b in blocks:
+                given = b.get("input") if b.get("type") == "tool_use" and isinstance(b.get("input"), dict) else {}
+                if facts["named"].search(str(given.get("command") or "")) or ("background", given.get("task_id") or given.get("bash_id")) in calls:
+                    calls[b.get("id")] = None
             while len(calls) > CALLS_MAX:
                 del calls[next(iter(calls))]
         elif rec.get("type") == "user":
@@ -126,9 +143,12 @@ def read_on(path, at, since, facts, calls):
             for b in results:
                 text, asked = _text(b.get("content")), b.get("tool_use_id") in calls
                 calls.pop(b.get("tool_use_id"), None)
+                later = BACK_RE.search(text) if asked else None
+                if later:
+                    calls["background", later.group(1)] = None      # …its output is asked for by this name
                 if facts["says"].search(text) or (asked and BARE_RE.search(text)):
                     last = max(last or 0, t)
-            if not results and not any(rec.get(k) for k in ("isMeta", "isCompactSummary", "isSidechain")) and not NOISE_RE.match(_text(body)) and _text(body).strip():
+            if not results and _opens(rec, _text(body)):
                 turn = max(turn or 0, t)
     return last, turn, start + end
 
@@ -154,6 +174,7 @@ class LoginWatch:
         self.path, self.run = path, run
         self.lock = threading.Lock()
         self.rows, self.facts, self.read, self.said, self.kept = [], {}, {}, {}, None
+        self.sure, self.clock = {}, 0                           # when ssh last answered for each host, and this pass's time
         try:
             rows = json.loads(path.read_text())
         except FileNotFoundError:
@@ -167,7 +188,7 @@ class LoginWatch:
             if isinstance(r, dict) and HOST_RE.match(str(r.get("host") or "")):
                 self.rows.append(dict({k: num(r.get(k)) for k in ("since", "pid", "floor", "backAt")}, host=str(r["host"]), up=r.get("up") if isinstance(r.get("up"), bool) else None,
                                       waiting={s: {"t": e["t"], "path": e.get("path"), "on": bool(e.get("on"))} for s, e in own(r, "waiting") if isinstance(e, dict) and num(e.get("t")) is not None},
-                                      tell={s: {"t": e["t"], "n": num(e.get("n")) or 0} for s, e in own(r, "tell") if isinstance(e, dict) and num(e.get("t")) is not None},
+                                      tell={s: {"t": e["t"], "n": num(e.get("n")) or 0, "path": e.get("path"), "on": bool(e.get("on"))} for s, e in own(r, "tell") if isinstance(e, dict) and num(e.get("t")) is not None},
                                       told={s: t for s, t in own(r, "told") if num(t) is not None}))
 
     def _save(self):
@@ -216,23 +237,34 @@ class LoginWatch:
         with self.lock:
             return [{"host": r["host"], "up": r["up"], "since": r["since"], "waiting": sorted(r["waiting"])} for r in self.rows]
 
-    @staticmethod
-    def _shown(row):
-        return {s for s, e in row["waiting"].items() if e["on"]} if row["up"] is False else set()
+    def _stands(self, row):
+        """Is this login known to have ended? One whose check has given no answer for a while holds no tab's word and no nudge."""
+        return row["up"] is False and self.clock - self.sure.get(row["host"], self.clock) <= SURE_S
+
+    def _shown(self):
+        return {(r["host"], s) for r in self.rows if self._stands(r) for s, e in r["waiting"].items() if e["on"]}
 
     def waits(self, sid):
         """The host whose login this session is stopped for, or None: a read of memory, for the tab's word."""
-        return next((r["host"] for r in self.rows if r["up"] is False and sid in r["waiting"] and r["waiting"][sid]["on"]), None)
+        return next((r["host"] for r in self.rows if sid in r["waiting"] and r["waiting"][sid]["on"] and self._stands(r)), None)
 
     def tick(self, now, sessions, tell, alert, changed):
         """One pass. `sessions()` is {sid: (transcript path, when it was forked, 0 for never)} of the live ones, `tell(sid, text)` True once
         the message is taken, `alert(host)` the one notice that a login ended, `changed()` redraws. Each is called with no lock held."""
+        with self.lock:
+            drew = self._shown()
+        self.clock = now
         for host in [r["host"] for r in self.rows]:
+            self.sure.setdefault(host, now)
             try:
-                why = self._host(host, now, sessions, tell, alert, changed)
+                why = self._host(host, now, sessions, tell, alert)
             except Exception as e:
                 why = "its pass failed (%s: %s)" % (type(e).__name__, e)
             self._say(host, why)
+        with self.lock:
+            redraw = self._shown() != drew
+        if redraw:
+            changed()
 
     def _say(self, what, why):
         """One line in the log per fault, not one per pass."""
@@ -241,7 +273,7 @@ class LoginWatch:
             if why:
                 sys.stderr.write("romp-kernel: login watch, %s: %s\n" % (what, why))
 
-    def _host(self, host, now, sessions, tell, alert, changed):
+    def _host(self, host, now, sessions, tell, alert):
         """One host's pass: a word for what kept it from being done, or None."""
         facts = self.facts.get(host)
         if facts is None:
@@ -252,14 +284,19 @@ class LoginWatch:
         word, pid = probe(host, self.run)
         if word == "unknown":
             return "its connection could not be checked (%s)" % pid
+        self.sure[host] = now
         with self.lock:
             row = next((r for r in self.rows if r["host"] == host), None)
             if row is None:
                 return None
-            was, drew, up = row["up"], self._shown(row), word == "up"
+            was, up = row["up"], word == "up"
+            if was is None:                                                     # named just now: who was stopped before is read from the start
+                self.read = {k: v for k, v in self.read.items() if k[0] != host}
             renewed = up and was is True and row["pid"] not in (None, pid)     # it ended and came back between two passes
             back = up and (was is False or renewed)
-            late = up and not back and row["backAt"] is not None and now - row["backAt"] <= LATE_S   # a command refused before it was back may still answer
+            # a command refused before it was back may still answer: looked for while it may, and once after (romp may have been off meanwhile)
+            may = up and not back and row["backAt"] is not None and now - row["backAt"] <= LATE_S
+            late = may or (up and not back and row["backAt"] is not None and (row["floor"] or 0) < row["backAt"])
             floor = row["floor"] if row["floor"] is not None else now - LOOKBACK_S      # named when it had ended already: who was stopped before that counts
         if not up or back or late:
             why = self._look(row, facts, floor, sessions())
@@ -270,24 +307,24 @@ class LoginWatch:
                 row["backAt"] = now
             if up:
                 for s, e in row["waiting"].items():
-                    if back or row["told"].get(s, -1) < row["backAt"]:          # …one told at this return knows
-                        row["tell"].setdefault(s, {"t": e["t"], "n": 0})
+                    if back or row["told"].get(s, -1) < (row["backAt"] or now):
+                        row["tell"].setdefault(s, {**e, "n": 0})
+                    else:                                                       # one told at this return knows
+                        row["told"][s] = max(row["told"][s], e["t"])
                 row["waiting"] = {}
-                if not (back or late):
+                if not (back or may):
                     row["floor"], row["told"] = max([now] + list(row["told"].values())), {}
             else:
                 for s, e in row["tell"].items():                                # it ended again before they could be told
-                    row["waiting"].setdefault(s, {"t": e["t"], "path": None, "on": True})
+                    row["waiting"].setdefault(s, {k: e[k] for k in ("t", "path", "on")})
                 row["tell"] = {}
             row["up"], row["pid"] = up, pid
             if up != was:
                 row["since"] = now
-            owed, shown = {s: dict(e) for s, e in row["tell"].items()}, self._shown(row)
+            owed = {s: dict(e) for s, e in row["tell"].items()}
             self._save()
-        if up and not (back or late):
+        if up and not (back or may):
             self.read = {k: v for k, v in self.read.items() if k[0] != host}
-        if up != was or drew != shown:
-            changed()
         if was is True and not up:
             try:
                 alert(host)
