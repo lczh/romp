@@ -3829,7 +3829,17 @@ The snapshot's fields, all plain numbers (`ms` is milliseconds of wall time):
   already jumped to keep what they show until they are asked for again), `live diff` is a fault of the Rust side and ends
   it until the file is written again, `live raced` something that moved,
   `live unsure` a note at the very end, and `live unmade` a list it was not
-  given (why is counted with `chat unpaged`). `units` counts the same for the judges: the pieces a session is
+  given (why is counted with `chat unpaged`). `status` counts the same for what
+  that chat says of its session beside the rows, asked about right after them:
+  the chip with its timer and wait, what stopped it, the live row's words, and
+  the cards at the chat's end for a compaction, a clear, a reconnect, a retry
+  and an error. `status same`; `status raced` where a click came as the chat was
+  built, or where the two differ once and agree when the chat is built and asked
+  about a second time; `status unmade`, by reason (one the
+  process refuses is asked about again after two minutes, then four, up to an
+  hour); and `status diff`, fields that differ both times, which ends this and not
+  the rows until the file is written again, its row in the log naming those
+  fields and never what they say. `units` counts the same for the judges: the pieces a session is
   cut into for them, with the text a model reads of each (`unitsMs`). While
   parts are served, these three are compared ten times less often. A session whose tree differs from the kernel's (`tree diff`,
   `lane tree apart`, `rows tree apart`) is made by the kernel until the two

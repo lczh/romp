@@ -76,6 +76,45 @@ fn fullness(pct: f64) -> [i64; 3] {
     }
 }
 
+/// What the live row's model, effort and context are on their scales (kernel._model_color and its like), for the row and the chat's status.
+pub struct Paint {
+    model: Option<f64>,
+    effort: Option<f64>,
+    context: Option<f64>,
+    stops: &'static [[i64; 3]],
+}
+
+impl Paint {
+    pub fn of(live: &Value, cmap: &Value) -> Res<Paint> {
+        let word = |k: &str| match get(live, k) {
+            Value::Str(t) => Ok(t.to_lowercase()),
+            v if !truthy(v) => Ok(String::new()),
+            _ => Err(format!("a {k} that is no text")),
+        };
+        let (model, effort) = (word("model")?, word("effort")?);
+        Ok(Paint {
+            model: MODELS.iter().find(|(m, _)| model.contains(m)).map(|x| x.1),
+            effort: EFFORTS.iter().find(|(e, _)| *e == romp_views::pystr::strip(&effort)).map(|x| x.1),
+            context: num(get(live, "context")).map(|c| c.as_f64()),
+            stops: stops_for(text(cmap)),
+        })
+    }
+
+    /// The color of this name, null where there is none to give; None: no color has it.
+    pub fn color(&self, k: &str) -> Option<Value> {
+        let made = match k {
+            "modelColor" => self.model.map(|v| ramp(v, self.stops)),
+            "effortColor" => self.effort.map(|v| ramp(v, self.stops)),
+            "modelTone" => self.model.map(|v| tone(MODEL.0, MODEL.1, v)),
+            "effortTone" => self.effort.map(|v| tone(EFFORT.0, EFFORT.1, v)),
+            "ctxTone" => self.context.map(fullness),
+            "ctxColor" => self.context.map(|c| ramp(c / 100.0, self.stops)),
+            _ => return None,
+        };
+        Some(made.map_or(Value::Null, rgb))
+    }
+}
+
 /// kernel._session_working, of the turns as shown; `state` is the live row's.
 pub fn working(turns: &[Turn], naps: &[(Num, Num)], state: &str) -> bool {
     let Some(last) = turns.last() else { return false };
@@ -96,6 +135,22 @@ fn compacted(turns: &[Turn], t: Num) -> bool {
         let is = |k: &str, v: &str| a.rec.get(k).is_some_and(|x| x.is(v));
         is("type", "system") && is("subtype", "compact_boundary") && !a.t().py_lt(t)
     })
+}
+
+/// kernel._compacting of these turns: the chip reads the ones shown, the chat's card those on disk.
+pub fn compacting(w: &World, ask: &Value, naps: &[(Num, Num)], turns: &[Turn]) -> bool {
+    if let Value::Bool(said) = get(ask, "word") {
+        return *said;
+    }
+    let since = num(get(w.live, "since")).filter(|t| t.truthy()).unwrap_or(Num::Int(0));
+    let asked = num(get(ask, "clicked")).is_some_and(|t| !compacted(turns, t) && w.now - t.as_f64() <= COMPACT_S);
+    (text(get(w.live, "state")) == Some("compacting") || asked) && !working(turns, naps, "") && !compacted(turns, since)
+}
+
+/// kernel._idle_faded: ready, and nothing came for an hour.
+pub fn faded(w: &World, state: &str) -> Res<bool> {
+    let since = get(w.live, "since");
+    Ok(state == "ready" && truthy(since) && w.now - num(since).ok_or("a start that is no number")?.as_f64() > FADED_S)
 }
 
 /// kernel._state_intervals: the stretches in one of these states, since the horizon; the last is open where nothing came after it.
@@ -283,8 +338,80 @@ impl<'a> Row<'a, '_> {
     }
 }
 
-/// The row. `naps`: the host's sleeps. `ask`: `now`, `cmap`, `lastT`; `clicked`, when a compaction was asked for, `word`, what the backend says of one, and
-/// `clearing`; `identities` of the peers its waits name; `keys`, the row's in order, and `row`, the values not made here.
+/// What a session is at, as its row on the timeline and its chat's status both say it: the chip (kernel._session_chip), whether its turn is open, what
+/// it waits for (kernel._session_awaiting), and what runs beside it in either case.
+pub struct At {
+    pub state: &'static str,
+    pub open: bool,
+    pub wait: Value,
+    items: Value,
+}
+
+impl At {
+    pub fn waits(&self) -> bool {
+        truthy(get(&self.wait, "why"))
+    }
+
+    /// What both say of the wait in the same words; None: another field.
+    pub fn said(&self, k: &str) -> Option<Value> {
+        Some(match k {
+            "awaitingKind" => get(&self.wait, "kind").clone(),
+            "awaitingCount" => Some(get(&self.wait, "count")).filter(|v| matches!(v, Value::Int(_) | Value::Bool(_))).cloned().unwrap_or(Value::Null),
+            "awaitingItems" => self.items.clone(),
+            "awaitingPeers" => Some(get(&self.wait, "peers")).filter(|v| truthy(v)).cloned().unwrap_or(Value::Null),
+            _ => return None,
+        })
+    }
+}
+
+fn statuses<'a>(w: &'a World) -> HashMap<&'a str, &'a str> {
+    match get(w.store.map_or(&Value::Null, |b| &b.json), "status") {
+        Value::Object(o) => o.iter().filter_map(|(k, v)| Some((k.as_str(), text(v)?))).collect(),
+        _ => HashMap::new(),
+    }
+}
+
+/// `ask`: `clicked`, when a compaction was asked for, `word`, what the backend says of one, and `clearing`; whether a `login` is waited for; `identities`
+/// of the peers its waits name.
+pub fn at(w: &World, ask: &Value, naps: &[(Num, Num)]) -> Res<At> {
+    let st = text(get(w.live, "state")).unwrap_or("");
+    let open = working(&w.shown.turns, naps, st);
+    let tasks = w.live_tasks()?;
+    let placed = w.placed(&tasks)?;
+    let runs = w.running(&tasks, &placed)?;
+    let rows = |v: &Value| Some(get(v, "items")).filter(|i| **i != Value::Null).cloned().unwrap_or_else(|| Value::Array(vec![]));
+    // the rows of what runs stand in both turn states; as a wait they count once the turn is over
+    let (mut wait, mut items) = (Value::Null, rows(&runs));
+    if !open {
+        // the cards say nothing of a session whose process has ended: what it had handed on ended with it
+        wait = if truthy(&runs) || !truthy(w.live) { runs } else { Row { w, ask, tasks, placed, status: statuses(w) }.judged()? };
+        items = rows(&wait);
+    }
+    let state = if truthy(get(ask, "clearing")) {
+        "clearing"
+    } else if compacting(w, ask, naps, &w.shown.turns) {
+        "compacting"
+    } else if w.interrupting()? == Value::Bool(true) {
+        "interrupting"
+    } else if !open && !truthy(&wait) && w.stopped()? {
+        "blocked"
+    } else if matches!(st, "permission" | "picker") {
+        "needsInput"
+    } else if st == "retrying" {
+        "retrying"
+    } else if open {
+        "working"
+    } else if truthy(get(ask, "login")) {
+        "needsLogin"
+    } else if truthy(&wait) {
+        "awaitingBg"
+    } else {
+        "ready"
+    };
+    Ok(At { state, open, wait, items })
+}
+
+/// The row. `naps`: the host's sleeps. `ask`: what `at` reads, `now`, `cmap`, `lastT`; `keys`, the row's in order, and `row`, the values not made here.
 pub fn row(w: &World, ask: &Value, naps: &[(Num, Num)]) -> Res<Value> {
     let now = num(get(ask, "now")).ok_or("no clock")?;
     let cutoff = match now {
@@ -293,106 +420,40 @@ pub fn row(w: &World, ask: &Value, naps: &[(Num, Num)]) -> Res<Value> {
     };
     let live = truthy(w.live);
     let tm = |k: &str| get(w.live, k);
-    let store = w.store.map_or(&Value::Null, |b| &b.json);
-    let status: HashMap<&str, &str> = if let Value::Object(o) = get(store, "status") { o.iter().filter_map(|(k, v)| Some((k.as_str(), text(v)?))).collect() } else { HashMap::new() };
     let given = get(ask, "row");
-    let (mut state, mut wait, mut items, mut described) = ("idle", Value::Null, Value::Array(vec![]), Value::Array(vec![]));
-    if live {
-        let st = text(tm("state")).unwrap_or("");
-        let open = working(&w.shown.turns, naps, st);
-        let tasks = w.live_tasks()?;
-        let placed = w.placed(&tasks)?;
-        let runs = w.running(&tasks, &placed)?;
-        let r = Row { w, ask, tasks, placed, status };
-        // the rows of what runs stand in both turn states; as a wait they count once the turn is over
-        items = get(&runs, "items").clone();
-        if items == Value::Null {
-            items = Value::Array(vec![]);
-        }
-        if !open {
-            wait = if truthy(&runs) { runs } else { r.judged()? };
-            items = get(&wait, "items").clone();
-            items = if items == Value::Null { Value::Array(vec![]) } else { items };
-        }
-        let since = num(tm("since")).filter(|t| t.truthy()).unwrap_or(Num::Int(0));
-        let asked = num(get(ask, "clicked")).filter(|t| !compacted(&w.shown.turns, *t) && now.as_f64() - t.as_f64() <= COMPACT_S).is_some();
-        let compacting = match get(ask, "word") {
-            Value::Bool(b) => *b,
-            _ => (st == "compacting" || asked) && !working(&w.shown.turns, naps, "") && !compacted(&w.shown.turns, since),
-        };
-        state = if truthy(get(ask, "clearing")) {
-            "clearing"
-        } else if compacting {
-            "compacting"
-        } else if w.interrupting()? == Value::Bool(true) {
-            "interrupting"
-        } else if !open && !truthy(&wait) && w.stopped()? {
-            "blocked"
-        } else if matches!(st, "permission" | "picker") {
-            "needsInput"
-        } else if st == "retrying" {
-            "retrying"
-        } else if open {
-            "working"
-        } else if truthy(get(ask, "login")) {
-            "needsLogin"
-        } else if truthy(&wait) {
-            "awaitingBg"
-        } else {
-            "ready"
-        };
-        if truthy(get(&wait, "why")) {
-            described = w.awaited()?;
-        }
-    } else if status.values().any(|x| *x == "blocked") && !truthy(get(given, "hideFromFeed")) {
-        state = "needsInput";
-    }
-    let since = if truthy(tm("since")) { tm("since").clone() } else { get(ask, "lastT").clone() };
-    let faded = !live || (state == "ready" && truthy(tm("since")) && now.as_f64() - num(tm("since")).ok_or("a start that is no number")?.as_f64() > FADED_S);
-    let stops = stops_for(text(get(ask, "cmap")));
-    let word = |k: &str| match tm(k) {
-        Value::Str(t) => Ok(t.clone()),
-        Value::Null if !live => Ok(String::new()),
-        v if !truthy(v) => Ok(String::new()),
-        _ => Err(format!("a {k} that is no text")),
+    let at = if live {
+        at(w, ask, naps)?
+    } else {
+        let blocked = statuses(w).values().any(|x| *x == "blocked") && !truthy(get(given, "hideFromFeed"));
+        At { state: if blocked { "needsInput" } else { "idle" }, open: false, wait: Value::Null, items: Value::Array(vec![]) }
     };
-    let (model, effort) = (word("model")?.to_lowercase(), word("effort")?.to_lowercase());
-    let model = MODELS.iter().find(|(m, _)| model.contains(m)).map(|x| x.1);
-    let effort = EFFORTS.iter().find(|(e, _)| *e == romp_views::pystr::strip(&effort)).map(|x| x.1);
-    let context = num(tm("context")).map(|c| c.as_f64());
+    let described = if at.waits() { w.awaited()? } else { Value::Array(vec![]) };
+    let since = if truthy(tm("since")) { tm("since").clone() } else { get(ask, "lastT").clone() };
+    let faded = !live || faded(w, at.state)?;
+    let paint = Paint::of(w.live, get(ask, "cmap"))?;
     let mut ev: Vec<(Num, &str)> = w.states.iter().filter(|o| truthy(get(o, "t")) && truthy(get(o, "state")))
         .map(|o| Ok((num(get(o, "t")).ok_or("a state's time is no number")?, text(get(o, "state")).ok_or("a state that is no text")?))).collect::<Res<_>>()?;
     ev.sort_by(|a, b| a.0.py_cmp(b.0));
-    let null = |v: Option<Value>| v.unwrap_or(Value::Null);
     let empty = |v: &Value| if truthy(v) { v.clone() } else { Value::Array(vec![]) };
     let mut out = Vec::new();
     for k in list(get(ask, "keys")).iter().filter_map(text) {
         let v = match k {
-            "state" => s(state),
-            "awaitingBg" => get(&wait, "why").clone(),
-            "awaitingKind" => get(&wait, "kind").clone(),
-            "awaitingCount" => Some(get(&wait, "count")).filter(|v| matches!(v, Value::Int(_) | Value::Bool(_))).cloned().unwrap_or(Value::Null),
-            "awaitingItems" => items.clone(),
-            "awaitingPeers" => Some(get(&wait, "peers")).filter(|v| truthy(v)).cloned().unwrap_or(Value::Null),
+            "state" => s(at.state),
+            "awaitingBg" => get(&at.wait, "why").clone(),
             "awaitingTasks" => described.clone(),
             "since" => since.clone(),
             "model" | "effort" => if live { tm(k).clone() } else { s("") },
             "modelFallback" => tm("modelFallback").clone(),
-            "modelColor" => null(model.map(|v| rgb(ramp(v, stops)))),
-            "effortColor" => null(effort.map(|v| rgb(ramp(v, stops)))),
-            "modelTone" => null(model.map(|v| rgb(tone(MODEL.0, MODEL.1, v)))),
-            "effortTone" => null(effort.map(|v| rgb(tone(EFFORT.0, EFFORT.1, v)))),
-            "ctxTone" => null(context.map(|c| rgb(fullness(c)))),
             "context" => tm("context").clone(),
-            "ctxColor" => null(context.map(|c| rgb(ramp(c / 100.0, stops)))),
             "subagents" => empty(tm("subagents")),
             "awaiting" => stretches(&ev, &["permission", "picker"], now, cutoff),
             "compacting" => stretches(&ev, &["compacting"], now, cutoff),
             "clears" => clears(w),
             "faded" => Value::Bool(faded),
             "comments" => comments(w),
-            k => match given {
-                Value::Object(o) => o.iter().find(|(n, _)| n == k).map(|(_, v)| v.clone()).ok_or_else(|| format!("no value for the row's {k}"))?,
+            k => match (at.said(k).or_else(|| paint.color(k)), given) {
+                (Some(v), _) => v,
+                (_, Value::Object(o)) => o.iter().find(|(n, _)| n == k).map(|(_, v)| v.clone()).ok_or_else(|| format!("no value for the row's {k}"))?,
                 _ => return Err("no values beside".into()),
             },
         };

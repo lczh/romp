@@ -51529,6 +51529,11 @@ def build_session(sid, now, live_map=None, path_override=None, tail_cap_t=None, 
             if _lost:
                 raise TranscriptUnreadable(_lost)
     tm0 = live_map.get(sid)
+    # before the first look at a click, which settles one that is answered; None unless this build's status is to be held against the Rust side's
+    _take = getattr(_live_take, "rows", None)      # built to be looked at, not sent (_live_rows_now)
+    _rs_before = None if _dark or sidechain or page is not None or thread_cut is not None or _take is not None and not _live_take.status \
+        else _rust_shadow().live_begin(sid) if _take is None else _rust_shadow().row_begin(sid)
+    _rs_live = None
     compacting_now = (False if _dark else
                       _compacting(sid, (tm0 or {}).get("state", ""), parsed, now, (tm0 or {}).get("since")))
     session = parsed if _dark else _merge_live_atoms(parsed, sid, shown_texts=queued, live=_live_snap)
@@ -52473,10 +52478,11 @@ def build_session(sid, now, live_map=None, path_override=None, tail_cap_t=None, 
                 _e["streamed"] = True
     if _rs_rows is not None and page is None:
         _rs_rows.done(events[len(_prefix):], False, _turn_is_open, _tail_cuts, (_bs_store or {}).get("seams"), _streamed_uuids, None, _pidx, _msum)
-    if page is None and getattr(_live_take, "rows", None) is not None:
-        _live_take.rows.append(list(events))
+    if page is None and _take is not None:
+        _take.append(list(events))
+        _rs_live = (sid, _take[0], {"path": sess["path"], "session": session}) if _live_take.status else None
     elif page is None and not (path_override or sidechain) and tail_first is None and thread_cut is None and _rust_shadow().live_due(sid, len(events)):
-        _rust_shadow().live_note = (sid, list(events), {      # by reference, and looked at once the chats are sent (_live_rows_check)
+        _rs_live = (sid, list(events), {      # by reference, and looked at once the chats are sent (_live_rows_check)
             "path": sess["path"], "session": session, "floor": _floor, "orphans": orphans, "recoveries": recoveries, "gaveups": gaveups, "gestures": gestures, "efforts": efforts,
             "narr": _narr, "cuts": _cuts, "seams": (_bs_store or {}).get("seams"), "open": _turn_is_open, "streamed": sorted(_streamed_uuids or ())})
     if not path_override and page is None and _n_pref > 0 and tail_first is None:
@@ -53194,6 +53200,8 @@ def build_session(sid, now, live_map=None, path_override=None, tail_cap_t=None, 
                                if tm["context"] is not None else None)}
     else:                                              # not in the live map → closed (an empty map is authoritative)
         status = {"state": "closed", "sinceEpoch": since_ms, "faded": True}
+    if _rs_live is not None:
+        _rust_shadow().live_noted(_rs_live, _rs_before, tm, now, status, events, os.path.exists(sess["path"]), str(sess.get("anchor") or ""), _take)
     # Pinned, collapsed "system context" card at the very top of the chat: the CLAUDE.md instructions in
     # effect + this session's model / cwd / branch / permission-mode / version (NOT the harness prompt —
     # see _claudemd_docs). Only when there's a real transcript to describe AND something to show.
@@ -69820,14 +69828,14 @@ def _row_bare(e):
 _live_take = threading.local()          # `rows`: a list, while this thread builds a chat to have its rows for itself (_live_rows_now)
 
 
-def _live_rows_now(sid, now, live_map):
-    """The rows of an open chat as a push would build it now."""
-    _live_take.rows = got = []
+def _live_rows_now(sid, now, live_map, status=False):
+    """The rows of an open chat as a push would build it now; with `status` the note of its status instead (live_noted). None without."""
+    _live_take.rows, _live_take.status = got, _ = [], status
     try:
         build_session(sid, now, live_map)
     finally:
         _live_take.rows = None
-    return got[0] if got else None
+    return got[status] if len(got) > status else None
 
 
 def _draw_anew(sid):
@@ -69848,6 +69856,40 @@ def _draw_anew(sid):
     _push_session_soon(sid)
 
 
+def _status_apart(sh, note):
+    """The parts of a chat's status, and of the cards under its rows that come of the same facts, in which the Rust side makes another than the
+    build `note` is of: from the files, the live row and what only the kernel knows. None where it makes none."""
+    sid, rows, f = note; parts = sys.modules[type(sh).__module__].status_parts
+    got = sh.soon(sid, f["path"], f["session"], lambda: f["status"], sh.status_unfit, "status unmade")
+    if got is None:
+        return None
+    made = got[0]; mine = parts(*f["said"])
+    theirs = parts(made["status"], made["cards"], [e.get("uuid") for e in rows if e.get("kind") == "apiErrorNote" and e.get("uuid") == made["note"]])
+    return [k for k in {**mine, **theirs} if mine.get(k) != theirs.get(k)]
+
+
+def _live_status_check(sh, note, now, live_map):
+    """The status an open chat was sent with against the Rust side's. A build reads some facts twice, and those it was handed are of one moment:
+    what moved in between is no difference. So where the two differ the chat is built once more, over this thread's own view of the sessions,
+    and asked about again with that build's facts. What differs both times is one, and the last that is asked about."""
+    f = note[2]
+    if sh.status_over or "status" not in f:
+        return
+    apart = _status_apart(sh, note) if f["status"] is not None else ()
+    if apart is None:
+        return
+    if apart == []:
+        return sh.status("same")
+    _page_dep_scope.rec = {"agents": [], "outs": []}
+    try:
+        again = _live_rows_now(note[0], now, live_map, status=True) if apart else None
+    finally:
+        _page_dep_scope.rec = _chat_dep_scope.deps = None
+    still = _status_apart(sh, again) if again is not None and again[2].get("status") is not None else None
+    still = [k for k in apart if k in (still or ())]
+    sh.status("diff" if still else "raced", note[0], "live status: " + ", ".join(still[:10]))
+
+
 def _live_rows_check(now, live_map):
     """The rows of an open chat as it was last sent, from its render floor to its end, against those the Rust side makes of the transcript
     alone. Python keeps the rows of finished turns from one build to the next, behind some twenty gates: where one misses, an old row stays
@@ -69861,6 +69903,10 @@ def _live_rows_check(now, live_map):
     got = sh.chat_page(sid, f["path"], f["session"], (f["floor"], n, n), start, (f["orphans"], f["recoveries"], f["gaveups"], f["gestures"], f["efforts"]), f["narr"],
                        {"cuts": [c for c in f["cuts"] if start[1] is None or int(c["t"]) > start[1]], "seams": f["seams"], "streamed": f["streamed"], "branch": None, "open": f["open"],
                         "texts": False, "page": False}, unfit=sh.live_unfit)
+    try:
+        _live_status_check(sh, note, now, live_map)           # at once, whatever came of the rows: each moment more something moves
+    except Exception as e:                                    # noqa: BLE001 - counted, and the rows are held together all the same
+        sh.status("unheld"); sh.reasons["status unheld: %s" % type(e).__name__] += 1
     if got is None:
         sh.live_at = t0 + 5                                   # a chat that is written to: the next one may have the turn
         if t0 - sh.healed.get(sid, (-1e9, 0))[0] < 60:

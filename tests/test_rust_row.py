@@ -86,7 +86,7 @@ class Rows(ts.MessagesNotYetOnDisk):
         with open(self.tpath[sid], "a") as f:
             f.write(json.dumps({"uuid": "more%d" % ago, "parentUuid": last, "timestamp": km.iso(NOW - ago), **rec}) + "\n")
 
-    def round(self, r):
+    def scene(self, r):
         slept(*([(NOW - r.choice((5, 300)), NOW - 1)] if r.random() < 0.15 else []))
         (jd.STATE / "timeline" / "messages.jsonl").write_text("".join(json.dumps({"ev": "sent", "id": "q%d" % i, "from_id": a, "to_id": b, "t": NOW - r.randrange(200), "kind": r.choice(("question", "coordinate", "delegate"))}) + "\n"
                                                                      for i in range(r.choice((0, 3, 25))) for a, b in [r.sample([fm.WEB, fm.API, FAR], 2)]))
@@ -126,6 +126,9 @@ class Rows(ts.MessagesNotYetOnDisk):
                 "createdT": t - 9, "anchorUuid": r.choice((None, "u1"))} for i in range(r.randrange(3))]}))
             (jd.STATE / "episodes" / (sid + ".jsonl")).write_text("".join(json.dumps({"head": r.choice(("h", "h", None)), "fsid": sid, "t": r.choice((t + i, None))}) + "\n" for i in range(r.randrange(4))))
         jd._episode_memo.clear()
+
+    def round(self, r):
+        self.scene(r)
         # where a command was last seen is remembered from round to round, and each transcript is another: launches leave them as after a /clear
         for _ in fm.SIDS:                                  # a row a build: the sessions take turns
             with mock.patch.object(km, "_colormap", lambda: r.choice(["viridis", "plasma"])):

@@ -340,7 +340,7 @@ fn watches(armed: &[Value], prs: &[Value]) -> Result<(String, Vec<Row>), String>
 }
 
 /// `"%s" % v` for a text, a number or None.
-fn plain(v: &Value) -> String {
+pub fn plain(v: &Value) -> String {
     match v {
         Value::Str(t) => t.clone(),
         Value::Null => "None".into(),

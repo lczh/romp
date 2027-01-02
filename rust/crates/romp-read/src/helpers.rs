@@ -231,8 +231,8 @@ impl World<'_> {
         awaiting::placed_tops(self.typed.clone()?, self.typed_store()?, self.store(), &ids, get(self.mem, "launched"))
     }
 
-    /// kernel._awaiting_task_descs, or the services beside them.
-    fn split(&self, awaited: bool) -> Answer {
+    /// kernel._awaiting_task_descs, or the services beside them; or with another `say` something else of each task.
+    pub fn split(&self, awaited: bool, say: fn(&Value) -> Value) -> Answer {
         let tasks = self.live_tasks()?;
         if tasks.is_empty() {
             return Ok(Value::Array(vec![]));
@@ -240,12 +240,12 @@ impl World<'_> {
         let answered = self.waits.map(|w| w.answered(self.sid)).map_err(String::clone)?;
         let stamped = awaiting::stamped_tops(self.typed_store()?, self.store(), &answered)?;
         let (yes, no) = awaiting::split(&tasks, &self.placed(&tasks)?, &stamped);
-        Ok(Value::Array(if awaited { yes } else { no }.into_iter().map(awaiting::described).collect()))
+        Ok(Value::Array(if awaited { yes } else { no }.into_iter().map(say).collect()))
     }
 
     /// kernel._awaiting_task_descs
     pub fn awaited(&self) -> Answer {
-        self.split(true)
+        self.split(true, awaiting::described)
     }
 
     /// kernel._session_awaiting of a turn that is over, as far as what runs beside it and what a hook said go.
@@ -515,8 +515,8 @@ impl World<'_> {
             "peerAnswered" => self.waits.map(|w| w.answered(self.sid)).map_err(String::clone),
             "bgLive" => self.live_tasks().map(Value::Array),
             "bgOwnerTops" => self.live_tasks().and_then(|t| awaiting::owner_tops(&t, &self.placed(&t)?)),
-            "awaitingTaskDescs" => self.split(true),
-            "bgServiceDescs" => self.split(false),
+            "awaitingTaskDescs" => self.awaited(),
+            "bgServiceDescs" => self.split(false, awaiting::described),
             "healSessionTops" => background::session_tops(self.store(), self.entry(), &mut self.tasks.borrow_mut()),
             _ => return None,
         })

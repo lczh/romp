@@ -30,6 +30,7 @@ mod lane;
 mod light;
 mod page;
 mod row;
+mod status;
 mod typed;
 mod units;
 mod waits;
@@ -779,7 +780,10 @@ fn answer(msg: &Value, sessions: &mut HashMap<String, Session>, mail: &mut Mail,
             Err(e) => refuse(a, e),
         };
     }
-    if *get(msg, "row") != Value::Null {
+    // a session's row on the timeline, or the status of its open chat: one asks what the other does, and each a little more
+    let (asked_row, asked_status) = (get(msg, "row"), get(msg, "status"));
+    if *asked_row != Value::Null || *asked_status != Value::Null {
+        let ask = if *asked_row != Value::Null { asked_row } else { asked_status };
         let own_ = Own::of(get(msg, "own"));
         let store = match own_.store(cache, &sid) {
             Ok(x) => x,
@@ -788,13 +792,17 @@ fn answer(msg: &Value, sessions: &mut HashMap<String, Session>, mail: &mut Mail,
         let since = num(get(get(msg, "own"), "since"));
         let state = Path::new(text(get(get(msg, "mem"), "state")).unwrap_or(""));
         let [goals, journal] = own_.store_files(&sid);
-        let read = [goals, journal, state.join("comments").join(format!("{sid}.json")), state.join("episodes").join(format!("{sid}.jsonl")),
-                    Path::new(text(get(msg, "postal")).unwrap_or("")).to_path_buf()];
+        let anchor = text(get(ask, "anchor")).filter(|a| !a.is_empty() && *a != sid).map(|a| state.join("states").join(format!("{a}.jsonl")));
+        let mut read = vec![goals, journal, Path::new(text(get(msg, "postal")).unwrap_or("")).to_path_buf()];
+        if *asked_row != Value::Null {
+            read.extend([state.join("comments").join(format!("{sid}.json")), state.join("episodes").join(format!("{sid}.jsonl"))]);
+        }
+        read.extend(anchor.clone());
         if since.is_some_and(|t| moved(&read, t.as_f64())) {
             a.entry = "raced";
             return a;
         }
-        let (naps, known) = match cache.slept(state, get(get(msg, "row"), "naps")) {
+        let (naps, known) = match cache.slept(state, get(ask, "naps")) {
             Ok(x) => x,
             Err(e) => return refuse(a, e),
         };
@@ -807,9 +815,9 @@ fn answer(msg: &Value, sessions: &mut HashMap<String, Session>, mail: &mut Mail,
             launches: RefCell::new(&mut own.launches),
             typed: typed.as_ref().map(|t| *t).map_err(String::clone),
             leaf: &leaf,
-            live: get(get(msg, "row"), "live"),
+            live: get(ask, "live"),
             mem: get(msg, "mem"),
-            now: num(get(get(msg, "row"), "now")).map_or(0.0, |n| n.as_f64()),
+            now: num(get(ask, "now")).map_or(0.0, |n| n.as_f64()),
             tree: &tree,
             shown: seen,
             store: Some(&store),
@@ -818,7 +826,11 @@ fn answer(msg: &Value, sessions: &mut HashMap<String, Session>, mail: &mut Mail,
             states_path: text(get(msg, "states")).unwrap_or(""),
             goal_path: String::new(),
         };
-        let made = row::row(&world, get(msg, "row"), &naps[..known]);
+        let made = if *asked_row != Value::Null {
+            row::row(&world, ask, &naps[..known])
+        } else {
+            anchor.map_or(Ok(Vec::new()), |p| rows(&mut Store::new(), &p.to_string_lossy())).and_then(|log| status::status(&world, ask, &naps[..known], &log))
+        };
         a.ms[1] = t1.elapsed().as_secs_f64() * 1e3;
         return match made {
             Ok(v) => {

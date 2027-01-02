@@ -206,7 +206,6 @@ CENSUS = {
 
 # Attribute calls whose base is a module-level object or one of the backend locals build_session binds.
 DOTTED = {
-    "_live_take.rows.append": ("out", "see _live_take"),
     "Sessions.backend_for": ("sig", "reg", "ownership: the SDK backend owns a sid whose reg exists"),
     "Sessions.working_note": ("sig", "note", "the working-note file (working/<sid>) by identity"),
     "Sessions.live_rev": ("sig", "live", "the live tail's revision, read before the merge for the frame's watermark (_chat_wm, 2026-09-22): the signature folds the same counter"),

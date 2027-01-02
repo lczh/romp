@@ -1,6 +1,6 @@
 # The chat's live page in Rust: what it is made from, and in which pieces
 
-**Status:** plan, 2027-01-01, from a map of the code at `0bb1ef869` (four readers, one who checked them). Piece 1 is built (M2.24).
+**Status:** plan, 2027-01-01, from a map of the code at `0bb1ef869` (four readers, one who checked them). Pieces 1 (M2.24) and 2 (M2.25) are built, compared only.
 
 ## What is known
 
@@ -29,7 +29,7 @@ Every transcript row of the open tab: all turns from the render floor to the las
 
 **Size.** Rust about 50, Python about 130, tests about 150
 
-### 2. State, waits and the cards they decide (live-status)
+### 2. State, waits and the cards they decide (live-status): built, M2.25
 
 The status dict, 63 keys by my count, and the cards compacting, clearing, reconnecting, retrying and apiError, with the removal of the apiErrorNote of the same uuid.
 
@@ -131,7 +131,7 @@ The whole {type:"session"} message from pieces 1 to 5: the order of the cards (t
 
 ## The order
 
-Piece 1, because it answers what the rest hangs on: can a page be compared while it is written to? Then piece 2, most of which the timeline's row has. Piece 3 if the Outline or the feed's page is next. Pieces 4 to 6 wait for the drivers of the sessions: written before, they are code nobody uses that has to follow every change.
+Piece 1, because it answers what the rest hangs on: can a page be compared while it is written to? Then piece 2, most of which the timeline's row has. Both are built. Piece 3 if the Outline or the feed's page is next. Pieces 4 to 6 wait for the drivers of the sessions: written before, they are code nobody uses that has to follow every change.
 
 ## When to stop
 
